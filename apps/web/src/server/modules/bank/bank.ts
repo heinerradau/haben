@@ -47,8 +47,17 @@ import {
   type DarlehenTeil,
   darlehenText,
   type TaxShare,
+  PAYMENT_PROVIDERS,
 } from "@haben/core";
-import { checkBalanceContinuity, parseStatement, PSP_FORMATS, StatementParseError, withDedupHashes, type ParsedStatement } from "@haben/import";
+import {
+  checkBalanceContinuity,
+  parseStatement,
+  PSP_FORMAT_PROVIDER,
+  PSP_FORMATS,
+  StatementParseError,
+  withDedupHashes,
+  type ParsedStatement,
+} from "@haben/import";
 import { and, asc, desc, eq, ilike, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
@@ -233,6 +242,14 @@ export async function storeStatement(
         providerFile
           ? `${source.filename}: Das ist der Export eines Zahlungsdienstleisters. Bitte unter „Konto“ das Konto des Dienstleisters wählen.`
           : `${source.filename}: ${account.name} ist ein Zahlungsdienstleister; dorthin gehört nur dessen Export.`,
+      );
+    }
+    // Und nur in das Konto des Dienstleisters, von dem er stammt: ein Shopify-Export nicht ins PayPal-Konto
+    const fileProvider = PSP_FORMAT_PROVIDER[statement.format];
+    if (fileProvider && account.provider && account.provider !== "sonstige" && account.provider !== fileProvider) {
+      const label = PAYMENT_PROVIDERS[fileProvider].label;
+      throw new BankError(
+        `${source.filename}: Das ist ein Export von ${label}, das Konto ${account.name} gehört zu ${PAYMENT_PROVIDERS[account.provider].label}. Wähle das Konto von ${label}.`,
       );
     }
   } else if (fileIban) {

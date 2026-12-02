@@ -1,4 +1,4 @@
-import type { Cents } from "@haben/core";
+import type { Cents, PaymentProvider } from "@haben/core";
 
 export type StatementFormat =
   | "dkb-csv"
@@ -32,6 +32,20 @@ export const PSP_FORMATS: StatementFormat[] = [
   "appstore-finance",
   "store-payout",
 ];
+
+/**
+ * Anbieter (Schlüssel wie `bank_accounts.provider`), von dem ein Export stammt: Er passt nur in ein Konto dieses Anbieters.
+ * Formate ohne Eintrag (die Auszahlung eines App-Stores, die Haben selbst anlegt) prüft der Import nicht gegen den Anbieter.
+ */
+export const PSP_FORMAT_PROVIDER: Partial<Record<StatementFormat, PaymentProvider>> = {
+  "paypal-csv": "paypal",
+  "stripe-csv": "stripe",
+  "shopify-payments-csv": "shopify",
+  "ebay-csv": "ebay",
+  "etsy-csv": "etsy",
+  "googleplay-earnings": "googleplay",
+  "appstore-finance": "appstore",
+};
 
 /** Ein Umsatz, wie er in der Datei steht. Eingänge positiv, Ausgänge negativ. */
 export interface ParsedTransaction {
