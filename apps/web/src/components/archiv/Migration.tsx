@@ -506,6 +506,13 @@ const SPECIAL_COLUMNS = [
   { key: "kz45", label: "Kz 45", title: "Nicht steuerbare Leistungen ins Drittland" },
   { key: "kz60", label: "Kz 60", title: "Umsätze, für die der Empfänger die Steuer nach § 13b UStG schuldet" },
   { key: "kz87", label: "Kz 87", title: "Umsätze zu 0 % nach § 12 Abs. 3 UStG (Photovoltaik)" },
+  { key: "kz46", label: "Kz 46", title: "Leistungen nach § 13b UStG aus dem EU-Ausland (Netto)" },
+  { key: "kz47", label: "Kz 47", title: "Steuer auf Leistungen nach § 13b UStG aus dem EU-Ausland" },
+  { key: "kz84", label: "Kz 84", title: "Andere Leistungen nach § 13b UStG, hier aus dem Drittland (Netto)" },
+  { key: "kz85", label: "Kz 85", title: "Steuer auf andere Leistungen nach § 13b UStG" },
+  { key: "kz67", label: "Kz 67", title: "Vorsteuer aus Leistungen nach § 13b UStG" },
+  { key: "kz89", label: "Kz 89", title: "Innergemeinschaftliche Erwerbe zu 19 % (Netto)" },
+  { key: "kz61", label: "Kz 61", title: "Vorsteuer aus innergemeinschaftlichen Erwerben" },
   { key: "steuerfrei", label: "Steuerfrei", title: "In der bisherigen Buchhaltung als steuerfrei markiert: Kz 48 oder Kleinunternehmer" },
   { key: "oss", label: "OSS", title: "Fernverkäufe und elektronische Dienstleistungen über das OSS-Verfahren" },
 ] as const;
@@ -650,9 +657,9 @@ function YearCheck({ year, versteuerung, product }: { year: MigrationData["years
           <p className="small muted">
             Aus den übernommenen Belegen berechnet:{" "}
             {versteuerung === "ist" ? "Einnahmen nach Zahlungsdatum (Ist-Versteuerung)" : "Einnahmen nach Rechnungsdatum (Soll-Versteuerung)"}, Vorsteuer nach
-            Belegdatum. Kz 21, 41 und 60 zählen immer nach Belegdatum. „Steuerfrei“ gehört in Kz 48, wenn die Umsätze nach § 4 Nr. 8–28 UStG steuerfrei sind,
-            und fehlt bei Kleinunternehmern ganz; „OSS“ meldest du nicht in der Voranmeldung. Kleine Abweichungen entstehen, wenn in {product} nachträglich
-            korrigiert wurde.
+            Belegdatum. Kz 21, 41 und 60 sowie die Steuer aus § 13b und innergemeinschaftlichen Erwerben (Kz 46/47, 84/85, 67, 89, 61) zählen immer nach
+            Belegdatum. „Steuerfrei“ gehört in Kz 48, wenn die Umsätze nach § 4 Nr. 8–28 UStG steuerfrei sind, und fehlt bei Kleinunternehmern ganz; „OSS“
+            meldest du nicht in der Voranmeldung. Kleine Abweichungen entstehen, wenn in {product} nachträglich korrigiert wurde.
           </p>
         </details>
       )}

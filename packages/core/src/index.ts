@@ -32,6 +32,7 @@ export * from "./journal-euer.ts";
 export * from "./kontenrahmen-wechsel.ts";
 export * from "./gegenbuchung.ts";
 export * from "./freie-buchung.ts";
+export * from "./legacy-self-assessed.ts";
 export * from "./legacy-vat.ts";
 export * from "./legacy-takeover.ts";
 export * from "./legacy-einordnung.ts";

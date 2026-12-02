@@ -370,6 +370,8 @@ Aufgeklappt zeigt jede Karte eine Tabelle je Monat, berechnet aus den abgerufene
 | Kz 81 | Bemessungsgrundlage (netto) der Umsätze zu 19 % |
 | Kz 86 | Bemessungsgrundlage (netto) der Umsätze zu 7 % |
 | Kz 66 | Vorsteuer aus Ausgabebelegen und Buchungen ohne Beleg nach Belegdatum |
+| Kz 46/47, 84/85, 67 | § 13b als Leistungsempfänger aus der Sicherung der Web-Oberfläche (siehe unten); die Spalten erscheinen nur, wenn im Jahr etwas drinsteht |
+| Kz 89, 61 | Innergemeinschaftliche Erwerbe zu 19 % aus der Sicherung der Web-Oberfläche: Netto und Vorsteuer |
 | Kz 21, 41, 43, 45, 60, 87 | Sonderfälle nach der Steuerart der Rechnung in Lexware Office (siehe unten); die Spalte erscheint nur, wenn im Jahr etwas drinsteht |
 | Steuerfrei | Rechnungen mit Steuerart „steuerfrei“: Kz 48, wenn sie nach § 4 Nr. 8–28 UStG steuerfrei sind, bei Kleinunternehmern gar nicht gemeldet |
 | OSS | Fernverkäufe und elektronische Dienstleistungen ins EU-Ausland über das OSS-Verfahren; gehören nicht in die Voranmeldung |
@@ -389,9 +391,19 @@ Die Steuerart liest Haben aus der gespeicherten Antwort der API (`taxConditions.
 | Steuerfrei (`vatfree`) | Steuerfrei |
 | mit Unterart Fernverkauf oder elektronische Dienstleistung | OSS |
 
-Kz 21, 41 und 60 zählen auch bei Ist-Versteuerung im Monat des Belegdatums, die übrigen wie die regulären Umsätze. Die Eingangsseite von § 13b (Kz 46, 47, 84, 85, 67) rechnet Haben nicht nach: Buchhaltungsbelege tragen in der API keine eigene Steuerart dafür.
+Kz 21, 41 und 60 zählen auch bei Ist-Versteuerung im Monat des Belegdatums, die übrigen wie die regulären Umsätze.
 
-Bei Soll-Versteuerung zählen Einnahmen nach Belegdatum. Bei Ist-Versteuerung zählen sie anteilig nach Datum der einzelnen Zahlungen aus dem Zahlungsstatus; Skonto, Mahnkosten, Kursdifferenzen und Forderungsausfälle zählen dabei nicht. Gutschriften mindern die Umsätze.
+**§ 13b und innergemeinschaftlicher Erwerb auf der Eingangsseite:** In der Sicherung aus der Web-Oberfläche trägt jede Position ihren Steuerschlüssel. Lexware Office bucht Leistungen nach § 13b mit „ReC19“ und innergemeinschaftliche Erwerbe mit „IgE19“: Satz 0 % auf dem Beleg, gerechnet wird mit 19 %, der Betrag ist das Netto. Haben liest das beim Anzeigen aus der gespeicherten Antwort, auch für schon übernommene Belege:
+
+| Position in Lexware Office | Kennzahl |
+| --- | --- |
+| „ReC19“ oder Kategorie mit Reverse Charge, Kategorie ohne „Drittland“ (etwa „Werbung §13b“) | Kz 46 (Netto), Kz 47 (19 % davon), Vorsteuer Kz 67 |
+| „ReC19“, Kategorie mit „Drittland“ (etwa „Lizenzen und Konzessionen §13b Drittland“) | Kz 84 (Netto), Kz 85 (19 % davon), Vorsteuer Kz 67 |
+| „IgE19“ | Kz 89 (Netto), Vorsteuer Kz 61 |
+
+Sie zählen nach Belegdatum, auch bei Ist-Versteuerung (§ 13b Abs. 1 und 2, § 13 Abs. 1 Nr. 6 UStG), und gehen nicht in Kz 66 ein. Die Steuer rechnet Haben je Position und rundet kaufmännisch, wie Lexware Office. In den Summen je Jahr zählt der ganze Betrag als Ausgabe netto, ohne Vorsteuer. Bis zu dieser Korrektur hatte Haben aus solchen Positionen 19 % Vorsteuer herausgerechnet; dadurch war Kz 66 zu hoch und die Zahllast zu niedrig. Über die Public API rechnet Haben die Eingangsseite von § 13b weiterhin nicht nach: Buchhaltungsbelege tragen dort keine eigene Steuerart dafür.
+
+Bei Soll-Versteuerung zählen Einnahmen nach Belegdatum. Bei Ist-Versteuerung zählen sie anteilig nach Datum der einzelnen Zahlungen aus dem Zahlungsstatus; Skonto, Mahnkosten, Kursdifferenzen und Forderungsausfälle zählen dabei nicht. Die „Gebühr des Zahlungsverkehrs“ zählt mit: Der Zahlungsdienst (Shopify, PayPal, Etsy) behält sie ein, die Kundin hat aber den vollen Preis gezahlt, das Entgelt mindert sich nicht (§ 10 Abs. 1 Satz 2 UStG). So rechnet auch Lexware Office. Gutschriften mindern die Umsätze.
 
 Lege die übermittelten Voranmeldungen (ELSTER-Protokolle) daneben und vergleiche Monat für Monat. Mit einem [KI-Assistenten](ki-assistenten.md#voranmeldungen-aus-lexware-office-vergleichen) geht das auch im Gespräch, bis auf den einzelnen Beleg. Bemessungsgrundlagen meldet ELSTER in vollen Euro, kleine Abweichungen im Centbereich sind also normal. Größere Abweichungen entstehen, wenn in Lexware Office nachträglich etwas korrigiert, eine Voranmeldung von Hand angepasst oder eine Rechnung storniert wurde, oder wenn [Buchungen ohne Beleg](#buchungen-ohne-beleg) fehlen, weil der Umzug nur über die API lief. Kläre sie vor der Kündigung.
 
@@ -420,7 +432,7 @@ Für eine GmbH oder UG läuft der Umzug genauso. Weil sie bilanziert, kommen zu 
 - Der Client ist noch nicht gegen ein echtes Lexware-Konto gelaufen (siehe Hinweis oben).
 - Buchungen kommen nur aus dem DATEV-Stapel und werden archiviert, nicht in das Journal von Haben übernommen. Bei GmbH und UG wird die Schlussbilanz des letzten Stapeljahres auf deine Bestätigung als [Eröffnung](#eröffnung-aus-dem-datev-stapel-gmbh-und-ug) gebucht; im Einzelunternehmen hältst du Salden für den Jahreswechsel selbst bzw. mit deiner Steuerberatung fest.
 - Der Abgleich prüft Vollständigkeit und Nummern, keine Kontierung. Summen und Umsatzsteuer vergleichst du selbst mit Lexware Office.
-- Die Umsatzsteuer je Monat kennt keine Eingangsseite von § 13b (Kz 46, 47, 84, 85, 67), keine Berichtigungen nach § 17 und keine von Hand geänderten Voranmeldungen.
+- Die Umsatzsteuer je Monat kennt die Eingangsseite von § 13b (Kz 46, 47, 84, 85, 67) und innergemeinschaftliche Erwerbe (Kz 89, 61) nur aus der Sicherung der Web-Oberfläche, nicht über die Public API; Erwerbe zu 7 % (Kz 93) gar nicht. Sie kennt keine Berichtigungen nach § 17 und keine von Hand geänderten Voranmeldungen.
 - Bis zum Stichtag teilweise bezahlte Posten, Gutschriften, Fremdwährung und andere Steuersätze als 19, 7 und 0 % werden nicht als offene Posten übernommen.
 - Bei ungeprüften Belegen ohne Belegdatum nimmt Haben das Anlagedatum; solche Belege haben oft keine Beträge.
 

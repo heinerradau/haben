@@ -18,16 +18,18 @@ import {
   webExportSource,
 } from "@haben/import";
 import {
-  LEGACY_PAYMENT_TYPES,
+  LEGACY_VAT_PAYMENT_TYPES,
   legacyNeutralKind,
   legacyNeutralSums,
   legacyVatByMonth,
+  withLegacySelfAssessed,
   type LegacyNeutralKind,
+  type LegacySelfAssessed,
   type LegacyNeutralSum,
   type Rechtsform,
   type Versteuerung,
 } from "@haben/core";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { loadCompany } from "../stammdaten/index.ts";
 import { decrypt, encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
@@ -464,7 +466,7 @@ export async function legacyVoucherFile(fileId: string) {
 function legacyPayments(v: { source: LegacySource; gross: number; status: string; payment: LegacyPayment | null }) {
   if (paymentHistoryIssue(v)) return [];
   return (v.payment?.items ?? [])
-    .filter((p) => LEGACY_PAYMENT_TYPES.has(p.type) && p.date)
+    .filter((p) => LEGACY_VAT_PAYMENT_TYPES.has(p.type) && p.date)
     .map((p) => ({ date: p.date, amount: Math.sign(v.gross) * Math.abs(p.amount) }));
 }
 
@@ -486,6 +488,16 @@ function taxTypeOf(t: string) {
 }
 const TAX_TYPE = sql<string | null>`${taxTypeOf("lexoffice_vouchers")}`;
 const TAX_SUB_TYPE = sql<string | null>`lexoffice_vouchers.raw->'taxConditions'->>'taxSubType'`;
+
+/**
+ * Was withLegacySelfAssessed aus der Antwort der Web-Oberfläche braucht (Positionen mit Steuerschlüssel und Kategorie,
+ * brutto oder netto), statt der ganzen Antwort mit Zahlungen und Bildern. Andere Herkünfte: null.
+ */
+function selfAssessedRaw(t: string) {
+  return sql.raw(`case when jsonb_typeof(${t}.raw->'web'->'details'->'bookkeepingVoucherItems') = 'array' then jsonb_build_object('web', jsonb_build_object(
+      'details', jsonb_build_object('bookkeepingVoucherItems', ${t}.raw->'web'->'details'->'bookkeepingVoucherItems', 'taxType', ${t}.raw->'web'->'details'->'taxType'),
+      'capsa', jsonb_build_object('taxType', ${t}.raw->'web'->'capsa'->'taxType'))) end`) as SQL<unknown>;
+}
 
 /** Buchung ohne Beleg aus der Sicherung der Web-Oberfläche: hat keine Datei und braucht keine */
 const WITHOUT_RECEIPT = sql<boolean>`coalesce((lexoffice_vouchers.raw->>'ohneBeleg')::boolean, false)`;
@@ -520,6 +532,7 @@ export async function reconciliation() {
       payDate: sql<string | null>`lexoffice_vouchers.raw->>'payDate'`,
       taxType: TAX_TYPE,
       taxSubType: TAX_SUB_TYPE,
+      selfAssessedRaw: selfAssessedRaw("lexoffice_vouchers"),
       ohneBeleg: WITHOUT_RECEIPT,
       privat: sql<boolean>`coalesce((lexoffice_vouchers.raw->>'privat')::boolean, false)`,
       bbNeutral: sql<boolean>`coalesce((lexoffice_vouchers.raw->>'neutral')::boolean, false)`,
@@ -529,7 +542,11 @@ export async function reconciliation() {
     .from(schema.lexofficeVouchers);
   // Archiviert, aber weder Einnahme noch Ausgabe: im Einzelunternehmen Privates und Geldtransit, in GmbH und UG
   // Gesellschafter, Kapital, Darlehen und Steuern vom Einkommen; sie stehen je Jahr getrennt (neutral)
-  const classified = voucherRows.map((v) => ({ ...v, neutral: neutralKindOf(v, company.rechtsform) }));
+  // § 13b und innergemeinschaftlicher Erwerb: ohne die beim Übernehmen herausgerechnete Vorsteuer (legacy-self-assessed.ts)
+  const classified = voucherRows.map(({ selfAssessedRaw: raw, ...row }) => {
+    const v = withLegacySelfAssessed(row, raw);
+    return { ...v, neutral: neutralKindOf(v, company.rechtsform) };
+  });
   // BuchhaltungsButler-Belege nur als Archiv (Suche, PDF): Einnahme, Ausgabe oder neutral ließe sich aus den Konten nur
   // schätzen. Summen und Steuer kommen für diese Jahre aus dem DATEV-Buchungsstapel desselben Exports.
   const figures = classified.filter((v) => v.source !== "buchhaltungsbutler");
@@ -632,6 +649,7 @@ export async function reconciliation() {
                 payments: legacyPayments(v),
                 taxType: v.taxType,
                 taxSubType: v.taxSubType,
+                selfAssessed: v.selfAssessed,
               })),
             versteuerung,
           ).filter((m) => m.month.startsWith(`${year}-`));
@@ -745,6 +763,8 @@ export interface LegacyVoucherForVat {
   taxes: LegacyTaxRow[];
   taxType: string | null;
   taxSubType: string | null;
+  /** Selbst geschuldete Steuer (§ 13b, innergemeinschaftlicher Erwerb), nach Belegdatum */
+  selfAssessed: LegacySelfAssessed[];
   /** Zahlungen, die bei Ist-Versteuerung als Entgelt zählen */
   payments: { date: string; amount: number }[];
   paymentHistoryIssue: string | null;
@@ -802,12 +822,14 @@ export async function legacyVouchersForPeriod(filter: {
     privat: boolean;
     tax_type: string | null;
     tax_sub_type: string | null;
+    self_assessed_raw: unknown;
     files: number;
   }>(sql`
     select v.id, v.source, ${effectiveType("v")} as type, ${effectiveDirection("v")} as direction, v.number, v.date::text as date, v.status, ${effectiveContactName("v")} as contact_name, v.currency, v.net, v.tax, v.gross,
       ${effectiveTaxes("v")} as taxes, ${effectivePayment("v")} as payment, v.categories, coalesce((v.raw->>'privat')::boolean, false) as privat,
       ${taxTypeOf("v")} as tax_type,
       v.raw->'taxConditions'->>'taxSubType' as tax_sub_type,
+      ${selfAssessedRaw("v")} as self_assessed_raw,
       (select count(*)::int from lexoffice_voucher_files f where f.voucher_id = v.id) as files
     from lexoffice_vouchers v
     where (v.date::text like ${like}
@@ -816,7 +838,7 @@ export async function legacyVouchersForPeriod(filter: {
           ? sql`or (${effectiveDirection("v")} = 'einnahme' and exists (
               select 1 from jsonb_array_elements(coalesce((${effectivePayment("v")})->'items', '[]'::jsonb)) i
               where i->>'date' like ${like} and i->>'type' in (${sql.join(
-                [...LEGACY_PAYMENT_TYPES].map((t) => sql`${t}`),
+                [...LEGACY_VAT_PAYMENT_TYPES].map((t) => sql`${t}`),
                 sql`, `,
               )})))`
           : sql``
@@ -828,7 +850,10 @@ export async function legacyVouchersForPeriod(filter: {
     order by v.date, v.number`);
   // Was weder Einnahme noch Ausgabe ist, geht nicht in die Umsatzsteuer ein, wie im Abgleich; es steht summiert daneben
   const { rechtsform } = await loadCompany();
-  const classified = [...rows].map((r) => ({ ...r, neutral: neutralKindOf(r, rechtsform) }));
+  const classified = [...rows].map(({ self_assessed_raw: raw, ...row }) => {
+    const r = withLegacySelfAssessed({ ...row, net: Number(row.net), tax: Number(row.tax), gross: Number(row.gross) }, raw);
+    return { ...r, neutral: neutralKindOf(r, rechtsform) };
+  });
   const neutral = legacyNeutralSums(classified.flatMap((r) => (r.neutral ? [{ kind: r.neutral, direction: r.direction, gross: Number(r.gross) }] : [])));
   const all = classified
     .filter((r) => !r.neutral)
@@ -847,6 +872,7 @@ export async function legacyVouchersForPeriod(filter: {
       taxes: r.taxes,
       taxType: r.tax_type,
       taxSubType: r.tax_sub_type,
+      selfAssessed: r.selfAssessed,
       payments: legacyPayments({ source: r.source, status: r.status, gross: Number(r.gross), payment: r.payment }),
       paymentHistoryIssue: paymentHistoryIssue({ source: r.source, status: r.status, gross: Number(r.gross), payment: r.payment }),
       files: Number(r.files),

@@ -1,3 +1,5 @@
+import type { LegacySelfAssessed } from "./legacy-self-assessed.ts";
+import { LEGACY_PAYMENT_TYPES } from "./legacy-takeover.ts";
 import type { BasisPoints, Cents } from "./money.ts";
 import { paidTaxShares, type Versteuerung } from "./posting.ts";
 
@@ -15,6 +17,8 @@ export interface LegacyVatVoucher {
   taxType?: string | null;
   /** taxConditions.taxSubType: "distanceSales" oder "electronicServices" bei Umsätzen über das OSS-Verfahren */
   taxSubType?: string | null;
+  /** Steuer, die der Empfänger selbst schuldet (§ 13b, innergemeinschaftlicher Erwerb); siehe withLegacySelfAssessed */
+  selfAssessed?: LegacySelfAssessed[];
 }
 
 export interface LegacyVatMonth {
@@ -43,7 +47,28 @@ export interface LegacyVatMonth {
   /** Umsätze zu anderen Sätzen (0 %, Altsätze 16 %/5 %) und unbekannte Steuerarten, nur zur Information */
   otherBase: Cents;
   kz66: Cents;
+  /** Leistungen nach § 13b Abs. 1 UStG aus dem EU-Ausland, Netto und Steuer */
+  kz46: Cents;
+  kz47: Cents;
+  /** Andere Leistungen nach § 13b UStG, hier aus dem Drittland, Netto und Steuer */
+  kz84: Cents;
+  kz85: Cents;
+  /** Vorsteuer aus Leistungen nach § 13b UStG */
+  kz67: Cents;
+  /** Innergemeinschaftliche Erwerbe zu 19 %, Netto und die Steuer daraus */
+  kz89: Cents;
+  tax89: Cents;
+  /** Vorsteuer aus innergemeinschaftlichen Erwerben */
+  kz61: Cents;
 }
+
+/**
+ * Zahlungsarten, die bei Ist-Versteuerung als vereinnahmtes Entgelt zählen: alles, was Geld bewegt, und die Gebühr des
+ * Zahlungsverkehrs (`paymentFee`). Die Gebühr behält der Zahlungsdienst (Shopify, PayPal, Etsy) beim Kunden ein; der
+ * Kunde hat den vollen Preis gezahlt, das Entgelt mindert sich nicht (§ 10 Abs. 1 Satz 2 UStG). Lexware Office zählt sie
+ * ebenso mit. Skonto, Mahnkosten, Kursdifferenz und Forderungsausfall zählen weiterhin nicht.
+ */
+export const LEGACY_VAT_PAYMENT_TYPES: ReadonlySet<string> = new Set([...LEGACY_PAYMENT_TYPES, "paymentFee"]);
 
 type Bucket = "regulaer" | "kz87" | "kz41" | "kz43" | "kz21" | "kz45" | "kz60" | "steuerfrei" | "oss" | "otherBase";
 
@@ -90,12 +115,22 @@ function emptyMonth(month: string): LegacyVatMonth {
     oss: 0,
     otherBase: 0,
     kz66: 0,
+    kz46: 0,
+    kz47: 0,
+    kz84: 0,
+    kz85: 0,
+    kz67: 0,
+    kz89: 0,
+    tax89: 0,
+    kz61: 0,
   };
 }
 
 /**
  * Umsatzsteuer je Monat aus den Lexoffice-Belegen, zum Abgleich mit den übermittelten Voranmeldungen.
  * Einnahmen: Soll nach Belegdatum, Ist anteilig nach Zahlungsdatum. Vorsteuer nach Belegdatum.
+ * Selbst geschuldete Steuer (§ 13b, innergemeinschaftlicher Erwerb) nach Belegdatum, auch bei Ist-Versteuerung: Sie
+ * entsteht mit der Leistung bzw. der Rechnung, nicht mit der Zahlung (§ 13b Abs. 1 und 2, § 13 Abs. 1 Nr. 6 UStG).
  * Die Steuerart des Belegs entscheidet über die Kennzahl (siehe TAX_TYPES).
  * Ergebnis aufsteigend nach Monat; Monate ohne Werte fehlen.
  */
@@ -129,7 +164,24 @@ export function legacyVatByMonth(vouchers: LegacyVatVoucher[], versteuerung: Ver
 
   for (const voucher of vouchers) {
     if (voucher.direction === "ausgabe") {
-      at(voucher.date).kz66 += voucher.tax;
+      const month = at(voucher.date);
+      month.kz66 += voucher.tax;
+      for (const item of voucher.selfAssessed ?? []) {
+        if (item.kind === "igErwerb") {
+          month.kz89 += item.base;
+          month.tax89 += item.tax;
+          month.kz61 += item.tax;
+        } else {
+          if (item.kind === "eu13b") {
+            month.kz46 += item.base;
+            month.kz47 += item.tax;
+          } else {
+            month.kz84 += item.base;
+            month.kz85 += item.tax;
+          }
+          month.kz67 += item.tax;
+        }
+      }
       continue;
     }
     const { bucket, byVoucherDate } = classify(voucher.taxType, voucher.taxSubType);
