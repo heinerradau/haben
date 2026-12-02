@@ -71,15 +71,19 @@ export interface Steuerbuchung {
 export async function steuerbuchung(
   tx: Tx,
   company: { kontenrahmen: Kontenrahmen; rechtsform: Rechtsform },
-  bank: { bookingDate: string; counterpartyName: string },
+  bank: { bookingDate: string; counterpartyName: string; purpose: string | null },
   angabe: Steuerangabe,
   amount: Cents,
 ): Promise<Steuerbuchung> {
-  const kontierung = steuerKontierung(angabe, amount, bank.bookingDate, company.kontenrahmen, company.rechtsform);
+  const privatesKonto = bank.purpose === "privat";
+  const kontierung = steuerKontierung(angabe, amount, bank.bookingDate, company.kontenrahmen, company.rechtsform, privatesKonto);
   if (!kontierung.ok) throw new SteuerzahlungError(kontierung.fehler);
   const ausRueckstellung = kontierung.rueckstellung
     ? Math.min(-amount, await offeneRueckstellung(tx, kontierung.rueckstellung, angabe.jahr, bank.bookingDate, company.kontenrahmen))
     : 0;
+  // Privates Konto (#866, #873): Die Steuern des Inhabers und die einbehaltene Kapitalertragsteuer lehnt schon die
+  // Kontierung ab, weil sie dort kein Geschäftsvorfall sind. Alles andere bucht gegen die Bank und wird in bookPart
+  // einmal für jede Buchungsart auf Entnahme bzw. Einlage umgestellt (privatKontoPosting).
   return {
     lines: steuerzahlungPosting(kontierung, amount, ausRueckstellung, company.kontenrahmen),
     description: `${steuerzahlungText(angabe, amount)} · ${bank.counterpartyName || "Finanzamt"}`,

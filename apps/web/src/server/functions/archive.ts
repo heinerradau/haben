@@ -3,9 +3,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
   accountTotals,
-  addArchiveFile,
+  archiveUpload,
   ARCHIVE_KINDS,
-  ArchiveError,
   datevAbschluss,
   listArchiveFiles,
   listDatevBookings,
@@ -20,7 +19,6 @@ import {
 import {
   cancelImport,
   connectionStatus,
-  latestImport,
   legacyVoucherDetail,
   listLegacyVouchers,
   reconciliation,
@@ -29,13 +27,12 @@ import {
   startImport,
   startWebImport,
 } from "../modules/archiv/index.ts";
-import { openItemsOverview, takeOverAll, takeOverLegacyItem } from "../modules/archiv/index.ts";
+import { decideAccountingType, openItemsOverview, takeOverAll, takeOverLegacyItem } from "../modules/archiv/index.ts";
 import {
   accountableImportStatus,
   AccountableError,
   analyseAccountableUpload,
   cancelAccountableImport as cancelAccountable,
-  discardAccountableUpload,
   latestAccountableImport,
   MAX_ACCOUNTABLE_SIZE as MAX_ACCOUNTABLE,
   startAccountableImport as startAccountable,
@@ -48,7 +45,18 @@ import {
   sevdeskConnectionStatus,
   startSevdeskImport as startSevdesk,
 } from "../modules/archiv/index.ts";
+import {
+  FASTBILL_PLANS,
+  fastbillConnectionStatus,
+  fastbillDatevYears,
+  fastbillReceiptsOverview,
+  fastbillUsage,
+  latestFastbillImport,
+} from "../modules/archiv/index.ts";
+import { latestMocoImport, mocoConnectionStatus } from "../modules/archiv/index.ts";
 import { bbSummary, latestBuchhaltungsbutlerImport, MAX_BB_EXPORT_SIZE, previewBbExport, startBuchhaltungsbutlerImport } from "../modules/archiv/index.ts";
+import { latestSevdeskExportImport, openingBalanceOverview } from "../modules/archiv/index.ts";
+import { latestWisoImport, MAX_WISO_CSV_SIZE, previewWisoCsv, startWisoImport, wisoSummary } from "../modules/archiv/index.ts";
 import { authMiddleware } from "../middleware.ts";
 import { UserError } from "../errors.ts";
 import { detailId, yearSchema } from "./schemas.ts";
@@ -72,6 +80,16 @@ export const getMigration = createServerFn({ method: "GET" })
       orderArchive,
       externalImports,
       bbImport,
+      wisoImport,
+      fastbillConnection,
+      fastbillCallsUsed,
+      fastbillImport,
+      fastbillReceipts,
+      fastbillDatev,
+      sevdeskExportImport,
+      openingBalances,
+      mocoConnection,
+      mocoImport,
     ] = await Promise.all([
       connectionStatus(),
       reconciliation(),
@@ -83,16 +101,38 @@ export const getMigration = createServerFn({ method: "GET" })
       orderArchiveOverview(),
       externalImportOverview(),
       latestBuchhaltungsbutlerImport(),
+      latestWisoImport(),
+      fastbillConnectionStatus(),
+      fastbillUsage(),
+      latestFastbillImport(),
+      fastbillReceiptsOverview(),
+      fastbillDatevYears(),
+      latestSevdeskExportImport(),
+      openingBalanceOverview(data.stichtag),
+      mocoConnectionStatus(),
+      latestMocoImport(),
     ]);
     return {
       connection,
       sevdeskConnection,
       sevdeskImport,
+      sevdeskExportImport,
+      fastbillConnection,
+      fastbillUsage: fastbillCallsUsed,
+      fastbillImport,
+      fastbillPlans: FASTBILL_PLANS.map((p) => ({ ...p })),
+      fastbillReceipts,
+      /** Jahre ohne Buchungsstapel für das Skript public/fastbill-datev.js */
+      fastbillDatevYears: fastbillDatev,
+      mocoConnection,
+      mocoImport,
       bbImport,
+      wisoImport,
       accountableImport,
       openItems,
       cutoff,
       cutoffError,
+      ...openingBalances,
       ...check,
       orderArchive,
       externalImports,
@@ -105,11 +145,6 @@ export const getMigration = createServerFn({ method: "GET" })
       kinds: Object.entries(ARCHIVE_KINDS).map(([value, label]) => ({ value: value as ArchiveKind, label })),
     };
   });
-
-export const getImportStatus = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
-  .validator(z.object({ source: z.enum(["lexoffice", "sevdesk"]) }))
-  .handler(async ({ data }) => (data.source === "sevdesk" ? latestSevdeskImport() : latestImport()));
 
 export const saveLexofficeKey = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -192,6 +227,24 @@ export const importBuchhaltungsbutler = createServerFn({ method: "POST" })
   .validator(bbFiles)
   .handler(async ({ data, context }) => startBuchhaltungsbutlerImport(context.user.id, await bbParts(data.files)));
 
+function wisoFile(input: unknown): { file: File } {
+  if (!(input instanceof FormData)) throw new UserError("FormData erwartet");
+  const file = input.get("file");
+  if (!(file instanceof File) || file.size === 0) throw new UserError("Keine Datei ausgewählt.");
+  if (file.size > MAX_WISO_CSV_SIZE) throw new UserError("Die Datei ist größer als 100 MB.");
+  return { file };
+}
+
+export const previewWisoImport = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(wisoFile)
+  .handler(async ({ data }) => wisoSummary(await previewWisoCsv(new Uint8Array(await data.file.arrayBuffer()))));
+
+export const importWiso = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(wisoFile)
+  .handler(async ({ data, context }) => startWisoImport(context.user.id, new Uint8Array(await data.file.arrayBuffer()), data.file.name));
+
 /*
  * Accountable hat keine API: Der Export (ZIP je Geschäftsjahr) wird hochgeladen, geprüft und erst auf Knopfdruck
  * übernommen. Die Analyse liefert, was der Export enthält, bevor etwas geschrieben wird.
@@ -231,13 +284,6 @@ export const getAccountableStatus = createServerFn({ method: "GET" })
   });
 
 /** Hochgeladenen Export wieder verwerfen (falsche Datei); angestoßene Läufe bleiben davon unberührt. */
-export const discardAccountableExport = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
-  .handler(async () => {
-    discardAccountableUpload();
-    return { ok: true };
-  });
-
 const kindSchema = z.enum(Object.keys(ARCHIVE_KINDS) as [ArchiveKind, ...ArchiveKind[]]);
 
 export const uploadArchiveFiles = createServerFn({ method: "POST" })
@@ -260,16 +306,10 @@ export const uploadArchiveFiles = createServerFn({ method: "POST" })
     };
   })
   .handler(async ({ data, context }) => {
-    const results: { filename: string; bookings?: number; warnings?: string[]; error?: string }[] = [];
+    const results: Awaited<ReturnType<typeof archiveUpload>> = [];
     for (const file of data.files) {
-      try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const result = await addArchiveFile(context.user.id, { bytes, filename: file.name, kind: data.kind, year: data.year, note: data.note });
-        results.push({ filename: file.name, bookings: result.bookings, warnings: result.warnings });
-      } catch (error) {
-        if (!(error instanceof ArchiveError)) throw error;
-        results.push({ filename: file.name, error: error.message });
-      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      results.push(...(await archiveUpload(context.user.id, { bytes, filename: file.name, kind: data.kind, year: data.year, note: data.note })));
     }
     return results;
   });
@@ -295,6 +335,11 @@ export const getLegacyVoucher = createServerFn({ method: "GET" })
     return detail;
   });
 
+export const decideLegacyAccountingType = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({ id: z.uuid(), kind: z.enum(["erloes", "aufwand"]) }))
+  .handler(async ({ data, context }) => decideAccountingType(context.user.id, data.id, data.kind));
+
 export const getDatevBookings = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .validator(
@@ -302,6 +347,8 @@ export const getDatevBookings = createServerFn({ method: "GET" })
       year: yearSchema,
       search: z.string().max(100).default(""),
       unmatched: z.boolean().default(false),
+      /** Eigene Gruppe „Aufladung ohne Bezug“ (#1356) */
+      aufladung: z.boolean().default(false),
       page: z.number().int().min(0).default(0),
     }),
   )

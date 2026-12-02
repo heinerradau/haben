@@ -2,7 +2,7 @@ import { formatEuro, type Geschaeftsbereich } from "@haben/core";
 import { Link } from "@tanstack/react-router";
 import { formatDate } from "../../lib/format.ts";
 import type { PostenListe } from "../../server/modules/geschaeft/index.ts";
-import { ScrollTable } from "../ScrollTable.tsx";
+import { ScrollBox, ScrollTable } from "../ScrollTable.tsx";
 
 const QUELLE_LABEL = { hand: "von Hand", regel: "Regel", offen: "offen" } as const;
 
@@ -39,7 +39,7 @@ export function PostenCard({
           Keine Belege.
         </p>
       ) : (
-        <div className="table-scroll">
+        <ScrollBox label={`Belege zu ${titel}`}>
           <ScrollTable className="report-table">
             <caption className="visually-hidden">Belege zu {titel}, nach Betrag sortiert</caption>
             <thead>
@@ -86,7 +86,7 @@ export function PostenCard({
               ))}
             </tbody>
           </ScrollTable>
-        </div>
+        </ScrollBox>
       )}
     </section>
   );

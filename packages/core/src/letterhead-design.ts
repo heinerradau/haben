@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { ACCENT_PATTERN, DEFAULT_ACCENT } from "./accent.ts";
 import { footerIssues, MAX_FOOTER_COLUMNS, MAX_FOOTER_TEXT, MIN_FOOTER_COLUMNS } from "./footer-template.ts";
+import type { BasisPoints } from "./money.ts";
+import { EINGEBAUTE_LAYOUTS, STANDARD_LAYOUT_ID } from "./layout-katalog.ts";
 
-/** Layout eines Belegs: eingebaut („klassisch“) oder eigenes, hochgeladenes (#113, id aus beleg_layouts) */
+/** Layout eines Belegs: eingebaut (layout-katalog.ts) oder eigenes, hochgeladenes (#113, id aus beleg_layouts) */
 export interface LayoutRef {
   kind: "eingebaut" | "eigen";
   id: string;
@@ -14,9 +16,11 @@ export interface LayoutEntry extends LayoutRef {
   name: string;
 }
 
-export const BUILTIN_LAYOUTS: readonly LayoutEntry[] = [{ kind: "eingebaut", id: "klassisch", name: "Klassisch" }];
+/** Eingebaute Layouts in der Reihenfolge der Auswahl (layout-katalog.ts) */
+export const BUILTIN_LAYOUTS: readonly LayoutEntry[] = EINGEBAUTE_LAYOUTS.map(({ id, name }) => ({ kind: "eingebaut", id, name }));
 
-export const DEFAULT_LAYOUT: LayoutRef = { kind: "eingebaut", id: "klassisch" };
+/** Standard für neue Installationen; bestehende behalten per Migration ihr bisheriges Layout */
+export const DEFAULT_LAYOUT: LayoutRef = { kind: "eingebaut", id: STANDARD_LAYOUT_ID };
 
 /** Belegarten mit eigener Layoutwahl; Storno und Korrektur folgen der Rechnung, sie entstehen aus derselben Vorlage */
 export const LAYOUT_DOCUMENT_TYPES = ["rechnung", "angebot", "auftragsbestaetigung", "lieferschein", "mahnung"] as const;
@@ -39,29 +43,36 @@ export const LOGO_SIZES = {
   l: { height: 24, width: 80 },
 } as const;
 export type LogoSize = keyof typeof LOGO_SIZES;
-export type LogoPosition = "links" | "rechts";
+export type LogoPosition = "links" | "mitte" | "rechts";
 
 /**
- * Schriften der Belege (SIL OFL 1.1, Dateien in packages/einvoice/fonts). PDF/A verlangt eingebettete Schriften, deshalb
+ * Schriften der Belege (SIL OFL 1.1, Dateien in packages/dokumente/fonts). PDF/A verlangt eingebettete Schriften, deshalb
  * eine feste Auswahl statt beliebiger Dateien. Familien wie Typst sie nennt: Es kürzt „Medium“ und „Semibold“ im Namen weg,
- * die Plex-Kürzel „Medm“ und „SmBld“ nicht. Der Browser nimmt die Familie name mit font-weight.
+ * die Plex-Kürzel „Medm“ und „SmBld“ nicht. Der Browser nimmt die Familie name mit font-weight. `serif` ordnet die
+ * Auswahl der Gestaltung in Schriften mit und ohne Serifen.
  */
 export const LETTERHEAD_FONTS = {
-  "plex-sans": { name: "IBM Plex Sans", regular: "IBM Plex Sans", medium: "IBM Plex Sans Medm", semibold: "IBM Plex Sans SmBld" },
-  "plex-serif": { name: "IBM Plex Serif", regular: "IBM Plex Serif", medium: "IBM Plex Serif Medm", semibold: "IBM Plex Serif SmBld" },
-  "source-sans": { name: "Source Sans 3", regular: "Source Sans 3", medium: "Source Sans 3", semibold: "Source Sans 3" },
-  "fira-sans": { name: "Fira Sans", regular: "Fira Sans", medium: "Fira Sans", semibold: "Fira Sans" },
-  figtree: { name: "Figtree", regular: "Figtree", medium: "Figtree", semibold: "Figtree" },
-  inter: { name: "Inter", regular: "Inter", medium: "Inter", semibold: "Inter" },
-  "libre-franklin": { name: "Libre Franklin", regular: "Libre Franklin", medium: "Libre Franklin", semibold: "Libre Franklin" },
-  literata: { name: "Literata", regular: "Literata", medium: "Literata", semibold: "Literata" },
-  lora: { name: "Lora", regular: "Lora", medium: "Lora", semibold: "Lora" },
-  "nunito-sans": { name: "Nunito Sans", regular: "Nunito Sans", medium: "Nunito Sans", semibold: "Nunito Sans" },
+  "plex-sans": { name: "IBM Plex Sans", regular: "IBM Plex Sans", medium: "IBM Plex Sans Medm", semibold: "IBM Plex Sans SmBld", serif: false },
+  "plex-serif": { name: "IBM Plex Serif", regular: "IBM Plex Serif", medium: "IBM Plex Serif Medm", semibold: "IBM Plex Serif SmBld", serif: true },
+  "source-sans": { name: "Source Sans 3", regular: "Source Sans 3", medium: "Source Sans 3", semibold: "Source Sans 3", serif: false },
+  "fira-sans": { name: "Fira Sans", regular: "Fira Sans", medium: "Fira Sans", semibold: "Fira Sans", serif: false },
+  figtree: { name: "Figtree", regular: "Figtree", medium: "Figtree", semibold: "Figtree", serif: false },
+  inter: { name: "Inter", regular: "Inter", medium: "Inter", semibold: "Inter", serif: false },
+  "libre-franklin": { name: "Libre Franklin", regular: "Libre Franklin", medium: "Libre Franklin", semibold: "Libre Franklin", serif: false },
+  literata: { name: "Literata", regular: "Literata", medium: "Literata", semibold: "Literata", serif: true },
+  lora: { name: "Lora", regular: "Lora", medium: "Lora", semibold: "Lora", serif: true },
+  "nunito-sans": { name: "Nunito Sans", regular: "Nunito Sans", medium: "Nunito Sans", semibold: "Nunito Sans", serif: false },
 } as const;
 export type LetterheadFont = keyof typeof LETTERHEAD_FONTS;
 
 /** Briefpapier nur auf der ersten Seite oder auf allen */
 export type BackgroundPages = "erste" | "alle";
+
+/** Stelle der Pflichtangaben einer GmbH oder UG im Fuß (#1651); „layout“ = die Vorgabe des Layouts (footer-legal.ts) */
+export type LegalPosition = "layout" | "spalte" | "zeile";
+
+/** Spalten des Fußes oben oder unten bündig (#2046), für alle gemeinsam; die Randspalte von Elegant und Atelier stapelt sie */
+export type FooterAlign = "oben" | "unten";
 
 /** Was die Gestaltung auf dem Blatt ändert, ohne Inhalt und Layoutwahl */
 export interface LetterheadOptions {
@@ -74,9 +85,21 @@ export interface LetterheadOptions {
   itemNumber: boolean;
   /** Spalte USt je Position; bei mehreren Steuersätzen bleibt sie stehen, siehe showsVatColumn */
   vatColumn: boolean;
-  /** Eigene Spalten der Fußzeile mit Platzhaltern; null = automatisch aus den Firmendaten */
+  /** Eigene Spalten der Fußzeile mit Platzhaltern; null = noch nie welche gespeichert */
   footerColumns: string[] | null;
-  font: LetterheadFont;
+  /**
+   * Eigene Fußzeile an; aus bleiben die Spalten gespeichert und gelten beim Einschalten wieder (#1651). Fehlt = an, sobald
+   * Spalten da sind, wie vor #1651 (designWithDefaults setzt es immer)
+   */
+  footerCustom?: boolean;
+  legalPosition: LegalPosition;
+  footerAlign: FooterAlign;
+  /** Deutet den Trenner für ausgerichtete Werte nur nach ausdrücklichem Einschalten. */
+  footerAlignValues?: boolean;
+  /** Schrift der Belege; „layout“ = die Vorgabe des jeweiligen Layouts */
+  font: LetterheadFont | "layout";
+  /** Akzentfarbe aus dem Layout statt der eigenen (accent); gilt, solange nichts eigenes gewählt ist */
+  accentFromLayout: boolean;
   backgroundPages: BackgroundPages;
   /** Das Briefpapier trägt selbst Fußzeile und Pflichtangaben; gilt nur, solange eines hinterlegt ist */
   footerHidden: boolean;
@@ -84,7 +107,11 @@ export interface LetterheadOptions {
 
 /** Gestaltung eines Briefkopf-Profils (#113). Neue Einstellungen brauchen eine Vorgabe in DEFAULT_DESIGN, ältere Zeilen kennen sie nicht */
 export interface LetterheadDesign extends LetterheadOptions {
+  footerCustom: boolean;
+  footerAlignValues: boolean;
   layouts: LayoutAssignment;
+  /** Gewählte Optionen je eingebautem Layout, etwa { atelier: { fuss: "rechts" } }; aufgelöst mit layoutOptionen */
+  layoutOptions: Record<string, Record<string, string>>;
   /** #RRGGBB */
   accent: string;
 }
@@ -98,21 +125,33 @@ export const DEFAULT_OPTIONS: LetterheadOptions = {
   itemNumber: true,
   vatColumn: true,
   footerColumns: null,
-  font: "plex-sans",
+  legalPosition: "layout",
+  footerAlign: "oben",
+  font: "layout",
+  accentFromLayout: true,
   backgroundPages: "erste",
   footerHidden: false,
 };
 
 export const DEFAULT_DESIGN: LetterheadDesign = {
   ...DEFAULT_OPTIONS,
+  footerCustom: false,
+  footerAlignValues: false,
   layouts: Object.fromEntries(LAYOUT_DOCUMENT_TYPES.map((type) => [type, DEFAULT_LAYOUT])) as LayoutAssignment,
+  layoutOptions: {},
   accent: DEFAULT_ACCENT,
 };
 
 /** Vervollständigt gespeicherte Gestaltung um Einstellungen, die es beim Speichern noch nicht gab */
 export function designWithDefaults(stored: Partial<LetterheadDesign> | null | undefined): LetterheadDesign {
-  return { ...DEFAULT_DESIGN, ...stored, layouts: { ...DEFAULT_DESIGN.layouts, ...stored?.layouts } };
+  // Vor #1651 hieß „aus“ footerColumns: null; gespeicherte Spalten waren also immer an
+  const footerCustom = stored?.footerCustom ?? Boolean(stored?.footerColumns);
+  return { ...DEFAULT_DESIGN, ...stored, footerCustom, layouts: { ...DEFAULT_DESIGN.layouts, ...stored?.layouts } };
 }
+
+/** Die eigenen Spalten, die gerade gelten; null = automatische Fußzeile */
+export const activeFooterColumns = (options: Pick<LetterheadOptions, "footerColumns"> & { footerCustom?: boolean }): string[] | null =>
+  options.footerCustom !== false ? options.footerColumns : null;
 
 /**
  * Die Spalte darf nur entfallen, wenn alle Positionen denselben Satz haben: Dann nennt ihn die Summe eindeutig. Bei mehreren
@@ -121,22 +160,28 @@ export function designWithDefaults(stored: Partial<LetterheadDesign> | null | un
 export const showsVatColumn = (vatColumn: boolean, rates: number): boolean => vatColumn || rates > 1;
 
 /** Steuersätze in den Zeilen des Blatts; anders als die Summen zählen optionale und alternative Positionen eines Angebots mit */
-export const distinctVatRates = (lines: readonly { taxRate: number }[]): number => new Set(lines.map((line) => line.taxRate)).size;
+export const distinctVatRates = (lines: readonly { taxRate: BasisPoints }[]): number => new Set(lines.map((line) => line.taxRate)).size;
 
 /** Was das Panel und die Einstellungen ändern dürfen; die Layoutwahl kommt mit dem zweiten Layout dazu */
 export const letterheadDesignInputSchema = z
   .object({
     accent: z.string().regex(ACCENT_PATTERN),
     logoSize: z.enum(["s", "m", "l"]),
-    logoPosition: z.enum(["links", "rechts"]),
+    logoPosition: z.enum(["links", "mitte", "rechts"]),
     foldMarks: z.boolean(),
     giroCode: z.boolean(),
     customerNumber: z.boolean(),
     itemNumber: z.boolean(),
     vatColumn: z.boolean(),
-    font: z.enum(Object.keys(LETTERHEAD_FONTS) as [LetterheadFont, ...LetterheadFont[]]),
+    font: z.enum(["layout", ...Object.keys(LETTERHEAD_FONTS)] as ["layout", ...LetterheadFont[]]),
+    accentFromLayout: z.boolean(),
+    layoutOptions: z.record(z.string().max(64), z.record(z.string().max(64), z.string().max(64))),
     backgroundPages: z.enum(["erste", "alle"]),
     footerHidden: z.boolean(),
+    footerCustom: z.boolean(),
+    legalPosition: z.enum(["layout", "spalte", "zeile"]),
+    footerAlign: z.enum(["oben", "unten"]),
+    footerAlignValues: z.boolean(),
     footerColumns: z
       .array(z.string().max(MAX_FOOTER_TEXT))
       .min(MIN_FOOTER_COLUMNS)

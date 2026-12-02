@@ -7,6 +7,7 @@ import { formatDate, formatDateTime } from "../../lib/format.ts";
 import { useAction } from "../../lib/use-action.ts";
 import { createSepaTransferFn, getTransferPage } from "../../server/functions/sepa.ts";
 import { Field } from "../../components/Field.tsx";
+import { menueGruppe } from "../../lib/menue-gruppe.ts";
 
 export const Route = createFileRoute("/_app/ueberweisungen")({
   loader: () => getTransferPage(),
@@ -26,14 +27,23 @@ function TransferPage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Ausgaben</div>
+          <div className="eyebrow">{menueGruppe("/ueberweisungen")}</div>
           <h1>Überweisungen</h1>
         </div>
       </div>
-      <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
-        Offene <Link to="/belege">Belege</Link> als SEPA-Datei (pain.001) zum Hochladen ins Online-Banking. Gebucht wird dabei nichts: Bezahlt ist ein Beleg
-        erst, wenn der <Link to="/bank">Bankabgleich</Link> die Abbuchung zuordnet. Die Referenz jeder Überweisung hilft ihm dabei.
-      </p>
+      <div className="muted small" style={{ maxWidth: 760 }}>
+        <ol style={{ margin: "0 0 8px", paddingLeft: 20 }}>
+          <li>
+            Konto, Ausführungsdatum und offene <Link to="/belege">Belege</Link> auswählen.
+          </li>
+          <li>Datei erzeugen: Haben legt sie im SEPA-Format (pain.001) an und lädt sie herunter.</li>
+          <li>Die Datei im Online-Banking hochladen. Erst dort geht das Geld raus.</li>
+        </ol>
+        <p style={{ margin: 0 }}>
+          Gebucht wird dabei nichts: Bezahlt ist ein Beleg erst, wenn der <Link to="/bank">Bankabgleich</Link> die Abbuchung zuordnet. Die Referenz jeder
+          Überweisung hilft ihm dabei.
+        </p>
+      </div>
       <TransferForm data={data} />
       <TransferFiles data={data} />
     </>
@@ -104,7 +114,7 @@ function TransferForm({ data }: { data: Data }) {
     <form className="card" onSubmit={onSubmit} aria-label="SEPA-Überweisung erzeugen">
       <h2 style={{ margin: 0, fontSize: 16 }}>Offene Belege</h2>
       <div className="form-grid">
-        <Field label="Auftraggeberkonto">
+        <Field label="Konto, von dem das Geld abgeht (Auftraggeberkonto)">
           {(control) => (
             <select {...control} name="account" defaultValue={data.accounts.find((a) => a.purpose === "geschaeft")?.id ?? data.accounts[0]!.id}>
               {data.accounts.map((a) => (
@@ -121,7 +131,7 @@ function TransferForm({ data }: { data: Data }) {
       </div>
       {data.candidates.length === 0 ? (
         <p className="muted" style={{ margin: 0 }}>
-          Keine offenen Belege, die per Bank zu bezahlen sind.
+          Keine offenen Belege, die per Bank zu bezahlen sind; neue legst du unter <Link to="/belege">Belege</Link> ab.
         </p>
       ) : (
         <div className="table">
@@ -201,7 +211,7 @@ function CandidateRow(props: {
           </span>
         )}
         {offer && (
-          <label className="checkbox" style={{ minHeight: 28 }}>
+          <label className="checkbox">
             <input type="checkbox" checked={props.skonto} disabled={c.problem !== null} onChange={(e) => props.onSkonto(e.target.checked)} />
             <span className="small">
               {(offer.term.percent / 100).toLocaleString("de-DE", { minimumFractionDigits: 2 })} % Skonto bis {formatDate(offer.until)} abziehen (

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +30,60 @@ function templateName(url: string): string {
 
 /** Die Datenbank dieses Workers (VITEST_POOL_ID: 1 bis maxWorkers); ohne TEST_DATABASE_URL undefined */
 export const testDatabaseUrl = baseUrl && withDatabase(baseUrl, `${databaseName(baseUrl)}_${process.env.VITEST_POOL_ID ?? "1"}`);
+
+/*
+ * Temp-Ordner der Tests: `setup` legt je Lauf $TMPDIR/haben-test-<PID>-… an und setzt TMPDIR, TMP und TEMP darauf. Worker und ihre
+ * Kindprozesse erben das, jedes `tmpdir()` zeigt also in den Ordner des Laufs, den `setup` am Ende löscht. Bricht ein
+ * Lauf ab, ohne aufzuräumen, löscht der nächste Lauf dessen Ordner, sobald der Prozess nicht mehr lebt.
+ */
+const RUN_PREFIX = "haben-test-";
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Löscht Ordner abgebrochener Läufe, deren Prozess nicht mehr läuft; Ordner laufender Läufe bleiben */
+export function removeAbandonedRunDirs(base = tmpdir()): void {
+  for (const name of readdirSync(base)) {
+    const pid = Number(new RegExp(`^${RUN_PREFIX}(\\d+)-`).exec(name)?.[1]);
+    if (pid && pid !== process.pid && !processAlive(pid)) rmSync(join(base, name), { recursive: true, force: true });
+  }
+}
+
+/** Legt den Temp-Ordner eines Laufs unter `base` an, nach dem Aufräumen abgebrochener Läufe; `remove` löscht ihn samt Inhalt */
+export function createRunDir(base = tmpdir()): { root: string; remove: () => void } {
+  removeAbandonedRunDirs(base);
+  const root = mkdtempSync(join(base, `${RUN_PREFIX}${process.pid}-`));
+  return { root, remove: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+/** TMPDIR, TMP und TEMP zeigen auf `dir` (Windows liest TEMP und TMP); die Rückgabe stellt die alten Werte wieder her */
+export function redirectTempDirs(dir: string): () => void {
+  const names = ["TMPDIR", "TMP", "TEMP"] as const;
+  const before = names.map((name) => process.env[name]);
+  for (const name of names) process.env[name] = dir;
+  return () =>
+    names.forEach((name, i) => {
+      if (before[i] === undefined) delete process.env[name];
+      else process.env[name] = before[i];
+    });
+}
+
+/**
+ * Belegordner des Workers: je Worker einer, beim nächsten Aufruf geleert. Ein Ordner je Testdatei sammelte sich sonst
+ * bis zum Ende des Laufs an.
+ */
+export function workerDocumentsDir(): string {
+  const dir = join(tmpdir(), `haben-belege-${process.env.VITEST_POOL_ID ?? "1"}`);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 
 /** Wendet alle Migrationen auf die Datenbank hinter `url` an */
 async function migrateTestDb(url: string): Promise<void> {
@@ -63,7 +117,7 @@ export async function setupTestDb(): Promise<postgres.Sql> {
     BETTER_AUTH_SECRET: "x".repeat(32),
     BETTER_AUTH_URL: "http://localhost:3000",
     HABEN_ENCRYPTION_KEY: process.env.HABEN_ENCRYPTION_KEY ?? randomBytes(32).toString("base64"),
-    DOCUMENTS_DIR: mkdtempSync(join(tmpdir(), "haben-belege-")),
+    DOCUMENTS_DIR: workerDocumentsDir(),
   });
   await recreateDatabase(baseUrl!, databaseName(testDatabaseUrl!), templateName(baseUrl!));
   const sql = postgres(testDatabaseUrl!, { max: 1, onnotice: () => {} });
@@ -79,6 +133,11 @@ export async function setupTestDb(): Promise<postgres.Sql> {
  * anhängbaren Tabellen lehnen Trigger TRUNCATE ab (0201). Die Tests schalten dafür nur in dieser einen Transaktion die
  * Trigger ab, wie ein Replikat (`session_replication_role`, braucht einen Superuser wie den aus compose.yml und der CI);
  * die Sperren selbst bleiben unverändert. Nur für TRUNCATE, damit kein anderer Trigger nebenbei umgangen wird.
+ *
+ * Wird `audit_chain` geleert, legt leeren den Kopf der Kette neu an. Wird `audit_log` geleert, stehen die verbliebenen
+ * Zeilen nur anhängbarer Tabellen (etwa `vat_items_since` aus den Migrationen) nicht mehr darin, und der Abgleich aus 0339
+ * meldete sie. Sie kommen deshalb wieder hinein, wie beim Nachtrag in 0339, mit eingeschalteten Triggern, damit die Kette
+ * sie verkettet; der Stichtag der Hashes beginnt wieder bei 0 (`auditNachtragen`).
  */
 export function leeren(sql: postgres.Sql) {
   return async (strings: TemplateStringsArray, ...values: never[]): Promise<void> => {
@@ -86,14 +145,68 @@ export function leeren(sql: postgres.Sql) {
     await sql.begin(async (tx) => {
       await tx`set local session_replication_role = replica`;
       await tx(strings, ...values);
+      if (/\baudit_chain\b/.test(strings.join(""))) await tx`insert into audit_chain (id, seq, hash) values (1, 0, haben_audit_genesis())`;
+      if (/\baudit_log\b/.test(strings.join(""))) {
+        await tx`set local session_replication_role = origin`;
+        await auditNachtragen(tx);
+      }
     });
   };
 }
 
-/** globalSetup von Vitest: migriert einmal je Lauf die Vorlage; ohne TEST_DATABASE_URL nichts zu tun */
-export async function setup(): Promise<void> {
-  if (!baseUrl) return;
-  const template = templateName(baseUrl);
-  await recreateDatabase(baseUrl, template);
-  await migrateTestDb(withDatabase(baseUrl, template));
+/**
+ * Trägt jede Zeile der nur anhängbaren Tabellen ohne Eintrag ins Audit-Log ein (wie der Nachtrag in 0339), nach einem
+ * geleerten `audit_log`. Der Stichtag der Hashes (`audit_hash_since`, 0356) beginnt dann wieder bei 0, mit eigenem
+ * Eintrag, sonst meldete die Prüfung ihn als nicht belegt.
+ */
+export async function auditNachtragen(tx: postgres.TransactionSql): Promise<void> {
+  const [stichtag] = await tx<{ neu: boolean }[]>`select to_regclass('audit_hash_since') is not null
+    and not exists (select 1 from audit_log where table_name = 'audit_hash_since') as neu`;
+  if (stichtag?.neu) {
+    await tx`set local session_replication_role = replica`;
+    await tx`truncate audit_hash_since`;
+    await tx`set local session_replication_role = origin`;
+    await tx`insert into audit_hash_since (id, seq) values (1, 0)`;
+  }
+  // Wie haben_audit: ab 0356 mit den Hashes von PDF und XML, sonst meldete die Prüfung die Zeile
+  const [hashFunktion] = await tx<{ da: boolean }[]>`select to_regprocedure('haben_audit_omitted_sha256(anyelement)') is not null as da`;
+  const hashes = hashFunktion?.da ? " || haben_audit_omitted_sha256(t)" : "";
+  await tx.unsafe(`DO $$
+    DECLARE tbl text;
+    BEGIN
+      FOREACH tbl IN ARRAY haben_audited_append_only_tables() LOOP
+        EXECUTE format($q$
+          INSERT INTO audit_log (actor, table_name, row_id, action, old_value, new_value)
+          SELECT 'test:leeren', %1$L, coalesce(x.j ->> 'id', (x.j ->> 'year') || coalesce(':' || (x.j ->> 'contact_id'), '')),
+                 'INSERT', NULL, x.j
+            FROM (SELECT (to_jsonb(t) - haben_audit_omitted_columns())${hashes} AS j FROM %1$I t) x
+           WHERE NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.table_name = %1$L)
+        $q$, tbl);
+      END LOOP;
+    END $$`);
+}
+
+/**
+ * globalSetup von Vitest: legt den Temp-Ordner des Laufs an und lenkt TMPDIR, TMP und TEMP dorthin (die Worker erben das),
+ * dann migriert es mit TEST_DATABASE_URL einmal je Lauf die Vorlage. Die zurückgegebene Funktion löscht den Temp-Ordner
+ * am Ende des Laufs.
+ */
+export async function setup(): Promise<() => void> {
+  const { root, remove } = createRunDir();
+  const restore = redirectTempDirs(root);
+  // Vitest ruft im Watch-Modus nach einer Änderung der Konfiguration erst teardown, dann wieder setup im selben Prozess
+  const teardown = () => {
+    restore();
+    remove();
+  };
+  if (!baseUrl) return teardown;
+  try {
+    const template = templateName(baseUrl);
+    await recreateDatabase(baseUrl, template);
+    await migrateTestDb(withDatabase(baseUrl, template));
+  } catch (error) {
+    teardown();
+    throw error;
+  }
+  return teardown;
 }

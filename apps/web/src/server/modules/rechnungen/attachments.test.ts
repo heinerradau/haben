@@ -3,6 +3,7 @@ import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { MAX_INVOICE_ATTACHMENTS } from "./attachment-limit.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 type Sent = { attachments?: { filename: string; contentType: string; content: Buffer | string }[] };
 
@@ -12,7 +13,7 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0
 
 describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres)", () => {
   let attachments: typeof import("./attachments.ts");
-  let invoices: typeof import("./invoices.ts");
+  let invoices: typeof import("./index.ts");
   let invoiceMail: typeof import("./invoice-mail.ts");
   let mail: typeof import("../mail/mail.ts");
   let storage: typeof import("../../storage.ts");
@@ -25,7 +26,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
   beforeAll(async () => {
     sql = await setupTestDb();
     attachments = await import("./attachments.ts");
-    invoices = await import("./invoices.ts");
+    invoices = await import("./index.ts");
     invoiceMail = await import("./invoice-mail.ts");
     mail = await import("../mail/mail.ts");
     storage = await import("../../storage.ts");
@@ -48,7 +49,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
   beforeEach(async () => {
     sent.length = 0;
     await leeren(sql)`truncate mail_log, mail_settings, journal_lines, journal_entries, invoice_attachments, invoice_lines, invoices,
-      invoice_number_counters, documents, contact_versions, contacts, company cascade`;
+      invoice_number_counters, documents, contact_versions, contacts, company, seals, audit_log cascade`;
     await sql`insert into company (id, name, strasse, plz, ort, email, telefon, steuernummer, ust_id, bundesland, iban, bic, bank)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '+49 941 123456',
               '198/113/10010', 'DE123456789', 'BY', 'DE89370400440532013000', 'COBADEFFXXX', 'Commerzbank')`;
@@ -134,7 +135,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
   it("sperrt die Anhänge mit dem Festschreiben, in der App und in der Datenbank, und versiegelt sie mit der Rechnung", async () => {
     const { id } = await draft();
     const { id: attachmentId } = await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Stundenzettel"), filename: "stundenzettel.pdf" });
-    await invoices.finalizeInvoice(actor, id);
+    await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
 
     await expect(attachments.addInvoiceAttachment(actor, id, { bytes: pdf("später"), filename: "spaeter.pdf" })).rejects.toThrow(/festgeschrieben/);
     await expect(attachments.removeInvoiceAttachment(actor, id, attachmentId)).rejects.toThrow(/festgeschrieben/);
@@ -156,7 +157,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
 
   it("ein Siegel ohne Anhänge in seinen Spalten (vor 0125) ergibt denselben Inhalt wie bisher", async () => {
     const { id } = await draft();
-    await invoices.finalizeInvoice(actor, id);
+    await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
     const [row] = await sql`
       select haben_seal_digest('invoices', ${id}::uuid, s.columns - 'invoice_attachments') as ohne,
              encode(sha256(convert_to(jsonb_build_object(
@@ -191,7 +192,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
     const { id } = await draft("xrechnung-cii");
     const zettel = await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Stundenzettel"), filename: "stundenzettel.pdf" });
     await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Intern"), filename: "intern.pdf" });
-    const final = await invoices.finalizeInvoice(actor, id);
+    const final = await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
     await mail.saveMailSettings(actor, {
       host: "smtp.example.com",
       port: 465,
@@ -238,7 +239,7 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
   it("das Jahresarchiv enthält die Anhänge festgeschriebener Rechnungen mit anhaenge.csv, Entwürfe nicht", async () => {
     const { id } = await draft();
     await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Stundenzettel"), filename: "Stundenzettel September.pdf" });
-    const final = await invoices.finalizeInvoice(actor, id);
+    const final = await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
     const open = await draft();
     await attachments.addInvoiceAttachment(actor, open.id, { bytes: pdf("Entwurf"), filename: "entwurf.pdf" });
 
@@ -253,5 +254,44 @@ describe.skipIf(!testDatabaseUrl)("Zusätzliche Anhänge an Rechnungen (Postgres
     expect(csv).toContain(`${final.number};Stundenzettel September.pdf;${final.number}_Stundenzettel-September.pdf;`);
     expect(csv).toContain(storage.sha256Of(pdf("Stundenzettel")));
     expect(new TextDecoder().decode(zip["pruefsummen.sha256"]!)).toContain(path);
+  });
+
+  it("eine Rechnungskorrektur übernimmt die Anhänge der Rechnung in ihren Entwurf, Storno nicht (#2166)", async () => {
+    const { id } = await draft();
+    await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Stundenzettel"), filename: "stundenzettel.pdf" });
+    await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Leistungsnachweis"), filename: "nachweis.pdf" });
+    await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
+    const original = await attachments.listInvoiceAttachments(id);
+
+    const correction = await invoices.createCorrection(actor, id, "2026-09-15");
+    const copied = await attachments.listInvoiceAttachments(correction.id);
+    const key = (rows: typeof original) => rows.map((a) => [a.filename, a.sha256, a.size]);
+    expect(copied).toHaveLength(2);
+    expect(key(copied)).toEqual(key(original));
+    expect(copied.map((a) => a.id)).not.toEqual(original.map((a) => a.id));
+
+    // Im Entwurf entfernen und ergänzen; die Rechnung behält ihre Anhänge und die Datei bleibt ladbar
+    await attachments.removeInvoiceAttachment(actor, correction.id, copied[0]!.id);
+    await attachments.addInvoiceAttachment(actor, correction.id, { bytes: pdf("neu"), filename: "neu.pdf" });
+    expect(key(await attachments.listInvoiceAttachments(id))).toEqual(key(original));
+    expect(await attachments.loadInvoiceAttachment(original[0]!.id)).not.toBeNull();
+    expect((await attachments.listInvoiceAttachments(correction.id)).map((a) => a.filename).sort()).toEqual(["neu.pdf", copied[1]!.filename].sort());
+    expect(await sql`select * from haben_integrity_problems()`).toEqual([]);
+
+    // Storno wird sofort festgeschrieben und nimmt keine Anhänge mit
+    const other = await draft();
+    await attachments.addInvoiceAttachment(actor, other.id, { bytes: pdf("Stundenzettel"), filename: "stundenzettel.pdf" });
+    await invoices.finalizeInvoice(actor, other.id, kleinunternehmerStand);
+    const storno = await invoices.cancelInvoice(actor, other.id, "2026-09-16");
+    expect(await attachments.listInvoiceAttachments(storno.id)).toEqual([]);
+    expect(await attachments.listInvoiceAttachments(other.id)).toHaveLength(1);
+    expect(await sql`select * from haben_integrity_problems()`).toEqual([]);
+  });
+
+  it("eine Rechnungskorrektur ohne Anhänge an der Rechnung hat keine (#2166)", async () => {
+    const { id } = await draft();
+    await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
+    const correction = await invoices.createCorrection(actor, id, "2026-09-15");
+    expect(await attachments.listInvoiceAttachments(correction.id)).toEqual([]);
   });
 });

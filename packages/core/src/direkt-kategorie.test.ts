@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { computeEuer } from "./euer.ts";
 import {
+  aufladungFehler,
   direktKategorienFuer,
   kategorieAnteil,
   kategorieArt,
   kategorieFehler,
   kategoriePosting,
+  kategorieAnzeige,
+  kategorienMitKonto,
   kategorieText,
+  kategorieVorschlag,
   type KategorieAngabe,
 } from "./direkt-kategorie.ts";
 
@@ -18,6 +22,13 @@ import {
 const balanced = (lines: { debit: number; credit: number }[]) => lines.reduce((s, l) => s + l.debit, 0) === lines.reduce((s, l) => s + l.credit, 0);
 
 const erloese19: KategorieAngabe = { kategorie: "erloese", steuersatz: 1900 };
+
+/*
+ * Nicht steuerbare Einnahme (#1131): echter Schadenersatz ohne Leistungsaustausch (UStAE 1.3 Abs. 1), etwa die Erstattung
+ * einer Plattform für verlorene Ware; Konto SKR03 2742, SKR04 4970 „Versicherungsentschädigungen und
+ * Schadenersatzleistungen“ (DATEV-Kontenrahmen 2026), ohne Steuerschlüssel.
+ */
+const nichtSteuerbar: KategorieAngabe = { kategorie: "nichtSteuerbar", steuersatz: 0 };
 
 describe("kategorieFehler", () => {
   it("Einnahme mit 19 % oder 7 % ist buchbar, mit anderem Satz nicht", () => {
@@ -38,6 +49,12 @@ describe("kategorieFehler", () => {
     expect(kategorieFehler({ kategorie: "telefon", steuersatz: 1900 }, false)).toMatch(/Vorsteuer/);
   });
 
+  it("Nicht steuerbare Einnahme: nur ohne Steuersatz, nicht als Kleinunternehmer (#1131)", () => {
+    expect(kategorieFehler(nichtSteuerbar, false)).toBeNull();
+    expect(kategorieFehler({ kategorie: "nichtSteuerbar", steuersatz: 1900 }, false)).toMatch(/keine Umsatzsteuer/);
+    expect(kategorieFehler(nichtSteuerbar, true)).toMatch(/Kleinunternehmer/);
+  });
+
   it("lehnt Kategorien ab, die einen Beleg oder ein Verzeichnis brauchen, und unbekannte", () => {
     for (const kategorie of ["anlage", "hardware", "einfuhrumsatzsteuer", "bewirtung", "geschenke"]) {
       expect(kategorieFehler({ kategorie: kategorie as KategorieAngabe["kategorie"], steuersatz: 0 }, false)).toMatch(/Beleg/);
@@ -50,6 +67,8 @@ describe("direktKategorienFuer", () => {
   it("Einnahmen und die Ausgabekategorien, die ohne Beleg gehen", () => {
     const keys = direktKategorienFuer().map((k) => k.value);
     expect(keys[0]).toBe("erloese");
+    expect(keys[1]).toBe("nichtSteuerbar");
+    expect(kategorieArt("nichtSteuerbar")).toBe("einnahme");
     expect(keys).toContain("telefon");
     expect(keys).toContain("sonstiges");
     expect(keys).not.toContain("anlage");
@@ -70,6 +89,7 @@ describe("kategorieAnteil", () => {
     expect(kategorieAnteil(erloese19, -9_99)).toEqual({ base: -8_39, tax: -1_60 });
     expect(kategorieAnteil({ kategorie: "erloese", steuersatz: 0 }, 50_00)).toEqual({ base: 50_00, tax: 0 });
     expect(kategorieAnteil({ kategorie: "telefon", steuersatz: 0 }, -35_70)).toEqual({ base: -35_70, tax: 0 });
+    expect(kategorieAnteil(nichtSteuerbar, 12_50)).toEqual({ base: 12_50, tax: 0 });
   });
 });
 
@@ -103,9 +123,9 @@ describe("kategoriePosting", () => {
   it("Kleinunternehmer: Erlöse nach § 19 UStG ohne Steuer", () => {
     expect(kategoriePosting({ kategorie: "erloese", steuersatz: 0 }, 50_00, "SKR03")).toEqual([
       { account: "1200", debit: 50_00, credit: 0, taxCode: null },
-      { account: "8195", debit: 0, credit: 50_00, taxCode: "KU" },
+      { account: "8192", debit: 0, credit: 50_00, taxCode: "KU" },
     ]);
-    expect(kategoriePosting({ kategorie: "erloese", steuersatz: 0 }, 50_00, "SKR04").map((l) => l.account)).toEqual(["1800", "4185"]);
+    expect(kategoriePosting({ kategorie: "erloese", steuersatz: 0 }, 50_00, "SKR04").map((l) => l.account)).toEqual(["1800", "4184"]);
   });
 
   it("Ausgabe auf eine Kategorie: Aufwand brutto an Bank, ohne Vorsteuer", () => {
@@ -119,6 +139,25 @@ describe("kategoriePosting", () => {
   it("wirft bei einer Angabe, die nicht buchbar ist", () => {
     expect(() => kategoriePosting({ kategorie: "telefon", steuersatz: 1900 }, -119_00, "SKR03")).toThrow(/Vorsteuer/);
   });
+
+  it("Nicht steuerbare Einnahme: Bank an 2742 (SKR03) bzw. 4970 (SKR04), ohne Steuerschlüssel; Rückforderung dreht die Seiten (#1131)", () => {
+    expect(kategoriePosting(nichtSteuerbar, 12_50, "SKR03")).toEqual([
+      { account: "1200", debit: 12_50, credit: 0, taxCode: null },
+      { account: "2742", debit: 0, credit: 12_50, taxCode: null },
+    ]);
+    expect(kategoriePosting(nichtSteuerbar, 12_50, "SKR04")).toEqual([
+      { account: "1800", debit: 12_50, credit: 0, taxCode: null },
+      { account: "4970", debit: 0, credit: 12_50, taxCode: null },
+    ]);
+    expect(kategoriePosting(nichtSteuerbar, -4_20, "SKR03")).toEqual([
+      { account: "1200", debit: 0, credit: 4_20, taxCode: null },
+      { account: "2742", debit: 4_20, credit: 0, taxCode: null },
+    ]);
+  });
+
+  it("Nicht steuerbare Einnahme mit Steuersatz wirft", () => {
+    expect(() => kategoriePosting({ kategorie: "nichtSteuerbar", steuersatz: 1900 }, 11_90, "SKR03")).toThrow(/keine Umsatzsteuer/);
+  });
 });
 
 describe("kategorieText", () => {
@@ -126,6 +165,7 @@ describe("kategorieText", () => {
     expect(kategorieText(erloese19)).toBe("Erlöse 19 %");
     expect(kategorieText({ kategorie: "erloese", steuersatz: 0 })).toBe("Erlöse (Kleinunternehmer)");
     expect(kategorieText({ kategorie: "telefon", steuersatz: 0 })).toBe("Telefon");
+    expect(kategorieText(nichtSteuerbar)).toBe("Nicht steuerbare Einnahme");
   });
 });
 
@@ -149,6 +189,31 @@ describe("EÜR", () => {
     expect(euer.einnahmen.find((l) => l.key === "vereinnahmteUst")?.amount).toBe(0);
   });
 
+  it("Nicht steuerbare Einnahme: Zeile „Umsatzsteuerfreie und nicht steuerbare Betriebseinnahmen“, Rückforderung mindert (#1131)", () => {
+    const euer = computeEuer(2026, [
+      { kind: "kategorie", date: "2026-01-06", amount: 12_50, kategorie: "nichtSteuerbar", steuersatz: 0 },
+      { kind: "kategorie", date: "2026-01-22", amount: -4_20, kategorie: "nichtSteuerbar", steuersatz: 0 },
+    ]);
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenSteuerfrei")?.amount).toBe(8_30);
+    // Die Zeile für Kleinunternehmer erscheint nur, wenn es solche Einnahmen gibt
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenKleinunternehmer")?.amount ?? 0).toBe(0);
+    expect(euer.einnahmen.find((l) => l.key === "vereinnahmteUst")?.amount).toBe(0);
+  });
+
+  it("Nicht steuerbare Einnahme in einem Monat als Kleinunternehmer: Zeile 12 wie im Journal (#1131)", () => {
+    // Etwa die Aufhebung einer Buchung aus der Zeit mit Regelbesteuerung im Monat nach dem Wechsel (euerZuordnung mit KU)
+    const kleinunternehmerMonate = [true];
+    const euer = computeEuer(
+      2026,
+      [{ kind: "kategorie", date: "2026-01-06", amount: -12_50, kategorie: "nichtSteuerbar", steuersatz: 0 }],
+      undefined,
+      undefined,
+      kleinunternehmerMonate,
+    );
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenKleinunternehmer")?.amount).toBe(-12_50);
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenSteuerfrei")?.amount ?? 0).toBe(0);
+  });
+
   it("Ausgabe: brutto auf der Zeile der Kategorie, ohne Vorsteuer; eine Erstattung mindert sie", () => {
     const euer = computeEuer(2026, [
       { kind: "kategorie", date: "2026-05-02", amount: -35_70, kategorie: "telefon", steuersatz: 0 },
@@ -158,5 +223,106 @@ describe("EÜR", () => {
     expect(euer.ausgaben.find((l) => l.key === "vorsteuer")?.amount).toBe(0);
     expect(euer.monthly.ausgaben[4]).toBe(30_00);
     expect(euer.gewinn).toBe(-30_00);
+  });
+});
+
+describe("kategorieAnzeige (#1438)", () => {
+  it("setzt bei Ausgaben die Nummer des Kontos vor die Bezeichnung, je Kontenrahmen", () => {
+    expect(kategorieAnzeige({ kategorie: "telefon", steuersatz: 0 }, "SKR04")).toBe("6805 · Telefon");
+    expect(kategorieAnzeige({ kategorie: "telefon", steuersatz: 0 }, "SKR03")).toBe("4920 · Telefon");
+  });
+
+  it("lässt Einnahmen ohne Nummer, ihr Erlöskonto hängt am Steuersatz", () => {
+    expect(kategorieAnzeige(erloese19, "SKR03")).toBe("Erlöse 19 %");
+    expect(kategorieAnzeige({ kategorie: "nichtSteuerbar", steuersatz: 0 }, "SKR04")).toBe("Nicht steuerbare Einnahme");
+  });
+
+  it("ändert den Buchungstext nicht: kategorieText bleibt bei der Bezeichnung", () => {
+    expect(kategorieText({ kategorie: "telefon", steuersatz: 0 })).toBe("Telefon");
+  });
+});
+
+describe("kategorienMitKonto (#1438)", () => {
+  it("setzt die Nummer vor die Ausgaben und lässt die Einnahmen, wie sie sind", () => {
+    const liste = kategorienMitKonto(direktKategorienFuer(), "SKR04");
+    expect(liste.find((k) => k.value === "telefon")?.label).toBe("6805 · Telefon");
+    expect(liste.find((k) => k.value === "erloese")?.label).toBe("Erlöse");
+    expect(liste.map((k) => k.value)).toEqual(direktKategorienFuer().map((k) => k.value));
+  });
+});
+
+describe("kategorieVorschlag (#1440)", () => {
+  it("zeigt Erlös und Umsatzsteuer mit Kontonummer und Steuerschlüssel, ohne die Bankzeile", () => {
+    const zeilen = kategorieVorschlag({ kategorie: "erloese", steuersatz: 1900 }, 11900, "SKR03", 2026);
+    expect(zeilen.map((z) => [z.konto, z.betrag, z.steuer])).toEqual([
+      ["8400", 10000, "19 %"],
+      ["1776", 1900, "19 %"],
+    ]);
+  });
+
+  it("zeigt eine Ausgabe mit negativem Betrag und ohne Steuer", () => {
+    const zeilen = kategorieVorschlag({ kategorie: "sonstiges", steuersatz: 0 }, -35, "SKR04", 2026);
+    expect(zeilen).toHaveLength(1);
+    expect(zeilen[0]?.betrag).toBe(-35);
+    expect(zeilen[0]?.steuer).toBe("ohne");
+    expect(zeilen[0]?.kontoName).not.toBe("");
+  });
+
+  // DATEV führt 8192 bzw. 4184 erst ab 2025 (#2043): Der Vorschlag nennt das Konto, auf dem die Buchung im Journal steht
+  it.each([
+    ["SKR03", "8195", "8192"],
+    ["SKR04", "4185", "4184"],
+  ] as const)("%s: Kleinunternehmererlöse für 2024 auf %s, für 2025 auf %s", (kr, bis2024, ab2025) => {
+    const vorschlag = (jahr: number) =>
+      kategorieVorschlag({ kategorie: "erloese", steuersatz: 0 }, 10_000, kr, jahr).map((z) => [z.konto, z.kontoName, z.betrag, z.steuer]);
+    expect(vorschlag(2024)).toEqual([[bis2024, "Erlöse als Kleinunternehmer § 19 UStG", 10_000, "ohne"]]);
+    expect(vorschlag(2025)).toEqual([[ab2025, "Erlöse als Kleinunternehmer § 19 UStG", 10_000, "ohne"]]);
+  });
+});
+
+/*
+ * Eigenes Aufwandskonto (#270): Im Bankabgleich ersetzt es nur die Kontonummer der Ausgabe. Betrag, fehlende Vorsteuer
+ * und die EÜR-Zeile bleiben an der Kategorie, weil das Konto seine Elternkategorie erbt; der Buchungstext auch.
+ */
+const eigenesKonto = { id: "8f14e45f-ea0b-4c1a-9f0d-6c1a2b3d4e5f", account: "4985", parentCategory: "telefon", name: "Werkstattbedarf" };
+const mitKonto: KategorieAngabe = { kategorie: "telefon", steuersatz: 0, ownAccount: eigenesKonto };
+
+describe("eigenes Aufwandskonto (#270)", () => {
+  it("bucht die Ausgabe auf seine Nummer, Betrag und Steuer wie ohne Konto, in beiden Kontenrahmen", () => {
+    expect(kategoriePosting(mitKonto, -35_70, "SKR03")).toEqual([
+      { account: "1200", debit: 0, credit: 35_70, taxCode: null },
+      { account: "4985", debit: 35_70, credit: 0, taxCode: "keineVSt" },
+    ]);
+    expect(kategoriePosting(mitKonto, -35_70, "SKR04")).toEqual([
+      { account: "1800", debit: 0, credit: 35_70, taxCode: null },
+      { account: "4985", debit: 35_70, credit: 0, taxCode: "keineVSt" },
+    ]);
+    expect(kategorieFehler(mitKonto, false)).toBeNull();
+    // Die Gegenrichtung (Erstattung) dreht die Seiten wie bei der Kategorie, nur die Kontonummer ist eine andere
+    const ohne = kategoriePosting({ kategorie: "telefon", steuersatz: 0 }, 5_70, "SKR03");
+    const mit = kategoriePosting(mitKonto, 5_70, "SKR03");
+    expect(mit.map((l) => l.account)).toEqual(["1200", "4985"]);
+    expect(mit.map((l) => [l.debit, l.credit, l.taxCode])).toEqual(ohne.map((l) => [l.debit, l.credit, l.taxCode]));
+  });
+
+  it("gibt es nur bei Ausgaben, nicht bei einer Einnahme", () => {
+    const einnahme: KategorieAngabe = { ...erloese19, ownAccount: eigenesKonto };
+    expect(kategorieFehler(einnahme, false)).toBe("Ein eigenes Aufwandskonto gibt es nur bei Ausgaben.");
+    expect(() => kategoriePosting(einnahme, 119_00, "SKR03")).toThrow(/nur bei Ausgaben/);
+  });
+
+  it("steht in Anzeige und Buchungsvorschlag mit Nummer und Namen, der Buchungstext bleibt die Kategorie", () => {
+    expect(kategorieAnzeige(mitKonto, "SKR03")).toBe("4985 · Werkstattbedarf");
+    expect(kategorieVorschlag(mitKonto, -35_70, "SKR03", 2026)).toEqual([{ konto: "4985", kontoName: "Werkstattbedarf", betrag: -35_70, steuer: "ohne" }]);
+    expect(kategorieText(mitKonto)).toBe("Telefon");
+    // Ohne eigenes Konto bleibt alles wie bisher
+    expect(kategorieAnzeige({ kategorie: "telefon", steuersatz: 0 }, "SKR03")).toBe("4920 · Telefon");
+    expect(kategorieVorschlag({ kategorie: "telefon", steuersatz: 0 }, -35_70, "SKR03", 2026)).toEqual([
+      { konto: "4920", kontoName: "Telefon", betrag: -35_70, steuer: "ohne" },
+    ]);
+  });
+
+  it("trägt eine Aufladung nicht, auch nicht als aufgelöste Angabe", () => {
+    expect(aufladungFehler(mitKonto)).toBe("Eine Aufladung bucht auf das Konto ihrer Kategorie; ein eigenes Aufwandskonto gibt es hier nicht.");
   });
 });

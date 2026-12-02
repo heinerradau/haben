@@ -1,28 +1,41 @@
-import { currentYear, personenkontenBetroffen } from "@haben/core";
+import { currentYear, MONTHS, personenkontenBetroffen } from "@haben/core";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent, type MouseEvent } from "react";
+import { downloadFrom } from "../lib/download.ts";
 import { useAction } from "../lib/use-action.ts";
 import { NoticeBanner } from "./NoticeBanner.tsx";
-import { saveDatevNumbersFn, type getDatevNumbers } from "../server/functions/datev-export.ts";
+import { saveDatevNumbersFn } from "../server/functions/datev-export.ts";
+import type { datevNumbers } from "../server/modules/auswertungen/index.ts";
 import { Field } from "./Field.tsx";
 
+const QUARTALE = [
+  ["Q1", "1. Quartal"],
+  ["Q2", "2. Quartal"],
+  ["Q3", "3. Quartal"],
+  ["Q4", "4. Quartal"],
+] as const;
+
 /** DATEV-Buchungsstapel für die Steuerberatung (Einstellungen); Jahre und Nummern kommen aus dem Loader */
-export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaited<ReturnType<typeof getDatevNumbers>> }) {
+export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaited<ReturnType<typeof datevNumbers>> }) {
   const save = useServerFn(saveDatevNumbersFn);
   const [year, setYear] = useState(() => currentYear());
+  const [zeitraumKey, setZeitraumKey] = useState("");
   const [beraterNr, setBeraterNr] = useState(numbers.beraterNr);
   const [mandantNr, setMandantNr] = useState(numbers.mandantNr);
   const [ab, setAb] = useState<number | null>(numbers.personenkontenAb);
   const [savedAb, setSavedAb] = useState<number | null>(numbers.personenkontenAb);
   const [bestaetigt, setBestaetigt] = useState(false);
   const [saved, setSaved] = useState(Boolean(numbers.beraterNr && numbers.mandantNr));
-  const { busy, notice, run } = useAction();
+  const { busy, notice, setNotice, run } = useAction();
   const kontenrahmen = numbers.kontenrahmen;
   const thisYear = currentYear();
   // Ab-Jahre: vom ersten gebuchten Jahr bis zum nächsten; ein gespeichertes älteres bleibt wählbar
   const firstYear = Math.min(numbers.gebuchteJahre[0] ?? thisYear, savedAb ?? thisYear, thisYear);
   const abYears = Array.from({ length: thisYear + 2 - firstYear }, (_, i) => firstYear + i);
   const betroffen = personenkontenBetroffen(savedAb, ab, numbers.gebuchteJahre, thisYear);
+
+  const filename = `EXTF_Buchungsstapel_${zeitraumKey ? `${year}-${zeitraumKey}` : year}.csv`;
+  const downloadHref = zeitraumKey ? `/api/datev/${year}?zeitraum=${zeitraumKey}` : `/api/datev/${year}`;
 
   function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -34,19 +47,13 @@ export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaite
     }, "Gespeichert.");
   }
 
-  /** Herunterladen über fetch, damit eine Ablehnung (etwa fehlende Personenkonten) hier lesbar erscheint */
+  /** Herunterladen über fetch, damit eine Ablehnung (etwa fehlende Personenkonten) und Nummern, die im Belegfeld 1 zusammenfallen, hier lesbar erscheinen */
   function onDownload(event: MouseEvent<HTMLAnchorElement>) {
     event.preventDefault();
     const href = event.currentTarget.href;
     void run(async () => {
-      const response = await fetch(href);
-      if (!response.ok) throw new Error((await response.text()) || "Der Export ist fehlgeschlagen.");
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? `EXTF_Buchungsstapel_${year}.csv`;
-      link.click();
-      URL.revokeObjectURL(url);
+      const hinweis = await downloadFrom(href, filename);
+      if (hinweis) setNotice({ tone: "info", text: hinweis });
     });
   }
 
@@ -54,41 +61,18 @@ export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaite
     <form className="card" onSubmit={onSubmit} aria-labelledby="datev-heading">
       <h2 id="datev-heading">DATEV-Export</h2>
       <p className="small muted" style={{ margin: 0 }}>
-        Alle Buchungen eines Jahres als DATEV-Buchungsstapel ({kontenrahmen || "SKR03/SKR04"}) für die Steuerberatung. Die Kontensalden stimmen mit der
-        Saldenliste in Haben überein; die Umsatzsteuer steht wie im Journal auf eigenen Steuerkonten.
+        Alle Buchungen eines Jahres oder Zeitraums als DATEV-Buchungsstapel ({kontenrahmen || "SKR03/SKR04"}) für die Steuerberatung. Die Kontensalden stimmen
+        mit der Saldenliste in Haben überein; die Umsatzsteuer steht wie im Journal auf eigenen Steuerkonten.
       </p>
-      <div className="form-grid">
-        <Field label="Beraternummer">
-          {(control) => (
-            <input
-              {...control}
-              value={beraterNr}
-              onChange={(e) => {
-                setBeraterNr(e.target.value.replace(/\D/g, ""));
-                setSaved(false);
-              }}
-              inputMode="numeric"
-              maxLength={7}
-              required
-            />
-          )}
-        </Field>
-        <Field label="Mandantennummer">
-          {(control) => (
-            <input
-              {...control}
-              value={mandantNr}
-              onChange={(e) => {
-                setMandantNr(e.target.value.replace(/\D/g, ""));
-                setSaved(false);
-              }}
-              inputMode="numeric"
-              maxLength={5}
-              required
-            />
-          )}
-        </Field>
-      </div>
+      <DatevNummern
+        beraterNr={beraterNr}
+        mandantNr={mandantNr}
+        onChange={(patch) => {
+          if (patch.beraterNr !== undefined) setBeraterNr(patch.beraterNr);
+          if (patch.mandantNr !== undefined) setMandantNr(patch.mandantNr);
+          setSaved(false);
+        }}
+      />
       <p className="small muted" style={{ margin: 0 }}>
         Beide Nummern bekommst du von deiner Steuerberatung.
       </p>
@@ -141,8 +125,32 @@ export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaite
             </select>
           )}
         </Field>
+        <Field label="Zeitraum" style={{ minWidth: 160 }}>
+          {(control) => (
+            <select {...control} value={zeitraumKey} onChange={(e) => setZeitraumKey(e.target.value)}>
+              <option value="">Ganzes Jahr</option>
+              <optgroup label="Quartal">
+                {QUARTALE.map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Monat">
+                {MONTHS.map((label, i) => {
+                  const key = String(i + 1).padStart(2, "0");
+                  return (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </optgroup>
+            </select>
+          )}
+        </Field>
         {saved ? (
-          <a className="btn btn-primary" href={`/api/datev/${year}`} download onClick={onDownload}>
+          <a className="btn btn-primary" href={downloadHref} download={filename} onClick={onDownload}>
             Buchungsstapel herunterladen
           </a>
         ) : (
@@ -153,5 +161,45 @@ export function DatevCard({ years, numbers }: { years: number[]; numbers: Awaite
       </div>
       <NoticeBanner notice={notice} />
     </form>
+  );
+}
+
+/** Berater- und Mandantennummer; nur Ziffern */
+function DatevNummern({
+  beraterNr,
+  mandantNr,
+  onChange,
+}: {
+  beraterNr: string;
+  mandantNr: string;
+  onChange: (patch: { beraterNr?: string; mandantNr?: string }) => void;
+}) {
+  return (
+    <div className="form-grid">
+      <Field label="Beraternummer">
+        {(control) => (
+          <input
+            {...control}
+            value={beraterNr}
+            onChange={(e) => onChange({ beraterNr: e.target.value.replace(/\D/g, "") })}
+            inputMode="numeric"
+            maxLength={7}
+            required
+          />
+        )}
+      </Field>
+      <Field label="Mandantennummer">
+        {(control) => (
+          <input
+            {...control}
+            value={mandantNr}
+            onChange={(e) => onChange({ mandantNr: e.target.value.replace(/\D/g, "") })}
+            inputMode="numeric"
+            maxLength={5}
+            required
+          />
+        )}
+      </Field>
+    </div>
   );
 }

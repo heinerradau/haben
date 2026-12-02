@@ -1,290 +1,39 @@
-import { roundHalfAwayFromZero, splitPrivateShare, type BasisPoints, type Cents } from "./money.ts";
+import type { BasisPoints, Cents } from "./money.ts";
 import type { InvoiceTotals, TaxRate } from "./invoice.ts";
 import type { TaxTreatment } from "./treatment.ts";
-import { LOHN_KONTEN } from "./lohn-buchung.ts";
-import { isKapitalgesellschaft, ownerLabels, type Rechtsform } from "./rechtsform.ts";
+import { anlagenverkaufKonto } from "./anlagenverkauf.ts";
+import { ACCOUNTS, type Kontenrahmen, type Versteuerung } from "./kontenplan.ts";
+import { paidTaxShares, type TaxShare } from "./steueranteile.ts";
+import { CUSTOM_RATE_MAX, CUSTOM_RATE_MIN } from "./tax-rate.ts";
 
-export type Kontenrahmen = "SKR03" | "SKR04";
-export type Versteuerung = "ist" | "soll";
-
-/** Konten, die Haben bisher bebucht. Vor dem Echtbetrieb mit dem Steuerberater abgleichen. */
-export const ACCOUNTS = {
-  SKR03: {
-    forderungen: "1400",
-    bank: "1200",
-    kasse: "1000",
-    erloese: { 1900: "8400", 700: "8300", 0: "8200" },
-    erloeseSonder: {
-      reverse_charge: "8336",
-      drittland: "8338",
-      ig_lieferung: "8125",
-      ausfuhr: "8120",
-      steuerfrei: "8100",
-      kleinunternehmer: "8195",
-    },
-    ust: { 1900: "1776", 700: "1771" },
-    ustNichtFaellig: { 1900: "1766", 700: "1761" },
-    vorsteuer: { 1900: "1576", 700: "1571" },
-    /** § 13b: selbst geschuldete Umsatzsteuer und die Vorsteuer daraus */
-    ustRc: "1787",
-    vorsteuerRc: "1577",
-    /**
-     * Innergemeinschaftlicher Erwerb (§ 1a UStG): Erwerbsteuer und Vorsteuer daraus, je Satz (DATEV-Kontenrahmen SKR03 2026;
-     * 1772 und 1572 sind die Konten ohne Satz, Haben nimmt sie für 7 %). Kein Automatikkonto: Haben bucht die Steuer selbst.
-     */
-    ustIge: { 1900: "1774", 700: "1772" },
-    vorsteuerIge: { 1900: "1574", 700: "1572" },
-    verbindlichkeiten: "1600",
-    privateinlagen: "1890",
-    privatentnahmen: "1800",
-    /** Spenden aus dem Betrieb, im Einzelunternehmen privat (Sonderausgabe, § 10b EStG); DATEV SKR03 1840 „Zuwendungen, Spenden“ */
-    spenden: "1840",
-    /** GmbH, UG: Gesellschafter-Verrechnungskonto statt Privat (DATEV SKR03: Verbindlichkeiten gegenüber Gesellschaftern) */
-    gesellschafter: "0730",
-    /** GmbH, UG: einbehaltene KapESt, Soli und KiSt auf offene Ausschüttungen (DATEV SKR03 1746) */
-    kapestEinbehalt: "1746",
-    geldtransit: "1360",
-    ustVorauszahlung: "1780",
-    /** Sondervorauszahlung bei Dauerfristverlängerung, „Umsatzsteuer-Vorauszahlungen 1/11“ (DATEV SKR03 1781) */
-    sondervorauszahlung: "1781",
-    nebenkostenGeldverkehr: "4970",
-    saldenvortrag: "9000",
-    /** Bezahlte Mahngebühren, Pauschalen und Verzugszinsen: kein Entgelt für eine Leistung, deshalb ohne Umsatzsteuer */
-    mahnerloes: "2650",
-    /** Zinsen auf Guthaben eines betrieblichen Kontos (DATEV SKR03 2650 „Sonstige Zinsen und ähnliche Erträge“) */
-    zinsertraege: "2650",
-    /** Ausbuchungen (§ 17 UStG): gewährte und erhaltene Skonti, Forderungsverluste */
-    skontiGewaehrt: "8730",
-    skontiErhalten: "3730",
-    forderungsverluste: "2400",
-    /** Kursdifferenzen bei Fremdwährung: ohne Umsatzsteuer, die bleibt beim Kurs der Rechnung (§ 16 Abs. 6 UStG) */
-    kursAufwand: "2150",
-    kursErtrag: "2660",
-  },
-  SKR04: {
-    forderungen: "1200",
-    bank: "1800",
-    kasse: "1600",
-    erloese: { 1900: "4400", 700: "4300", 0: "4200" },
-    erloeseSonder: {
-      reverse_charge: "4336",
-      drittland: "4338",
-      ig_lieferung: "4125",
-      ausfuhr: "4120",
-      steuerfrei: "4100",
-      kleinunternehmer: "4185",
-    },
-    ust: { 1900: "3806", 700: "3801" },
-    ustNichtFaellig: { 1900: "3816", 700: "3811" },
-    vorsteuer: { 1900: "1406", 700: "1401" },
-    ustRc: "3837",
-    vorsteuerRc: "1407",
-    /** Innergemeinschaftlicher Erwerb (DATEV-Kontenrahmen SKR04 2026; 3802 und 1402 ohne Satz, für 7 %) */
-    ustIge: { 1900: "3804", 700: "3802" },
-    vorsteuerIge: { 1900: "1404", 700: "1402" },
-    verbindlichkeiten: "3300",
-    privateinlagen: "2180",
-    privatentnahmen: "2100",
-    /** DATEV SKR04 2250 „Zuwendungen, Spenden“ */
-    spenden: "2250",
-    /** GmbH, UG: Gesellschafter-Verrechnungskonto statt Privat (DATEV SKR04: Verbindlichkeiten gegenüber Gesellschaftern) */
-    gesellschafter: "3510",
-    kapestEinbehalt: "3760",
-    geldtransit: "1460",
-    ustVorauszahlung: "3820",
-    /** „Umsatzsteuer-Vorauszahlung 1/11“ (DATEV SKR04 3830) */
-    sondervorauszahlung: "3830",
-    nebenkostenGeldverkehr: "6855",
-    saldenvortrag: "9000",
-    mahnerloes: "7100",
-    zinsertraege: "7100",
-    skontiGewaehrt: "4730",
-    skontiErhalten: "5730",
-    forderungsverluste: "6930",
-    kursAufwand: "6880",
-    kursErtrag: "4840",
-  },
-} as const;
-
-/**
- * Gegenkonto für Geld zwischen Unternehmen und Inhaber: im Einzelunternehmen Privateinlage (Geld kommt ins Unternehmen)
- * bzw. Privatentnahme, in GmbH und UG für beide Richtungen das Gesellschafter-Verrechnungskonto. Eine Kapitalgesellschaft
- * hat kein Privat; was der Gesellschafter auslegt oder bekommt, ist eine Forderung bzw. Verbindlichkeit ihm gegenüber.
- */
-export function ownerAccount(kontenrahmen: Kontenrahmen, rechtsform: Rechtsform, direction: "einlage" | "entnahme"): string {
-  const accounts = ACCOUNTS[kontenrahmen];
-  if (isKapitalgesellschaft(rechtsform)) return accounts.gesellschafter;
-  return direction === "einlage" ? accounts.privateinlagen : accounts.privatentnahmen;
-}
-
-/**
- * Ausgabenkategorien für Belege mit Aufwandskonto je Kontenrahmen.
- * Vor dem Echtbetrieb mit dem Steuerberater abgleichen.
- */
-export const EXPENSE_CATEGORIES = {
-  software: { label: "Software und Lizenzen", SKR03: "4964", SKR04: "6837" },
-  edv: { label: "Hosting und IT-Dienste", SKR03: "4806", SKR04: "6495" },
-  // DATEV „Reparaturen und Instandhaltung von anderen Anlagen und Betriebs- und Geschäftsausstattung“ (#312); EDV und Kfz
-  // haben eigene Kategorien
-  reparatur: { label: "Reparatur und Instandhaltung (Ausstattung, ohne EDV und Kfz)", SKR03: "4805", SKR04: "6470" },
-  // DATEV „Miete (unbewegliche Wirtschaftsgüter)“: Geschäftsräume und betrieblich genutzte Grundstücke (#312)
-  miete: { label: "Miete für Geschäftsräume", SKR03: "4210", SKR04: "6310" },
-  hardware: { label: "Hardware (GWG bis 800 € netto)", SKR03: "0480", SKR04: "0670" },
-  telefon: { label: "Telefon", SKR03: "4920", SKR04: "6805" },
-  internet: { label: "Internet", SKR03: "4925", SKR04: "6810" },
-  buero: { label: "Bürobedarf", SKR03: "4930", SKR04: "6815" },
-  // DATEV „Sonstiger Betriebsbedarf“: laufendes Verbrauchsmaterial außer Bürobedarf (#312)
-  betriebsbedarf: { label: "Sonstiger Betriebsbedarf", SKR03: "4980", SKR04: "6850" },
-  literatur: { label: "Fachliteratur", SKR03: "4940", SKR04: "6820" },
-  fortbildung: { label: "Fortbildung", SKR03: "4945", SKR04: "6821" },
-  fahrtkosten: { label: "Reisekosten: Fahrten", SKR03: "4673", SKR04: "6673" },
-  uebernachtung: { label: "Reisekosten: Übernachtung", SKR03: "4676", SKR04: "6680" },
-  porto: { label: "Porto", SKR03: "4910", SKR04: "6800" },
-  werbung: { label: "Werbung", SKR03: "4600", SKR04: "6600" },
-  // Bewirtung: 70 % Betriebsausgabe, die Vorsteuer voll (§ 4 Abs. 5 Nr. 2 EStG); die Aufteilung macht die EÜR
-  bewirtung: { label: "Bewirtung von Geschäftspartnern (70 % abziehbar)", SKR03: "4650", SKR04: "6640" },
-  geschenke: { label: "Geschenke an Geschäftspartner (bis 50 € je Empfänger und Jahr)", SKR03: "4630", SKR04: "6610" },
-  beratung: { label: "Rechts- und Beratungskosten", SKR03: "4950", SKR04: "6825" },
-  buchfuehrung: { label: "Buchführung und Steuerberatung", SKR03: "4955", SKR04: "6830" },
-  // Waren zum Weiterverkauf; DATEV „Wareneingang“, Vorsteuer je nach Beleg
-  wareneinkauf: { label: "Wareneinkauf (Handelsware)", SKR03: "3200", SKR04: "5200" },
-  fremdleistung: { label: "Fremdleistungen", SKR03: "3100", SKR04: "5900" },
-  geldverkehr: { label: "Kontoführung und Gebühren", SKR03: "4970", SKR04: "6855" },
-  kfzBetrieb: { label: "Kfz: Laden, Tanken, Wartung", SKR03: "4530", SKR04: "6530" },
-  kfzVersicherung: { label: "Kfz: Versicherung", SKR03: "4520", SKR04: "6520" },
-  kfzSteuer: { label: "Kfz: Steuer", SKR03: "4510", SKR04: "7685" },
-  kfzReparatur: { label: "Kfz: Reparaturen", SKR03: "4540", SKR04: "6540" },
-  kfzLeasing: { label: "Kfz: Leasing", SKR03: "4570", SKR04: "6560" },
-  // DATEV „Sonstige Fahrzeugkosten“: was nicht Laden/Tanken, Versicherung, Steuer, Reparatur oder Leasing ist (#312)
-  kfzSonstige: { label: "Kfz: sonstige Kosten", SKR03: "4580", SKR04: "6570" },
-  versicherung: { label: "Versicherungen", SKR03: "4360", SKR04: "6400" },
-  beitraege: { label: "Beiträge", SKR03: "4380", SKR04: "6420" },
-  // Personalaufwand (soziale Abgaben, § 275 Abs. 2 Nr. 6b HGB), DATEV „Beiträge zur Berufsgenossenschaft“ (#312)
-  berufsgenossenschaft: { label: "Beiträge zur Berufsgenossenschaft", SKR03: "4138", SKR04: "6120" },
-  // DATEV „Versorgungskassen“: betriebliche Altersversorgung der Arbeitnehmer (§ 4c EStG). Die eigene Vorsorge des
-  // Inhabers ist keine Betriebsausgabe (§ 12 Nr. 1 EStG), sie ist eine Entnahme (#312)
-  versorgungskassen: { label: "Versorgungskassen (Altersversorgung der Arbeitnehmer)", SKR03: "4160", SKR04: "6150" },
-  sonstiges: { label: "Sonstiger Aufwand", SKR03: "4900", SKR04: "6300" },
-  // Kein Aufwand: gebucht wird auf das Anlagekonto der Anlage, abgeschrieben über das Anlagenverzeichnis
-  anlage: { label: "Anlagegut (wird abgeschrieben)", SKR03: "0490", SKR04: "0690" },
-  // Kein Aufwand: Bescheid des Zolls über die Einfuhrumsatzsteuer, der ganze Betrag ist Vorsteuer (§ 15 Abs. 1 Satz 1 Nr. 2
-  // UStG, Kz 62); DATEV-Kontenrahmen 2026 „Entstandene Einfuhrumsatzsteuer“ (SKR03 1588, SKR04 1433)
-  einfuhrumsatzsteuer: { label: "Einfuhrumsatzsteuer (Bescheid des Zolls)", SKR03: "1588", SKR04: "1433" },
-} as const;
-
-export type ExpenseCategory = keyof typeof EXPENSE_CATEGORIES;
-
-export const EXPENSE_CATEGORY_KEYS = Object.keys(EXPENSE_CATEGORIES) as [ExpenseCategory, ...ExpenseCategory[]];
-
-export const ACCOUNT_NAMES: Record<Kontenrahmen, Record<string, string>> = {
-  SKR03: {
-    // Kapitalgesellschaft: Gesellschafter und Eigenkapital (DATEV-Kontenrahmen SKR03 2026, Art.-Nr. 11174)
-    "0730": "Verbindlichkeiten gegenüber Gesellschaftern",
-    "0731": "Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit bis 1 Jahr",
-    "0740": "Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit 1 bis 5 Jahre",
-    "0750": "Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit größer 5 Jahre",
-    "0800": "Gezeichnetes Kapital",
-    // Steuern vom Einkommen und Ertrag und ihre Rückstellungen (koerperschaft.ts)
-    "0955": "Steuerrückstellungen",
-    "0956": "Gewerbesteuerrückstellung nach § 4 Abs. 5b EStG",
-    "0963": "Körperschaftsteuerrückstellung",
-    "2200": "Körperschaftsteuer",
-    "2208": "Solidaritätszuschlag",
-    "4320": "Gewerbesteuer",
-    "0860": "Gewinnvortrag vor Verwendung",
-    "0868": "Verlustvortrag vor Verwendung",
-    "1000": "Kasse",
-    "1200": "Bank",
-    ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => [`136${i}`, "Verrechnungskonto Zahlungsdienstleister"])),
-    "1400": "Forderungen aus Lieferungen und Leistungen",
-    "1761": "Umsatzsteuer nicht fällig 7 %",
-    "1766": "Umsatzsteuer nicht fällig 19 %",
-    "1771": "Umsatzsteuer 7 %",
-    "1776": "Umsatzsteuer 19 %",
-    "1787": "Umsatzsteuer nach § 13b UStG",
-    "1572": "Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb",
-    "1574": "Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb 19 %",
-    "1772": "Umsatzsteuer aus innergemeinschaftlichem Erwerb",
-    "1774": "Umsatzsteuer aus innergemeinschaftlichem Erwerb 19 %",
-    "8120": "Steuerfreie Umsätze § 4 Nr. 1a UStG",
-    "8125": "Steuerfreie innergemeinschaftliche Lieferungen § 4 Nr. 1b UStG",
-    "2150": "Aufwendungen aus Kursdifferenzen",
-    "2400": "Forderungsverluste (übliche Höhe)",
-    "2650": "Sonstige Zinsen und ähnliche Erträge",
-    "2660": "Erträge aus Kursdifferenzen",
-    "3730": "Erhaltene Skonti",
-    "8730": "Gewährte Skonti",
-    "8100": "Steuerfreie Umsätze § 4 Nr. 8 ff. UStG",
-    "8195": "Erlöse als Kleinunternehmer § 19 UStG",
-    "8200": "Erlöse",
-    "8300": "Erlöse 7 % USt",
-    "8336": "Erlöse aus im anderen EU-Land steuerpflichtigen sonstigen Leistungen (Reverse Charge)",
-    "8338": "Erlöse aus im Drittland steuerbaren Leistungen",
-    "8400": "Erlöse 19 % USt",
-    "9000": "Saldenvorträge Sachkonten",
-  },
-  SKR04: {
-    "1200": "Forderungen aus Lieferungen und Leistungen",
-    "1600": "Kasse",
-    "1800": "Bank",
-    ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => [`146${i}`, "Verrechnungskonto Zahlungsdienstleister"])),
-    // Kapitalgesellschaft: Gesellschafter und Eigenkapital (DATEV-Kontenrahmen SKR04 2026, Art.-Nr. 11175)
-    "2900": "Gezeichnetes Kapital",
-    "3020": "Steuerrückstellungen",
-    "3035": "Gewerbesteuerrückstellung nach § 4 Abs. 5b EStG",
-    "3040": "Körperschaftsteuerrückstellung",
-    "7600": "Körperschaftsteuer",
-    "7608": "Solidaritätszuschlag",
-    "7610": "Gewerbesteuer",
-    "2970": "Gewinnvortrag vor Verwendung",
-    "2978": "Verlustvortrag vor Verwendung",
-    "3510": "Verbindlichkeiten gegenüber Gesellschaftern",
-    "3511": "Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit bis 1 Jahr",
-    "3514": "Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit 1 bis 5 Jahre",
-    "3801": "Umsatzsteuer 7 %",
-    "3806": "Umsatzsteuer 19 %",
-    "3837": "Umsatzsteuer nach § 13b UStG",
-    "1402": "Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb",
-    "1404": "Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb 19 %",
-    "3802": "Umsatzsteuer aus innergemeinschaftlichem Erwerb",
-    "3804": "Umsatzsteuer aus innergemeinschaftlichem Erwerb 19 %",
-    "4120": "Steuerfreie Umsätze § 4 Nr. 1a UStG",
-    "4125": "Steuerfreie innergemeinschaftliche Lieferungen § 4 Nr. 1b UStG",
-    "3811": "Umsatzsteuer nicht fällig 7 %",
-    "3816": "Umsatzsteuer nicht fällig 19 %",
-    "4100": "Steuerfreie Umsätze § 4 Nr. 8 ff. UStG",
-    "4185": "Erlöse als Kleinunternehmer § 19 UStG",
-    "4200": "Erlöse",
-    "4300": "Erlöse 7 % USt",
-    "4336": "Erlöse aus im anderen EU-Land steuerpflichtigen sonstigen Leistungen (Reverse Charge)",
-    "4338": "Erlöse aus im Drittland steuerbaren Leistungen",
-    "4400": "Erlöse 19 % USt",
-    "4730": "Gewährte Skonti",
-    "4840": "Erträge aus Kursdifferenzen",
-    "5730": "Erhaltene Skonti",
-    "6880": "Aufwendungen aus Kursdifferenzen",
-    "6930": "Forderungsverluste (übliche Höhe)",
-    "7100": "Sonstige Zinsen und ähnliche Erträge",
-    "9000": "Saldenvorträge Sachkonten",
-  },
-};
+export * from "./kontenplan.ts";
+export * from "./steueranteile.ts";
+export * from "./direktbuchung.ts";
+export * from "./eroeffnungsbuchung.ts";
 
 /**
  * Steuerschlüssel einer Buchungszeile, mit Kennzahl der Voranmeldung: USt19 (Kz 81), USt7 (86), frei,
- * RC (21), Drittland (45), Steuerfrei (48), KU (Kleinunternehmer), VSt19/VSt7 (66), keineVSt,
+ * RC (21), RC13bBau (60, Bauleistung im Inland als Leistender), Drittland (45), Steuerfrei (48), KU (Kleinunternehmer), VSt19/VSt7 (66), keineVSt,
  * RC13bEU (46/47), RC13bDrittland (84/85), VSt13b (67), IGL (41, innergemeinschaftliche Lieferung),
- * Ausfuhr (43), IGE19/IGE7 (89/93, innergemeinschaftlicher Erwerb), VStIGE (61), EUSt (62, Einfuhrumsatzsteuer)
+ * Ausfuhr (43), IGE19/IGE7 (89/93, innergemeinschaftlicher Erwerb), VStIGE (61), EUSt (62, Einfuhrumsatzsteuer),
+ * VSt16/VSt5 (66, Vorsteuer 1.7.–31.12.2020, § 28 UStG), VStAndere (66, Vorsteuer zu einem eigenen Satz am Eingangsbeleg,
+ * #696; je Beleg höchstens ein solcher Satz)
  */
 export type TaxCode =
   | "USt19"
   | "USt7"
   | "frei"
   | "RC"
+  | "RC13bBau"
   | "Drittland"
+  | "NichtSteuerbar"
   | "Steuerfrei"
   | "KU"
   | "VSt19"
   | "VSt7"
+  | "VSt16"
+  | "VSt5"
+  | "VStAndere"
   | "keineVSt"
   | "RC13bEU"
   | "RC13bDrittland"
@@ -324,15 +73,19 @@ export const IG_ERWERB = {
 } as const;
 
 const TREATMENT_TAX_CODES = {
+  regulaer: null,
   reverse_charge: "RC",
+  bauleistung_13b: "RC13bBau",
   drittland: "Drittland",
+  eu_sonstige: "NichtSteuerbar",
   ig_lieferung: "IGL",
   ausfuhr: "Ausfuhr",
   steuerfrei: "Steuerfrei",
   kleinunternehmer: "KU",
-} as const;
+  nicht_steuerbar: null,
+} satisfies Record<TaxTreatment, TaxCode | null>;
 
-export function revenueTaxCode(rate: BasisPoints, treatment: TaxTreatment = "regulaer"): TaxCode {
+export function revenueTaxCode(rate: BasisPoints, treatment: TaxTreatment = "regulaer"): TaxCode | null {
   if (treatment !== "regulaer") {
     if (rate !== 0) throw new RangeError(`${treatment}: Steuersatz muss 0 % sein`);
     return TREATMENT_TAX_CODES[treatment];
@@ -344,9 +97,10 @@ export function revenueTaxCode(rate: BasisPoints, treatment: TaxTreatment = "reg
 }
 
 /** Steuersatz mit eigenem Umsatzsteuer- und Vorsteuerkonto */
-function vatRate(rate: BasisPoints): Exclude<TaxRate, 0> {
-  if (rate !== 1900 && rate !== 700) throw new RangeError(`Steuersatz ${rate} wird nicht unterstützt`);
-  return rate;
+export function vatRate(rate: BasisPoints): Exclude<TaxRate, 0> {
+  if (rate === 1900) return 1900;
+  if (rate === 700) return 700;
+  throw new RangeError(`Steuersatz ${rate} wird nicht unterstützt`);
 }
 
 export interface PostingLine {
@@ -369,23 +123,34 @@ export function side(account: string, amount: Cents, debitIfPositive: boolean, t
   return { account, debit: debit ? Math.abs(amount) : 0, credit: debit ? 0 : Math.abs(amount), taxCode };
 }
 
+/** Erlöskonto einer Ausgangsrechnung je Satz; bei „Verkauf aus dem Anlagevermögen“ das Verkaufskonto, wo es eins gibt (#2022) */
+function revenueAccount(kontenrahmen: Kontenrahmen, treatment: TaxTreatment, rate: BasisPoints, assetDisposal: boolean): string {
+  const verkauf = assetDisposal ? anlagenverkaufKonto(kontenrahmen, treatment, rate) : null;
+  if (verkauf) return verkauf;
+  const accounts = ACCOUNTS[kontenrahmen];
+  if (treatment === "nicht_steuerbar") return accounts.schadenersatz;
+  return treatment === "regulaer" ? accounts.erloese[rate === 0 ? 0 : vatRate(rate)] : accounts.erloeseSonder[treatment];
+}
+
 /**
  * Buchung einer festgeschriebenen Ausgangsrechnung: Forderung an Erlöse und Umsatzsteuer.
  * Bei Ist-Versteuerung auf „Umsatzsteuer nicht fällig“; fällig wird sie mit dem Zahlungseingang.
  * Negative Summen (Storno, Korrektur) drehen die Seiten. Reverse Charge, Drittland, steuerfreie
- * und Kleinunternehmer-Umsätze gehen auf eigene Erlöskonten.
+ * und Kleinunternehmer-Umsätze gehen auf eigene Erlöskonten, der Verkauf einer Anlage (`assetDisposal`) auf die
+ * Verkaufskonten, soweit es sie bei DATEV gibt (anlagenverkauf.ts).
  */
 export function invoicePosting(
   totals: InvoiceTotals,
   kontenrahmen: Kontenrahmen,
   versteuerung: Versteuerung,
   treatment: TaxTreatment = "regulaer",
+  assetDisposal = false,
 ): PostingLine[] {
   const accounts = ACCOUNTS[kontenrahmen];
   const lines: PostingLine[] = [side(accounts.forderungen, totals.gross, true, null)];
   for (const { rate, base, tax } of totals.taxes) {
     const code = revenueTaxCode(rate, treatment);
-    const revenue = treatment === "regulaer" ? accounts.erloese[rate === 0 ? 0 : vatRate(rate)] : accounts.erloeseSonder[treatment];
+    const revenue = revenueAccount(kontenrahmen, treatment, rate, assetDisposal);
     if (base !== 0) lines.push(side(revenue, base, false, code));
     if (tax !== 0) {
       const taxAccounts = versteuerung === "ist" ? accounts.ustNichtFaellig : accounts.ust;
@@ -395,184 +160,32 @@ export function invoicePosting(
   return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
 }
 
+/** Steuerschlüssel der Vorsteuer je Satz; ein eigener Satz am Eingangsbeleg (#696, 0,01 bis 25 %) trägt VStAndere */
 export function inputTaxCode(rate: BasisPoints): TaxCode {
   if (rate === 1900) return "VSt19";
   if (rate === 700) return "VSt7";
   if (rate === 0) return "keineVSt";
+  if (rate === 1600) return "VSt16";
+  if (rate === 500) return "VSt5";
+  if (Number.isInteger(rate) && rate >= CUSTOM_RATE_MIN && rate <= CUSTOM_RATE_MAX) return "VStAndere";
   throw new RangeError(`Steuersatz ${rate} wird nicht unterstützt`);
+}
+
+/**
+ * Vorsteuerkonto je Satz in der heutigen Ausgabe des Kontenrahmens: 19 % und 7 % haben ihr eigenes. 16 % und 5 %
+ * (2. Halbjahr 2020) und ein eigener Satz (#696) gehen auf „Abziehbare Vorsteuer“; für ein Buchungsjahr bis 2023 setzt
+ * das Journal 16 % und 5 % auf die damaligen Konten (input-tax-2020.ts).
+ */
+export function inputTaxAccount(kontenrahmen: Kontenrahmen, rate: BasisPoints): string {
+  const konten = ACCOUNTS[kontenrahmen].vorsteuer;
+  const code = inputTaxCode(rate);
+  return code === "VSt16" || code === "VSt5" || code === "VStAndere" ? konten.custom : konten[vatRate(rate)];
 }
 
 /** Wie ein Beleg bezahlt wird: offen über die Bank (Abgleich in Phase 4) oder privat ausgelegt. */
 export type DocumentPayment = "bank" | "privat" | "kasse";
 
-/**
- * Buchung eines Belegs: Aufwand und Vorsteuer an Verbindlichkeiten
- * (oder Privateinlage bzw. Gesellschafter-Verrechnungskonto, wenn privat bezahlt). Gutschriften (negativ) drehen die Seiten.
- * Ohne Vorsteuerabzug (Kleinunternehmer) ist die Steuer Teil des Aufwands.
- */
-export function documentPosting(
-  totals: InvoiceTotals,
-  category: ExpenseCategory,
-  kontenrahmen: Kontenrahmen,
-  rechtsform: Rechtsform,
-  payment: DocumentPayment,
-  vorsteuerAbzug = true,
-  /** Abweichendes Konto statt des Kategoriekontos, z. B. das Anlagekonto einer Anlage */
-  account?: string,
-  /** Privatanteil in Prozent, z. B. beim Handyvertrag: nur der betriebliche Teil ist Aufwand und Vorsteuer */
-  privateShare = 0,
-  /**
-   * § 13b: Die Steuer in totals schuldest du selbst, gezahlt wird nur netto (totals.gross = Netto).
-   * Gebucht wird die Steuer als Umsatzsteuer und, mit Vorsteuerabzug, im selben Betrag als Vorsteuer.
-   * Beim innergemeinschaftlichen Erwerb (ig_erwerb) ebenso, auf die Konten der Erwerbsteuer und Erwerbsvorsteuer.
-   */
-  reverseCharge: SelfAssessedTax | null = null,
-): PostingLine[] {
-  // Privat genutzt ist bei einer GmbH keine Entnahme, sondern Arbeitslohn oder verdeckte Gewinnausschüttung
-  if (privateShare !== 0 && isKapitalgesellschaft(rechtsform)) throw new RangeError("Privatanteil gibt es nur im Einzelunternehmen");
-  const accounts = ACCOUNTS[kontenrahmen];
-  if (category === "einfuhrumsatzsteuer")
-    return einfuhrumsatzsteuerPosting(totals, kontenrahmen, rechtsform, payment, vorsteuerAbzug, privateShare, reverseCharge);
-  const expense = account ?? EXPENSE_CATEGORIES[category][kontenrahmen];
-  const lines: PostingLine[] = [];
-  let privatePart = 0;
-  for (const row of totals.taxes) {
-    const baseSplit = splitPrivateShare(row.base, privateShare);
-    const taxSplit = splitPrivateShare(row.tax, privateShare);
-    if (reverseCharge && row.rate !== 0) {
-      // § 13b und Erwerb: Die Bemessungsgrundlage zählt in Kz 46/84 bzw. 89/93 voll, auch der private Teil. Er steht
-      // deshalb mit dem Steuerschlüssel auf den Entnahmen, damit das Journal die ganze Bemessungsgrundlage trägt (#542).
-      const code = reverseCharge === "ig_erwerb" ? IG_ERWERB.code[vatRate(row.rate)] : REVERSE_CHARGE_IN[reverseCharge].code;
-      if (baseSplit.private !== 0) lines.push(side(accounts.privatentnahmen, baseSplit.private, true, code));
-      privatePart += taxSplit.private;
-    } else privatePart += baseSplit.private + taxSplit.private;
-    const { rate } = row;
-    const base = baseSplit.business;
-    const tax = taxSplit.business;
-    if (reverseCharge) {
-      const ige = reverseCharge === "ig_erwerb";
-      if (rate === 0) throw new RangeError(`${ige ? "Innergemeinschaftlicher Erwerb" : "§ 13b"}: Steuersatz muss 19 % oder 7 % sein`);
-      const code = ige ? IG_ERWERB.code[vatRate(rate)] : REVERSE_CHARGE_IN[reverseCharge].code;
-      if (!vorsteuerAbzug) {
-        // Ohne Vorsteuerabzug ist die Steuer Aufwand; als eigene Zeile, damit die Bemessungsgrundlage im Journal stimmt (#542)
-        if (base !== 0) lines.push(side(expense, base, true, code));
-        if (tax !== 0) lines.push(side(expense, tax, true, "keineVSt"));
-      } else {
-        if (base !== 0) lines.push(side(expense, base, true, code));
-        if (tax !== 0) lines.push(ige ? side(accounts.vorsteuerIge[vatRate(rate)], tax, true, "VStIGE") : side(accounts.vorsteuerRc, tax, true, "VSt13b"));
-      }
-      if (row.tax !== 0) lines.push(side(ige ? accounts.ustIge[vatRate(rate)] : accounts.ustRc, row.tax, false, code));
-      continue;
-    }
-    if (!vorsteuerAbzug) {
-      if (base + tax !== 0) lines.push(side(expense, base + tax, true, "keineVSt"));
-      continue;
-    }
-    const code = inputTaxCode(rate);
-    if (base !== 0) lines.push(side(expense, base, true, code));
-    if (tax !== 0) lines.push(side(accounts.vorsteuer[vatRate(rate)], tax, true, code));
-  }
-  // Der private Teil ist eine Entnahme; privat bezahlt heben sich Einlage und Entnahme insoweit auf
-  if (privatePart !== 0) lines.push(side(accounts.privatentnahmen, privatePart, true, null));
-  const counter = payment === "privat" ? ownerAccount(kontenrahmen, rechtsform, "einlage") : payment === "kasse" ? accounts.kasse : accounts.verbindlichkeiten;
-  lines.push(side(counter, totals.gross, false, null));
-  return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
-}
-
-/**
- * Was einem Beleg „Einfuhrumsatzsteuer“ fehlt: Der Bescheid des Zolls enthält nur die Steuer, als ein Betrag ohne
- * Steuersatz (0 %, ohne Steuer im Betrag), abziehbar nur mit Vorsteuerabzug und ohne Privatanteil oder § 13b. Leer = buchbar.
- */
-export function einfuhrumsatzsteuerIssues(
-  totals: Pick<InvoiceTotals, "taxes">,
-  vorsteuerAbzug: boolean,
-  privateShare: number,
-  reverseCharge: SelfAssessedTax | null,
-): string[] {
-  const issues: string[] = [];
-  if (totals.taxes.some((t) => t.rate !== 0 || t.tax !== 0)) issues.push("Die Einfuhrumsatzsteuer steht als ein Betrag zu 0 % im Beleg, ohne Steuer darauf");
-  if (!vorsteuerAbzug) issues.push("Ohne Vorsteuerabzug gehört die Einfuhrumsatzsteuer zu den Kosten der Ware; buche sie mit deren Kategorie");
-  if (privateShare !== 0) issues.push("Einen Privatanteil gibt es bei der Einfuhrumsatzsteuer nicht");
-  if (reverseCharge) issues.push("Einfuhrumsatzsteuer ist weder § 13b noch innergemeinschaftlicher Erwerb");
-  return issues;
-}
-
-/** Einfuhrumsatzsteuer an Verbindlichkeiten (Bank), Kasse oder Privateinlage; ohne Aufwand, Vorsteuer Kz 62 */
-function einfuhrumsatzsteuerPosting(
-  totals: InvoiceTotals,
-  kontenrahmen: Kontenrahmen,
-  rechtsform: Rechtsform,
-  payment: DocumentPayment,
-  vorsteuerAbzug: boolean,
-  privateShare: number,
-  reverseCharge: SelfAssessedTax | null,
-): PostingLine[] {
-  const issues = einfuhrumsatzsteuerIssues(totals, vorsteuerAbzug, privateShare, reverseCharge);
-  if (issues.length > 0) throw new RangeError(issues.join(". "));
-  const accounts = ACCOUNTS[kontenrahmen];
-  const counter = payment === "privat" ? ownerAccount(kontenrahmen, rechtsform, "einlage") : payment === "kasse" ? accounts.kasse : accounts.verbindlichkeiten;
-  return [side(EXPENSE_CATEGORIES.einfuhrumsatzsteuer[kontenrahmen], totals.gross, true, "EUSt"), side(counter, totals.gross, false, null)].filter(
-    (line) => line.debit !== 0 || line.credit !== 0,
-  );
-}
-
-/** Netto und Steuer je Satz, die auf eine Zahlung oder Ausbuchung entfallen */
-export interface TaxShare {
-  rate: BasisPoints;
-  base: Cents;
-  tax: Cents;
-}
-
-/**
- * Anteil der Steuer je Satz, der auf eine (Teil-)Zahlung entfällt. Rundung so verteilt,
- * dass die Summe dem gerundeten Gesamtanteil entspricht.
- */
-export function paidTaxShares(totals: InvoiceTotals, paid: Cents): TaxShare[] {
-  if (totals.gross === 0) return [];
-  const share = (value: Cents) => roundHalfAwayFromZero((value * paid) / totals.gross);
-  const totalTax = share(totals.tax);
-  const totalNet = paid - totalTax;
-  const rows = totals.taxes.map((t) => ({ rate: t.rate, base: share(t.base), tax: share(t.tax) }));
-  // Rundungsrest dem größten Posten zuschlagen
-  const largest = rows.reduce((best, row, i) => (Math.abs(row.base) > Math.abs(rows[best]!.base) ? i : best), 0);
-  if (rows[largest]) {
-    rows[largest]!.tax += totalTax - rows.reduce((s, r) => s + r.tax, 0);
-    rows[largest]!.base += totalNet - rows.reduce((s, r) => s + r.base, 0);
-  }
-  return rows;
-}
-
-/**
- * Anteil einer weiteren Zahlung bzw. Ausbuchung auf eine Rechnung: der Anteil am dann Erledigten abzüglich dessen, was
- * die bisherigen schon erfasst haben. Einzeln gerundet ergäben 3 × 39,67 € auf 119 € nur 18,99 € Steuer; so ergeben alle
- * zusammen genau die Steuer der Rechnung, auch nach einer aufgehobenen Zahlung dazwischen.
- */
-export function settlementTaxShares(totals: InvoiceTotals, settledBefore: Cents, recordedBefore: TaxShare[], amount: Cents): TaxShare[] {
-  return paidTaxShares(totals, settledBefore + amount).map((target) => {
-    const recorded = recordedBefore.filter((r) => r.rate === target.rate);
-    return {
-      rate: target.rate,
-      base: target.base - recorded.reduce((sum, r) => sum + r.base, 0),
-      tax: target.tax - recorded.reduce((sum, r) => sum + r.tax, 0),
-    };
-  });
-}
-
-/**
- * Gespeicherter Anteil einer Zahlung bzw. Ausbuchung, wenn er zur Rechnung passt: dieselben Steuersätze und zusammen der
- * Betrag; sonst aus dem Betrag gerechnet (ältere Zeilen ohne Anteil, wie gebucht). Für welche Rechnung er gerechnet ist,
- * prüft der Aufrufer (tax_shares_invoice_id), damit der Abgleich eine umgehängte Zahlung weiter als Abweichung meldet.
- */
-export function recordedTaxShares(totals: InvoiceTotals, amount: Cents, stored: TaxShare[] | null | undefined): TaxShare[] {
-  const computed = paidTaxShares(totals, amount);
-  if (!stored) return computed;
-  const fits =
-    stored.length === computed.length &&
-    computed.every((c) => stored.some((s) => s.rate === c.rate)) &&
-    stored.reduce((sum, s) => sum + s.base + s.tax, 0) === amount;
-  return fits ? stored : computed;
-}
-
+export { belegZahlungPosting, documentPosting, einfuhrumsatzsteuerIssues, hatPrivatteil, type Privatteil } from "./document-posting.ts";
 /** Zeilen ohne Betrag fallen weg, außer sie tragen eine Bemessungsgrundlage (Anteil ohne Steuer bei Ist) */
 const mitBetragOderBasis = (line: PostingLine) => line.debit !== 0 || line.credit !== 0 || (line.basis ?? 0) !== 0;
 
@@ -684,24 +297,57 @@ export function invoiceWriteOffPosting(
   return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
 }
 
+export { documentWriteOffPosting } from "./document-write-off.ts";
+
 /**
- * Erhaltenes Skonto auf einen Beleg, amount mit dem Vorzeichen einer Zahlung (Ausgang negativ):
- * Verbindlichkeiten an erhaltene Skonti und Vorsteuer, anteilig je Steuersatz. Ohne Vorsteuerabzug
- * (Kleinunternehmer) mindert das Skonto den Aufwand in voller Höhe.
+ * Eine Seite einer Verrechnung zweier Belege ohne Zahlung (#274, #786): Die Seite bucht ihren Anteil aus dem offenen
+ * Posten aus, Verbindlichkeiten gegen das Verrechnungskonto (SKR03 1590, SKR04 1370). `amount` trägt das Vorzeichen der
+ * Zeile in `document_settlements`: negativ bei der Rechnung, deren Verbindlichkeit sinkt (Soll Verbindlichkeiten), positiv
+ * bei der Gutschrift, deren Soll-Saldo sinkt (Haben Verbindlichkeiten). Zusammen mit der Buchung der anderen Seite steht
+ * das Verrechnungskonto auf null. Ohne Steuerzeile: Die Vorsteuer einer Gutschrift „erstattet bereits Bezahltes“ zieht
+ * erst die Umbuchung beim Ausgleich um (vorsteuerAusgleichPosting). Gebucht wird je Belegseite, damit jeder Vorgang seinen
+ * Beleg trägt und der DATEV-Export das Personenkonto bilden kann.
  */
-export function documentWriteOffPosting(totals: InvoiceTotals, amount: Cents, kontenrahmen: Kontenrahmen, vorsteuerAbzug: boolean): PostingLine[] {
+export function verrechnungPosting(amount: Cents, kontenrahmen: Kontenrahmen): PostingLine[] {
   const accounts = ACCOUNTS[kontenrahmen];
-  const lines: PostingLine[] = [side(accounts.verbindlichkeiten, -amount, true, null)];
-  for (const { rate, base, tax } of paidTaxShares(totals, -amount)) {
-    if (!vorsteuerAbzug || rate === 0) {
-      if (base + tax !== 0) lines.push(side(accounts.skontiErhalten, base + tax, false, vorsteuerAbzug ? inputTaxCode(rate) : "keineVSt"));
-      continue;
-    }
+  return [side(accounts.verbindlichkeiten, -amount, true, null), side(accounts.verrechnung, amount, true, null)].filter(
+    (line) => line.debit !== 0 || line.credit !== 0,
+  );
+}
+
+/**
+ * Eine Seite einer Verrechnung zwischen Ausgangsrechnung und Kundenkorrektur (#877): Die Seite bucht ihren Anteil aus dem
+ * offenen Posten aus, Forderungen gegen das Verrechnungskonto (SKR03 1590, SKR04 1370). `amount` trägt das Vorzeichen der
+ * Zeile in `invoice_settlements`: positiv bei der Rechnung, deren Forderung sinkt (Haben Forderungen), negativ bei der
+ * Korrektur. Zusammen mit der Buchung der anderen Seite steht das Verrechnungskonto auf null. Ohne Steuerzeile: Die
+ * Aufrechnung ist umsatzsteuerlich neutral, die Minderung nach § 17 Abs. 1 UStG hängt an der Korrektur selbst.
+ */
+export function invoiceVerrechnungPosting(amount: Cents, kontenrahmen: Kontenrahmen): PostingLine[] {
+  const accounts = ACCOUNTS[kontenrahmen];
+  return [side(accounts.forderungen, amount, false, null), side(accounts.verrechnung, -amount, false, null)].filter(
+    (line) => line.debit !== 0 || line.credit !== 0,
+  );
+}
+
+/**
+ * Umbuchung beim Ausgleich einer Gutschrift, die bereits Bezahltes erstattet (#786): Der Anteil, der beim Buchen auf dem
+ * Zwischenkonto stand, geht auf das Vorsteuerkonto, mit Steuerschlüssel und Bemessungsgrundlage, damit Kz 66 die
+ * Minderung genau dann sieht. `shares` sind die Anteile des Ausgleichs in der Richtung der Berichtigung: bei einer
+ * Gutschrift positiv, also Soll Zwischenkonto / Haben Vorsteuer; eine Gegenbuchung dreht beide Seiten (reverseLines).
+ * Sätze ohne Steuer (0 %) bleiben weg, sie haben nichts auf dem Zwischenkonto.
+ */
+export function vorsteuerAusgleichPosting(shares: readonly TaxShare[], kontenrahmen: Kontenrahmen): PostingLine[] {
+  const accounts = ACCOUNTS[kontenrahmen];
+  const lines: PostingLine[] = [];
+  for (const { rate, base, tax } of shares) {
+    // Auch der Rundungsrest einer 0 %-Zeile bleibt weg: Sie hat kein eigenes Konto (vatRate lehnt 0 ab), und die
+    // letzte Umbuchung zieht den Rest ohnehin nach, weil sie gegen das Journal fortschreibt
+    if (rate === 0 || tax === 0) continue;
     const code = inputTaxCode(rate);
-    if (base !== 0) lines.push(side(accounts.skontiErhalten, base, false, code));
-    if (tax !== 0) lines.push(side(accounts.vorsteuer[vatRate(rate)], tax, false, code));
+    lines.push({ ...side(accounts.vorsteuerNochNichtAbziehbar, tax, true, code), basis: base });
+    lines.push(side(inputTaxAccount(kontenrahmen, rate), tax, false, code));
   }
-  return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
+  return lines;
 }
 
 /**
@@ -745,161 +391,4 @@ export function documentPaymentPosting(amount: Cents, kontenrahmen: Kontenrahmen
   return [side(accounts.verbindlichkeiten, -amount, true, null), side(accounts.bank, amount, true, null)].filter(
     (line) => line.debit !== 0 || line.credit !== 0,
   );
-}
-
-/** Bankumsätze ohne Rechnung oder Beleg */
-export const DIRECT_BOOKINGS = {
-  privat: "Privat (Entnahme oder Einlage)",
-  // Entnahme auf ein eigenes Privatkonto, damit die Summe für die Sonderausgaben (§ 10b EStG) im Journal steht
-  spende: "Spende (privat, Sonderausgabe)",
-  geldtransit: "Geldtransit (eigenes Konto)",
-  ustVorauszahlung: "Umsatzsteuer an das Finanzamt",
-  sondervorauszahlung: "Sondervorauszahlung (Dauerfristverlängerung)",
-  gebuehren: "Kontoführung und Bankgebühren",
-  mahnerloes: "Mahngebühren und Verzugszinsen (vom Kunden)",
-  // Bruttozins; einbehaltene Kapitalertragsteuer als eigener Teil einer Aufteilung (Steuerzahlung, steuerzahlung.ts)
-  zinsertrag: "Zinserträge (Guthabenzinsen auf ein betriebliches Konto)",
-  kapest: "Kapitalertragsteuer an das Finanzamt (Ausschüttung)",
-  // Zahlungen aus der Lohnabrechnung, gegen die Verbindlichkeiten ihrer Buchung (lohn-buchung.ts)
-  lohn: "Lohn/Gehalt an Mitarbeiter",
-  lohnsteuer: "Lohnsteuer an das Finanzamt",
-  sozialversicherung: "SV-Beiträge an Krankenkasse oder Minijob-Zentrale",
-} as const;
-
-/** Buchungen ohne Beleg, die eine Verbindlichkeit aus der Lohnabrechnung bezahlen; in der EÜR Ausgaben für Personal */
-export const LOHN_ZAHLUNGEN = ["lohn", "lohnsteuer", "sozialversicherung"] as const satisfies readonly (keyof typeof DIRECT_BOOKINGS)[];
-
-export type LohnZahlung = (typeof LOHN_ZAHLUNGEN)[number];
-
-export const isLohnZahlung = (kind: string): kind is LohnZahlung => (LOHN_ZAHLUNGEN as readonly string[]).includes(kind);
-
-/** Verbindlichkeit, die eine Lohnzahlung tilgt */
-export function lohnZahlungKonto(kind: LohnZahlung, kontenrahmen: Kontenrahmen): string {
-  const k = LOHN_KONTEN[kontenrahmen];
-  return kind === "lohn" ? k.verbLohn : kind === "lohnsteuer" ? k.verbLohnsteuer : k.verbSv;
-}
-
-export type DirectBooking = keyof typeof DIRECT_BOOKINGS;
-
-/** Bezeichnung einer Buchung ohne Beleg; „privat“ heißt in GmbH und UG Gesellschafter-Verrechnungskonto */
-export function directBookingLabel(kind: DirectBooking, rechtsform: Rechtsform): string {
-  return kind === "privat" ? ownerLabels(rechtsform).bank : DIRECT_BOOKINGS[kind];
-}
-
-/**
- * Buchungen ohne Beleg, die es in der Rechtsform gibt: Ausschüttungen und ihre Kapitalertragsteuer nur in GmbH und UG, die
- * private Spende nur ohne GmbH und UG (deren Spenden sind Aufwand mit Abzug nach § 9 Abs. 1 Nr. 2 KStG)
- */
-export function directBookingsFor(rechtsform: Rechtsform): DirectBooking[] {
-  const gmbh = isKapitalgesellschaft(rechtsform);
-  return (Object.keys(DIRECT_BOOKINGS) as DirectBooking[]).filter((kind) => (kind === "kapest" ? gmbh : kind === "spende" ? !gmbh : true));
-}
-
-export function directPosting(kind: DirectBooking, amount: Cents, kontenrahmen: Kontenrahmen, rechtsform: Rechtsform): PostingLine[] {
-  const accounts = ACCOUNTS[kontenrahmen];
-  if (!directBookingsFor(rechtsform).includes(kind)) {
-    throw new Error(`${DIRECT_BOOKINGS[kind]} gibt es ${kind === "spende" ? "nicht in GmbH und UG" : "nur in GmbH und UG"}`);
-  }
-  const counter = isLohnZahlung(kind)
-    ? lohnZahlungKonto(kind, kontenrahmen)
-    : kind === "kapest"
-      ? accounts.kapestEinbehalt
-      : kind === "privat"
-        ? ownerAccount(kontenrahmen, rechtsform, amount < 0 ? "entnahme" : "einlage")
-        : kind === "spende"
-          ? accounts.spenden
-          : kind === "geldtransit"
-            ? accounts.geldtransit
-            : kind === "ustVorauszahlung"
-              ? accounts.ustVorauszahlung
-              : kind === "sondervorauszahlung"
-                ? accounts.sondervorauszahlung
-                : kind === "mahnerloes"
-                  ? accounts.mahnerloes
-                  : kind === "zinsertrag"
-                    ? accounts.zinsertraege
-                    : accounts.nebenkostenGeldverkehr;
-  return [side(accounts.bank, amount, true, null), side(counter, amount, false, null)].filter((line) => line.debit !== 0 || line.credit !== 0);
-}
-
-/** Kassenbuchungen ohne Beleg: Einlage und Entnahme, Geld von der Bank in die Kasse und zurück */
-export const CASH_BOOKINGS = {
-  einlage: { label: "Einlage", sign: 1, kind: "privat" },
-  entnahme: { label: "Entnahme", sign: -1, kind: "privat" },
-  abhebung: { label: "Abhebung von der Bank", sign: 1, kind: "geldtransit" },
-  einzahlung: { label: "Einzahlung auf die Bank", sign: -1, kind: "geldtransit" },
-} as const;
-
-export type CashBooking = keyof typeof CASH_BOOKINGS;
-
-/** Bezeichnung einer Kassenbuchung; Einlage und Entnahme heißen in GmbH und UG „Vom“ bzw. „An den Gesellschafter“ */
-export function cashBookingLabel(kind: CashBooking, rechtsform: Rechtsform): string {
-  const owner = ownerLabels(rechtsform);
-  return kind === "einlage" ? owner.cashIn : kind === "entnahme" ? owner.cashOut : CASH_BOOKINGS[kind].label;
-}
-
-/** Art einer Zeile im Kassenbuch: bar bezahlter Beleg, Bareinnahme auf eine oder ohne Rechnung oder eine Kassenbuchung ohne Beleg */
-export function cashEntryLabel(kind: CashBooking | "beleg" | "rechnung" | "einnahme" | "import", rechtsform: Rechtsform): string {
-  if (kind === "import") return "Übernommene Kassenbewegung";
-  if (kind === "beleg") return "Beleg";
-  if (kind === "rechnung") return "Bareinnahme Rechnung";
-  return kind === "einnahme" ? "Bareinnahme" : cashBookingLabel(kind, rechtsform);
-}
-
-/** Kasse an Privateinlage (bzw. Gesellschafter) oder Geldtransit; Ausgänge aus der Kasse (negativ) drehen die Seiten */
-export function cashPosting(kind: "privat" | "geldtransit", amount: Cents, kontenrahmen: Kontenrahmen, rechtsform: Rechtsform): PostingLine[] {
-  const accounts = ACCOUNTS[kontenrahmen];
-  const counter = kind === "geldtransit" ? accounts.geldtransit : ownerAccount(kontenrahmen, rechtsform, amount < 0 ? "entnahme" : "einlage");
-  return [side(accounts.kasse, amount, true, null), side(counter, amount, false, null)].filter((line) => line.debit !== 0 || line.credit !== 0);
-}
-
-/**
- * Eröffnungsbuchung für eine offene Rechnung aus der Vorgänger-Buchhaltung: Forderung an Saldenvortrag.
- * Die Erlöse stehen schon in den alten Büchern. Bei Ist-Versteuerung ist die Umsatzsteuer dort noch
- * nicht angemeldet; sie kommt auf „Umsatzsteuer nicht fällig“ und wird mit dem Zahlungseingang fällig.
- */
-export function openingInvoicePosting(totals: InvoiceTotals, kontenrahmen: Kontenrahmen, versteuerung: Versteuerung): PostingLine[] {
-  const accounts = ACCOUNTS[kontenrahmen];
-  const lines: PostingLine[] = [side(accounts.forderungen, totals.gross, true, null)];
-  if (versteuerung === "ist") {
-    for (const { rate, tax } of totals.taxes) {
-      if (tax !== 0) lines.push(side(accounts.ustNichtFaellig[vatRate(rate)], tax, false, null));
-    }
-    lines.push(side(accounts.saldenvortrag, totals.net, false, null));
-  } else {
-    lines.push(side(accounts.saldenvortrag, totals.gross, false, null));
-  }
-  return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
-}
-
-/** Eröffnungsbuchung für einen offenen Eingangsbeleg: Saldenvortrag an Verbindlichkeiten. Vorsteuer ist schon angemeldet. */
-export function openingDocumentPosting(gross: Cents, kontenrahmen: Kontenrahmen): PostingLine[] {
-  const accounts = ACCOUNTS[kontenrahmen];
-  return [side(accounts.saldenvortrag, gross, true, null), side(accounts.verbindlichkeiten, gross, false, null)].filter(
-    (line) => line.debit !== 0 || line.credit !== 0,
-  );
-}
-
-/**
- * Storno oder Korrektur einer aus der Vorgänger-Buchhaltung übernommenen Rechnung (negative Summen).
- * Die Erlöse stehen in den alten Büchern, deshalb geht der Nettobetrag wie bei der Eröffnung gegen den
- * Saldenvortrag. Bei Soll mindert die Korrektur die dort schon angemeldete Umsatzsteuer, bei Ist die
- * noch nicht fällige.
- */
-export function legacyCorrectionPosting(totals: InvoiceTotals, kontenrahmen: Kontenrahmen, versteuerung: Versteuerung): PostingLine[] {
-  const accounts = ACCOUNTS[kontenrahmen];
-  const lines: PostingLine[] = [side(accounts.forderungen, totals.gross, true, null)];
-  for (const { rate, tax } of totals.taxes) {
-    if (tax === 0) continue;
-    if (versteuerung === "ist") lines.push(side(accounts.ustNichtFaellig[vatRate(rate)], tax, false, null));
-    else lines.push(side(accounts.ust[vatRate(rate)], tax, false, revenueTaxCode(rate)));
-  }
-  if (versteuerung === "ist") {
-    lines.push(side(accounts.saldenvortrag, totals.net, false, null));
-  } else {
-    // Soll: Die Voranmeldung meldet die Korrektur im Monat der Korrektur mit ihrer Bemessungsgrundlage (§ 17 UStG); je
-    // Steuersatz eine Zeile mit Steuerschlüssel, damit das Journal sie trägt (#542). Bei Ist zählt die Erstattung.
-    for (const { rate, base } of totals.taxes) lines.push(side(accounts.saldenvortrag, base, false, revenueTaxCode(rate)));
-  }
-  return lines.filter((line) => line.debit !== 0 || line.credit !== 0);
 }

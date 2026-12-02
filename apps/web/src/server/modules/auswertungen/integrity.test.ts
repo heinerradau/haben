@@ -115,6 +115,63 @@ describe.skipIf(!testDatabaseUrl)("Hash-Kette und Siegel (Postgres)", () => {
     expect(await problems()).toEqual([]);
   });
 
+  // Datensatz und Siegel zusammen gelöscht: Keine Prüfung geht von einem Siegel oder Datensatz aus, den es nicht mehr gibt.
+  // Der Eintrag des Siegels im Audit-Log bleibt aber stehen.
+  it("meldet einen festgeschriebenen Datensatz, der samt Siegel gelöscht wurde", async () => {
+    const entry = await lockedEntry();
+    const [seal] = await sql`select id from seals where table_name = 'journal_entries' and row_id = ${entry}`;
+    const [audited] = await sql`select seq from audit_log where table_name = 'seals' and action = 'INSERT' and row_id = ${seal!.id}::text`;
+    const found = await rolledBack(async (tx) => {
+      await tamper(tx, async () => {
+        await tx`delete from journal_lines where entry_id = ${entry}`;
+        await tx`delete from journal_entries where id = ${entry}`;
+        await tx`delete from seals where id = ${seal!.id}`;
+      });
+      return tx`select art, tabelle, zeile, seq, befund from haben_integrity_problems()`;
+    });
+    // Die Nummer ist die des Siegels in der Kette: Dort steht, was das Siegel festhielt.
+    expect(found).toEqual([{ art: "siegel", tabelle: "journal_entries", zeile: entry, seq: audited!.seq, befund: "Siegel fehlt, steht aber im Audit-Log" }]);
+  });
+
+  it("meldet ein gelöschtes Siegel am festgeschriebenen Datensatz und am Eintrag im Audit-Log", async () => {
+    const entry = await lockedEntry();
+    const found = await rolledBack(async (tx) => {
+      await tamper(tx, () => tx`delete from seals where table_name = 'journal_entries' and row_id = ${entry}`);
+      return problems(tx);
+    });
+    expect(found).toEqual([
+      expect.objectContaining({ tabelle: "journal_entries", zeile: entry, befund: "Festgeschrieben, aber ohne Siegel" }),
+      { art: "siegel", tabelle: "journal_entries", zeile: entry, befund: "Siegel fehlt, steht aber im Audit-Log" },
+    ]);
+  });
+
+  // Die Prüfung zeigt je Art und Tabelle höchstens 100 Befunde und sagt erst dann „oder mehr“ (truncated in
+  // integrity.ts). Eine gemeinsame Grenze über alle Tabellen schnitte Befunde ab, ohne dass die Meldung es sagt.
+  it("zeigt Siegel ohne Eintrag im Audit-Log je Tabelle bis zur Grenze", async () => {
+    const je = 60;
+    const found = await rolledBack(async (tx) => {
+      await tamper(tx, async () => {
+        const entries = await tx<{ id: string }[]>`insert into journal_entries (date, description, source_type, source_id, kontenrahmen, locked_at)
+          select '2026-01-10', 'Buchung ' || i, 'invoice', gen_random_uuid(), 'SKR03', now() from generate_series(1, ${je}) i returning id`;
+        const ids = entries.map((e) => e.id);
+        await tx`insert into journal_lines (entry_id, account, debit, credit)
+          select id, '1400', 11900, 0 from unnest(${ids}::uuid[]) id
+          union all select id, '8400', 0, 11900 from unnest(${ids}::uuid[]) id`;
+        const cash = await tx<{ id: string }[]>`insert into cash_entries (number, date, amount, kind, text)
+          select 100000 + i, '2026-03-01', 100, 'einlage', 'Einlage ' || i from generate_series(1, ${je}) i returning id`;
+        // Passende Siegel wie von haben_seal, aber ohne Eintrag im Audit-Log
+        await tx`insert into seals (table_name, row_id, columns, digest)
+          select t.name, t.id, haben_seal_columns(t.name), haben_seal_digest(t.name, t.id, haben_seal_columns(t.name))
+            from (select 'journal_entries' as name, unnest(${ids}::uuid[]) as id
+                  union all select 'cash_entries', unnest(${cash.map((c) => c.id)}::uuid[])) t`;
+      });
+      return problems(tx);
+    });
+    const count = (tabelle: string) => found.filter((p) => p.tabelle === tabelle && p.befund === "Siegel fehlt im Audit-Log").length;
+    expect({ journal_entries: count("journal_entries"), cash_entries: count("cash_entries") }).toEqual({ journal_entries: je, cash_entries: je });
+    expect(found).toHaveLength(2 * je);
+  });
+
   it("erkennt geänderte Buchungszeilen, Positionen und Steuerbeträge", async () => {
     const entry = await lockedEntry();
     const invoice = await lockedInvoice();
@@ -272,6 +329,64 @@ describe.skipIf(!testDatabaseUrl)("Hash-Kette und Siegel (Postgres)", () => {
     ]);
   });
 
+  // Die Kette rechnet haben_audit_hash nach. Weichen Trigger oder Funktionen vom Sollbestand ab, bestätigt der Vergleich
+  // nichts: Wer sie ändern kann, kann auch das Nachrechnen fälschen.
+  it("bestätigt einen Prüfwert nicht, solange Trigger oder Funktionen vom Sollbestand abweichen", async () => {
+    await lockedEntry();
+    const head = (await integrity.chainHead())!;
+    const [before] = await sql`select pg_get_functiondef('haben_audit_hash(bytea, audit_log)'::regprocedure) as definition`;
+    const [original] = await sql`select actor from audit_log where seq = 2`;
+    const actor = original!.actor === null ? "null::text" : `'${String(original!.actor).replaceAll("'", "''")}'`;
+    try {
+      // Ein Eintrag geändert und die Hash-Funktion so ersetzt, dass sie für ihn den alten Inhalt nachrechnet
+      await sql.begin(async (tx) => {
+        await tx`set local session_replication_role = replica`;
+        await tx`update audit_log set actor = 'jemand' where seq = 2`;
+      });
+      await sql.unsafe(`create or replace function haben_audit_hash(prev bytea, r audit_log) returns bytea language sql stable as $$
+        select sha256(prev || convert_to(jsonb_build_array(r.seq, to_char(r.at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          case when r.seq = 2 then ${actor} else r.actor end, r.table_name, r.row_id, r.action, r.old_value, r.new_value)::text, 'UTF8')) $$`);
+      expect((await problems()).filter((p) => p.art === "kette")).toEqual([]);
+      expect(await integrity.checkPruefwert(head.seq, head.hash)).toEqual({
+        status: "unbestaetigt",
+        seq: head.seq,
+        befunde: ["Funktionen: Funktion public.haben_audit_hash(prev bytea, r public.audit_log) wurde verändert"],
+      });
+    } finally {
+      await sql.unsafe(before!.definition);
+      await sql.begin(async (tx) => {
+        await tx`set local session_replication_role = replica`;
+        await tx`update audit_log set actor = ${original!.actor} where seq = 2`;
+      });
+    }
+    expect(await integrity.checkPruefwert(head.seq, head.hash)).toEqual({ status: "ok", seq: head.seq });
+  });
+
+  // Eine unterbrochene Kette ist ein Beweis, ein abweichender Sollbestand nur ein Grund zum Misstrauen
+  it("meldet eine unterbrochene Kette auch bei abweichendem Sollbestand als beschädigt", async () => {
+    await lockedEntry();
+    const head = (await integrity.chainHead())!;
+    const [original] = await sql`select actor from audit_log where seq = 2`;
+    const setActor = (actor: string | null) =>
+      sql.begin(async (tx) => {
+        await tx`set local session_replication_role = replica`;
+        await tx`update audit_log set actor = ${actor} where seq = 2`;
+      });
+    await setActor("jemand");
+    await sql`alter table year_closings disable trigger year_closings_append_only`;
+    try {
+      expect(await integrity.checkPruefwert(head.seq, head.hash)).toEqual({
+        status: "beschaedigt",
+        seq: head.seq,
+        first: 2,
+        befund: "Inhalt passt nicht zum Hash",
+      });
+    } finally {
+      await sql`alter table year_closings enable trigger year_closings_append_only`;
+      await setActor(original!.actor);
+    }
+  });
+
   it("eine neu berechnete Kette fällt erst beim Prüfwert von außerhalb auf", async () => {
     await lockedEntry();
     const head = (await integrity.chainHead())!;
@@ -365,7 +480,10 @@ describe.skipIf(!testDatabaseUrl)("Hash-Kette und Siegel (Postgres)", () => {
     // Mit einer Kopfzeile, die je Eintrag geändert wird, wären es rund 15 s; jetzt etwa 1,5 s (Luft für langsame CI)
     expect(performance.now() - started).toBeLessThan(10_000);
     expect(await problems()).toEqual([]);
-  });
+    // Eigener Rahmen: Die Grenze oben erlaubt bis 10 s, der Standard von Vitest bricht schon nach 5 s ab. Im CI lief der
+    // Fall bis 3071 ms (Review von #845); nach einem Abbruch liefe sein Insert auf der einen Verbindung weiter und hielte
+    // die folgenden Fälle auf.
+  }, 20_000);
 
   it("hängt nicht von Zeitzone oder späteren Spalten ab", async () => {
     await lockedInvoice();
@@ -409,6 +527,7 @@ describe.skipIf(!testDatabaseUrl)("Hash-Kette und Siegel (Postgres)", () => {
 describe.skipIf(!testDatabaseUrl)("Prüfwert per E-Mail (Postgres)", () => {
   let sql: postgres.Sql;
   let mail: typeof import("../mail/mail.ts");
+  let pruefwertMail: typeof import("./pruefwert-mail.ts");
   const sent: { to: string; subject: string; text: string }[] = [];
   const DAY = 24 * 60 * 60 * 1000;
   /** Vormittags in Berlin, so viele Tage ab heute */
@@ -421,6 +540,7 @@ describe.skipIf(!testDatabaseUrl)("Prüfwert per E-Mail (Postgres)", () => {
   beforeAll(async () => {
     sql = await setupTestDb();
     mail = await import("../mail/mail.ts");
+    pruefwertMail = await import("./pruefwert-mail.ts");
     mail.setMailTransportForTests(() => {
       const transport = nodemailer.createTransport({ jsonTransport: true });
       return {
@@ -437,7 +557,7 @@ describe.skipIf(!testDatabaseUrl)("Prüfwert per E-Mail (Postgres)", () => {
   });
 
   it("schickt den Prüfwert wöchentlich, nur bei Änderungen und nur wenn eingeschaltet", async () => {
-    expect(await mail.runDuePruefwertMail(at(1))).toBeNull(); // kein E-Mail-Zugang
+    expect(await pruefwertMail.runDuePruefwertMail(at(1))).toBeNull(); // kein E-Mail-Zugang
     await mail.saveMailSettings("test", {
       host: "smtp.example.com",
       port: 465,
@@ -450,23 +570,24 @@ describe.skipIf(!testDatabaseUrl)("Prüfwert per E-Mail (Postgres)", () => {
       reminderDays: [],
     });
 
-    const first = await mail.runDuePruefwertMail(at(1));
-    expect(first).toEqual({ seq: expect.any(Number), problems: 0, rewritten: false });
+    const first = await pruefwertMail.runDuePruefwertMail(at(1));
+    expect(first).toEqual({ seq: expect.any(Number), problems: 0, rewritten: false, fileProblems: 0 });
     expect(sent).toHaveLength(1);
     expect(sent[0]!.to).toBe("max@example.com");
     expect(sent[0]!.subject).toBe(`Haben: Prüfwert des Änderungsprotokolls (Nr. ${first!.seq})`);
     const [row] = await sql`select encode(row_hash, 'hex') as hash from audit_log where seq = ${first!.seq}`;
     expect(sent[0]!.text).toContain(`Nr. ${first!.seq} · ${row!.hash}`);
     expect(sent[0]!.text).toContain("unverändert");
+    expect(sent[0]!.text).toContain("unter Einstellungen › Prüfung und Betrieb › Änderungsprotokoll prüfen einfügen");
 
     // Innerhalb einer Woche nicht noch einmal
-    expect(await mail.runDuePruefwertMail(at(5))).toBeNull();
+    expect(await pruefwertMail.runDuePruefwertMail(at(5))).toBeNull();
     // Nach einer Woche nicht, wenn nur die eigene Mail im Protokoll steht; danach wird nur einmal am Tag geprüft
-    expect(await mail.runDuePruefwertMail(at(9))).toBeNull();
+    expect(await pruefwertMail.runDuePruefwertMail(at(9))).toBeNull();
     await sql`insert into bank_accounts (name, iban) values ('Neu', 'DE00PRUEFWERT')`;
-    expect(await mail.runDuePruefwertMail(at(9))).toBeNull();
+    expect(await pruefwertMail.runDuePruefwertMail(at(9))).toBeNull();
     // Nach einer Änderung am nächsten Tag schon
-    expect(await mail.runDuePruefwertMail(at(10))).toEqual({ seq: expect.any(Number), problems: 0, rewritten: false });
+    expect(await pruefwertMail.runDuePruefwertMail(at(10))).toEqual({ seq: expect.any(Number), problems: 0, rewritten: false, fileProblems: 0 });
     expect(sent).toHaveLength(2);
 
     // Ohne neuen Eintrag, aber neu verkettet: der Prüfwert der letzten Mail passt nicht mehr
@@ -482,15 +603,17 @@ describe.skipIf(!testDatabaseUrl)("Prüfwert per E-Mail (Postgres)", () => {
           update audit_chain set hash = prev;
         end $$`;
     });
-    expect(await mail.runDuePruefwertMail(at(18))).toMatchObject({ problems: 0, rewritten: true });
+    expect(await pruefwertMail.runDuePruefwertMail(at(18))).toMatchObject({ problems: 0, rewritten: true });
     expect(sent).toHaveLength(3);
     expect(sent[2]!.subject).toMatch(/^Haben: Änderungsprotokoll mit Befunden/);
     expect(sent[2]!.text).toContain("hat jetzt einen anderen Hash");
+    // Seit #2116 steht die Prüfung in einem eigenen Bereich; ältere Mails mit ?bereich=export führen per Link dorthin
+    expect(sent[2]!.text).toContain("/einstellungen?bereich=betrieb");
 
     // Abgeschaltet: keine Mail
     await sql`update mail_settings set pruefwert_mail = false`;
     await sql`insert into bank_accounts (name, iban) values ('Neu 2', 'DE00PRUEFWERT2')`;
-    expect(await mail.runDuePruefwertMail(at(30))).toBeNull();
+    expect(await pruefwertMail.runDuePruefwertMail(at(30))).toBeNull();
     expect(sent).toHaveLength(3);
   });
 });

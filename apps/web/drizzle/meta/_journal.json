@@ -1433,50 +1433,1429 @@
     {
       "idx": 204,
       "version": "7",
-      "when": 1794411450179,
-      "tag": "0204_geschaeftsbereiche",
+      "when": 1794465587819,
+      "tag": "0204_firmendaten_gespeichert",
       "breakpoints": true
     },
     {
       "idx": 205,
       "version": "7",
-      "when": 1794411451234,
-      "tag": "0205_geschaeftsbereiche_trigger",
+      "when": 1794473880659,
+      "tag": "0205_eigene_seiten_neuer_tab",
       "breakpoints": true
     },
     {
       "idx": 206,
       "version": "7",
-      "when": 1794426336235,
-      "tag": "0206_warenbestand",
+      "when": 1794478207206,
+      "tag": "0206_ansprechpartner",
       "breakpoints": true
     },
     {
       "idx": 207,
       "version": "7",
-      "when": 1794426337298,
-      "tag": "0207_warenbestand_trigger",
+      "when": 1794478209986,
+      "tag": "0207_ansprechpartner_trigger",
       "breakpoints": true
     },
     {
       "idx": 208,
       "version": "7",
-      "when": 1794442598804,
-      "tag": "0208_geschaeftsbereiche_laufend",
+      "when": 1794485637316,
+      "tag": "0208_beleg_verrechnung",
       "breakpoints": true
     },
     {
       "idx": 209,
       "version": "7",
-      "when": 1794444251512,
-      "tag": "0209_geschaeftsbereiche_klartext_ware",
+      "when": 1794487529169,
+      "tag": "0209_verrechnung_settlement",
       "breakpoints": true
     },
     {
       "idx": 210,
       "version": "7",
-      "when": 1794444252597,
-      "tag": "0210_geschaeftsbereiche_klartext_trigger",
+      "when": 1794500484900,
+      "tag": "0210_eigene_konten",
+      "breakpoints": true
+    },
+    {
+      "idx": 211,
+      "version": "7",
+      "when": 1794500486424,
+      "tag": "0211_eigene_konten_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 212,
+      "version": "7",
+      "when": 1794515383003,
+      "tag": "0212_import_zahlungsbezug",
+      "breakpoints": true
+    },
+    {
+      "idx": 213,
+      "version": "7",
+      "when": 1794515385011,
+      "tag": "0213_import_zahlungsbezug_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 214,
+      "version": "7",
+      "when": 1794516197537,
+      "tag": "0214_abschlag_steuerzeitpunkt",
+      "breakpoints": true
+    },
+    {
+      "idx": 215,
+      "version": "7",
+      "when": 1794517251891,
+      "tag": "0215_leistungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 216,
+      "version": "7",
+      "when": 1794517254764,
+      "tag": "0216_leistungen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 217,
+      "version": "7",
+      "when": 1794518748085,
+      "tag": "0217_jahresvermerk",
+      "breakpoints": true
+    },
+    {
+      "idx": 218,
+      "version": "7",
+      "when": 1794521593045,
+      "tag": "0218_zeichen_navigation",
+      "breakpoints": true
+    },
+    {
+      "idx": 219,
+      "version": "7",
+      "when": 1794524285491,
+      "tag": "0219_grundstuecksleistung_aufbewahrung",
+      "breakpoints": true
+    },
+    {
+      "idx": 220,
+      "version": "7",
+      "when": 1794555341075,
+      "tag": "0220_eigene_konten_belege",
+      "breakpoints": true
+    },
+    {
+      "idx": 221,
+      "version": "7",
+      "when": 1794562424324,
+      "tag": "0221_leistungen_rechnung",
+      "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1794562426655,
+      "tag": "0222_leistungen_abgerechnet_sperre",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1794575514495,
+      "tag": "0223_anzahlung_bilanz",
+      "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1794575516087,
+      "tag": "0224_anzahlung_rechtsform",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1794597893345,
+      "tag": "0225_sevdesk_buchungskonten",
+      "breakpoints": true
+    },
+    {
+      "idx": 226,
+      "version": "7",
+      "when": 1794597894109,
+      "tag": "0226_sevdesk_buchungskonten_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 227,
+      "version": "7",
+      "when": 1794601897072,
+      "tag": "0227_gutschrift_erstattet_bezahltes",
+      "breakpoints": true
+    },
+    {
+      "idx": 228,
+      "version": "7",
+      "when": 1794605361767,
+      "tag": "0228_zuordnung_aufhebung_datum",
+      "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1794643109074,
+      "tag": "0229_vorsteuerabzug_vorgabe",
+      "breakpoints": true
+    },
+    {
+      "idx": 230,
+      "version": "7",
+      "when": 1794645219072,
+      "tag": "0230_beleg_leistungszeitraum",
+      "breakpoints": true
+    },
+    {
+      "idx": 231,
+      "version": "7",
+      "when": 1794664787301,
+      "tag": "0231_rechnung_ausgefuehrt_am",
+      "breakpoints": true
+    },
+    {
+      "idx": 232,
+      "version": "7",
+      "when": 1794671327848,
+      "tag": "0232_search_pg_trgm",
+      "breakpoints": true
+    },
+    {
+      "idx": 233,
+      "version": "7",
+      "when": 1794671331147,
+      "tag": "0233_search_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 234,
+      "version": "7",
+      "when": 1794681966642,
+      "tag": "0234_passwortwechsel",
+      "breakpoints": true
+    },
+    {
+      "idx": 235,
+      "version": "7",
+      "when": 1794681973469,
+      "tag": "0235_passwortwechsel_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 236,
+      "version": "7",
+      "when": 1794688457252,
+      "tag": "0236_dateipruefung",
+      "breakpoints": true
+    },
+    {
+      "idx": 237,
+      "version": "7",
+      "when": 1794692085794,
+      "tag": "0237_jahreserklaerung_zeilenwerte",
+      "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1794692093538,
+      "tag": "0238_jahreserklaerung_zeilenwerte_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1794694652955,
+      "tag": "0239_app_versions",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1794694658816,
+      "tag": "0240_app_versions_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 241,
+      "version": "7",
+      "when": 1794718530726,
+      "tag": "0241_rechnung_verrechnung_korrektur",
+      "breakpoints": true
+    },
+    {
+      "idx": 242,
+      "version": "7",
+      "when": 1794718531726,
+      "tag": "0242_rechnung_verrechnung_korrektur_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 243,
+      "version": "7",
+      "when": 1794733876948,
+      "tag": "0243_fastbill",
+      "breakpoints": true
+    },
+    {
+      "idx": 244,
+      "version": "7",
+      "when": 1794733884835,
+      "tag": "0244_fastbill_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1794736111385,
+      "tag": "0245_mcp_oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 246,
+      "version": "7",
+      "when": 1794745098644,
+      "tag": "0246_search_unaccent",
+      "breakpoints": true
+    },
+    {
+      "idx": 247,
+      "version": "7",
+      "when": 1794745106907,
+      "tag": "0247_search_stufe2_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 248,
+      "version": "7",
+      "when": 1794750748349,
+      "tag": "0248_kleinunternehmer_gruendungsdatum",
+      "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1794756475655,
+      "tag": "0249_bank_private_marks",
+      "breakpoints": true
+    },
+    {
+      "idx": 250,
+      "version": "7",
+      "when": 1794756478045,
+      "tag": "0250_bank_private_marks_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 251,
+      "version": "7",
+      "when": 1794762523750,
+      "tag": "0251_sevdesk_wkr_vorlagen",
+      "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "7",
+      "when": 1794762524880,
+      "tag": "0252_sevdesk_wkr_vorlagen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1794768072654,
+      "tag": "0253_dauerbelege_aus_sevdesk",
+      "breakpoints": true
+    },
+    {
+      "idx": 254,
+      "version": "7",
+      "when": 1794768439174,
+      "tag": "0254_sevdesk_mahnungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 255,
+      "version": "7",
+      "when": 1794768440022,
+      "tag": "0255_sevdesk_mahnungen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 256,
+      "version": "7",
+      "when": 1794771101800,
+      "tag": "0256_eigene_einheiten",
+      "breakpoints": true
+    },
+    {
+      "idx": 257,
+      "version": "7",
+      "when": 1794771106000,
+      "tag": "0257_eigene_einheiten_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1794772658049,
+      "tag": "0258_rechnungen_bereits_bezahlt",
+      "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1794774987042,
+      "tag": "0259_sevdesk_kontoart_von_hand",
+      "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "7",
+      "when": 1794774988136,
+      "tag": "0260_sevdesk_kontoart_von_hand_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 261,
+      "version": "7",
+      "when": 1794776739217,
+      "tag": "0261_dateistand_umzug",
+      "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1794776740117,
+      "tag": "0262_dateistand_umzug_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 263,
+      "version": "7",
+      "when": 1794777454228,
+      "tag": "0263_sevdesk_voranmeldungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "7",
+      "when": 1794777455362,
+      "tag": "0264_sevdesk_voranmeldungen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1794783408405,
+      "tag": "0265_sevdesk_steuerarten",
+      "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1794783409485,
+      "tag": "0266_sevdesk_steuerarten_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1794787595377,
+      "tag": "0267_sevdesk_artikel",
+      "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1794793142253,
+      "tag": "0268_vorsteuer_teilabzug",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1794802727031,
+      "tag": "0269_outgoing_tax_details",
+      "breakpoints": true
+    },
+    {
+      "idx": 270,
+      "version": "7",
+      "when": 1794815181332,
+      "tag": "0270_verfahrensdoku",
+      "breakpoints": true
+    },
+    {
+      "idx": 271,
+      "version": "7",
+      "when": 1794815185109,
+      "tag": "0271_verfahrensdoku_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 272,
+      "version": "7",
+      "when": 1794821932784,
+      "tag": "0272_ablage",
+      "breakpoints": true
+    },
+    {
+      "idx": 273,
+      "version": "7",
+      "when": 1794821936749,
+      "tag": "0273_ablage_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 274,
+      "version": "7",
+      "when": 1794830228866,
+      "tag": "0274_journal_umstellung",
+      "breakpoints": true
+    },
+    {
+      "idx": 275,
+      "version": "7",
+      "when": 1794830232051,
+      "tag": "0275_journal_umstellung_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 276,
+      "version": "7",
+      "when": 1794833452626,
+      "tag": "0276_einrichtung",
+      "breakpoints": true
+    },
+    {
+      "idx": 277,
+      "version": "7",
+      "when": 1794833455977,
+      "tag": "0277_einrichtung_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 278,
+      "version": "7",
+      "when": 1794838416307,
+      "tag": "0278_unsere_lieferantennummer",
+      "breakpoints": true
+    },
+    {
+      "idx": 279,
+      "version": "7",
+      "when": 1794891493353,
+      "tag": "0279_bank_csv_zuordnung",
+      "breakpoints": true
+    },
+    {
+      "idx": 280,
+      "version": "7",
+      "when": 1794906477521,
+      "tag": "0280_fints_abruf",
+      "breakpoints": true
+    },
+    {
+      "idx": 281,
+      "version": "7",
+      "when": 1794906481527,
+      "tag": "0281_fints_abruf_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 282,
+      "version": "7",
+      "when": 1794924088379,
+      "tag": "0282_inbox_absender",
+      "breakpoints": true
+    },
+    {
+      "idx": 283,
+      "version": "7",
+      "when": 1794924095123,
+      "tag": "0283_inbox_audit_spalten",
+      "breakpoints": true
+    },
+    {
+      "idx": 284,
+      "version": "7",
+      "when": 1794935065624,
+      "tag": "0284_importvertrag",
+      "breakpoints": true
+    },
+    {
+      "idx": 285,
+      "version": "7",
+      "when": 1794935069443,
+      "tag": "0285_importvertrag_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 286,
+      "version": "7",
+      "when": 1794999245250,
+      "tag": "0286_etsy_zugang",
+      "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1794999248605,
+      "tag": "0287_etsy_zugang_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1795002778948,
+      "tag": "0288_aufladung",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1795011188607,
+      "tag": "0289_ustid_bestaetigungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 290,
+      "version": "7",
+      "when": 1795011190125,
+      "tag": "0290_ustid_bestaetigungen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 291,
+      "version": "7",
+      "when": 1795017185682,
+      "tag": "0291_importvertrag_konflikte",
+      "breakpoints": true
+    },
+    {
+      "idx": 292,
+      "version": "7",
+      "when": 1795017190700,
+      "tag": "0292_importvertrag_konflikte_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 293,
+      "version": "7",
+      "when": 1795023802154,
+      "tag": "0293_appstore_fiskalperiode",
+      "breakpoints": true
+    },
+    {
+      "idx": 294,
+      "version": "7",
+      "when": 1795031057816,
+      "tag": "0294_rueckgewaehr_kennzeichen",
+      "breakpoints": true
+    },
+    {
+      "idx": 295,
+      "version": "7",
+      "when": 1795031061130,
+      "tag": "0295_rueckgewaehr_kennzeichen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 296,
+      "version": "7",
+      "when": 1795036081041,
+      "tag": "0296_inbox_nach_abruf",
+      "breakpoints": true
+    },
+    {
+      "idx": 297,
+      "version": "7",
+      "when": 1795036084015,
+      "tag": "0297_inbox_nach_abruf_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 298,
+      "version": "7",
+      "when": 1795074017903,
+      "tag": "0298_bank_dubletten",
+      "breakpoints": true
+    },
+    {
+      "idx": 299,
+      "version": "7",
+      "when": 1795074021287,
+      "tag": "0299_bank_dubletten_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 300,
+      "version": "7",
+      "when": 1795085347613,
+      "tag": "0300_importvertrag_referenzen",
+      "breakpoints": true
+    },
+    {
+      "idx": 301,
+      "version": "7",
+      "when": 1795096206845,
+      "tag": "0301_fastbill_vorlagen",
+      "breakpoints": true
+    },
+    {
+      "idx": 302,
+      "version": "7",
+      "when": 1795096207968,
+      "tag": "0302_fastbill_vorlagen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 303,
+      "version": "7",
+      "when": 1795114370068,
+      "tag": "0303_nummernkreis_kunde",
+      "breakpoints": true
+    },
+    {
+      "idx": 304,
+      "version": "7",
+      "when": 1795114391267,
+      "tag": "0304_nummernkreis_kunde_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 305,
+      "version": "7",
+      "when": 1795126612893,
+      "tag": "0305_paypal_zugang",
+      "breakpoints": true
+    },
+    {
+      "idx": 306,
+      "version": "7",
+      "when": 1795126616239,
+      "tag": "0306_paypal_zugang_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 307,
+      "version": "7",
+      "when": 1795128803610,
+      "tag": "0307_stripe_zugang",
+      "breakpoints": true
+    },
+    {
+      "idx": 308,
+      "version": "7",
+      "when": 1795128807249,
+      "tag": "0308_stripe_zugang_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 309,
+      "version": "7",
+      "when": 1795159583896,
+      "tag": "0309_platzhalter_vorlage",
+      "breakpoints": true
+    },
+    {
+      "idx": 310,
+      "version": "7",
+      "when": 1795167811463,
+      "tag": "0310_siegel_unabgedeckte_spalten",
+      "breakpoints": true
+    },
+    {
+      "idx": 311,
+      "version": "7",
+      "when": 1795214813782,
+      "tag": "0311_siegel_aus_dem_audit_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 312,
+      "version": "7",
+      "when": 1795274706578,
+      "tag": "0312_eingebaute_layouts_bestand",
+      "breakpoints": true
+    },
+    {
+      "idx": 313,
+      "version": "7",
+      "when": 1795324304682,
+      "tag": "0313_standard_textbaustein",
+      "breakpoints": true
+    },
+    {
+      "idx": 314,
+      "version": "7",
+      "when": 1795358642986,
+      "tag": "0314_arbeitskosten",
+      "breakpoints": true
+    },
+    {
+      "idx": 315,
+      "version": "7",
+      "when": 1795362504548,
+      "tag": "0315_wiederkehrend_wochen",
+      "breakpoints": true
+    },
+    {
+      "idx": 316,
+      "version": "7",
+      "when": 1795363246324,
+      "tag": "0316_dauerbelege_dauer",
+      "breakpoints": true
+    },
+    {
+      "idx": 317,
+      "version": "7",
+      "when": 1795425896463,
+      "tag": "0317_standard_je_mahnstufe",
+      "breakpoints": true
+    },
+    {
+      "idx": 318,
+      "version": "7",
+      "when": 1795431837210,
+      "tag": "0318_siegel_standardwert_befund",
+      "breakpoints": true
+    },
+    {
+      "idx": 319,
+      "version": "7",
+      "when": 1795439734056,
+      "tag": "0319_voranmeldung_kz50",
+      "breakpoints": true
+    },
+    {
+      "idx": 320,
+      "version": "7",
+      "when": 1795505537754,
+      "tag": "0320_steuerfrei_nach_leistung",
+      "breakpoints": true
+    },
+    {
+      "idx": 321,
+      "version": "7",
+      "when": 1795505539555,
+      "tag": "0321_steuerfrei_nach_leistung_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 322,
+      "version": "7",
+      "when": 1795543455771,
+      "tag": "0322_add_amazon_marktplatz",
+      "breakpoints": true
+    },
+    {
+      "idx": 323,
+      "version": "7",
+      "when": 1795544923442,
+      "tag": "0323_rechnungsaustausch",
+      "breakpoints": true
+    },
+    {
+      "idx": 324,
+      "version": "7",
+      "when": 1795546922547,
+      "tag": "0324_postfach_erledigt",
+      "breakpoints": true
+    },
+    {
+      "idx": 325,
+      "version": "7",
+      "when": 1795546927144,
+      "tag": "0325_postfach_erledigt_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 326,
+      "version": "7",
+      "when": 1795547499310,
+      "tag": "0326_bank_wiederzuordnung",
+      "breakpoints": true
+    },
+    {
+      "idx": 327,
+      "version": "7",
+      "when": 1795642566276,
+      "tag": "0327_kleinunternehmer_zuordnung",
+      "breakpoints": true
+    },
+    {
+      "idx": 328,
+      "version": "7",
+      "when": 1795692060163,
+      "tag": "0328_angebotsreferenz",
+      "breakpoints": true
+    },
+    {
+      "idx": 329,
+      "version": "7",
+      "when": 1795695952125,
+      "tag": "0329_curly_alex_wilder",
+      "breakpoints": true
+    },
+    {
+      "idx": 330,
+      "version": "7",
+      "when": 1795695970088,
+      "tag": "0330_sonder_afa_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 331,
+      "version": "7",
+      "when": 1795700791787,
+      "tag": "0331_psp_verbindungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 332,
+      "version": "7",
+      "when": 1795700801910,
+      "tag": "0332_psp_verbindungen_umzug",
+      "breakpoints": true
+    },
+    {
+      "idx": 333,
+      "version": "7",
+      "when": 1795700807464,
+      "tag": "0333_psp_verbindungen_alte_tabellen",
+      "breakpoints": true
+    },
+    {
+      "idx": 334,
+      "version": "7",
+      "when": 1795730920584,
+      "tag": "0334_ki_warteschlange",
+      "breakpoints": true
+    },
+    {
+      "idx": 335,
+      "version": "7",
+      "when": 1795771874553,
+      "tag": "0335_bankverbindungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 336,
+      "version": "7",
+      "when": 1795771882747,
+      "tag": "0336_bankverbindungen_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 337,
+      "version": "7",
+      "when": 1795773643421,
+      "tag": "0337_dauerbeleg_kleinbetrag",
+      "breakpoints": true
+    },
+    {
+      "idx": 338,
+      "version": "7",
+      "when": 1795803242773,
+      "tag": "0338_aufteilung_beschreibung",
+      "breakpoints": true
+    },
+    {
+      "idx": 339,
+      "version": "7",
+      "when": 1795825865984,
+      "tag": "0339_abgleich_audit_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 340,
+      "version": "7",
+      "when": 1795851655456,
+      "tag": "0340_betraege_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 341,
+      "version": "7",
+      "when": 1795852792978,
+      "tag": "0341_entnahme_anlage",
+      "breakpoints": true
+    },
+    {
+      "idx": 342,
+      "version": "7",
+      "when": 1795852802079,
+      "tag": "0342_entnahme_anlage_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 343,
+      "version": "7",
+      "when": 1795853852378,
+      "tag": "0343_kontakt_adresszusatz",
+      "breakpoints": true
+    },
+    {
+      "idx": 344,
+      "version": "7",
+      "when": 1795854528637,
+      "tag": "0344_kz60_bauleistungen",
+      "breakpoints": true
+    },
+    {
+      "idx": 345,
+      "version": "7",
+      "when": 1795856490425,
+      "tag": "0345_postfach_ausgang",
+      "breakpoints": true
+    },
+    {
+      "idx": 346,
+      "version": "7",
+      "when": 1795856500277,
+      "tag": "0346_postfach_ausgang_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 347,
+      "version": "7",
+      "when": 1795857989861,
+      "tag": "0347_zeitpunkte_selbst_setzen",
+      "breakpoints": true
+    },
+    {
+      "idx": 348,
+      "version": "7",
+      "when": 1795871745176,
+      "tag": "0348_mail_reply_to",
+      "breakpoints": true
+    },
+    {
+      "idx": 349,
+      "version": "7",
+      "when": 1795872642089,
+      "tag": "0349_festschreiben_quelle",
+      "breakpoints": true
+    },
+    {
+      "idx": 350,
+      "version": "7",
+      "when": 1795876747788,
+      "tag": "0350_mindestbestand",
+      "breakpoints": true
+    },
+    {
+      "idx": 351,
+      "version": "7",
+      "when": 1795884171068,
+      "tag": "0351_belege_positionen_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 352,
+      "version": "7",
+      "when": 1795884182863,
+      "tag": "0352_belege_positionen",
+      "breakpoints": true
+    },
+    {
+      "idx": 353,
+      "version": "7",
+      "when": 1795889202380,
+      "tag": "0353_siegel_angebote_anlagen",
+      "breakpoints": true
+    },
+    {
+      "idx": 354,
+      "version": "7",
+      "when": 1795947158659,
+      "tag": "0354_firma_postanschrift",
+      "breakpoints": true
+    },
+    {
+      "idx": 355,
+      "version": "7",
+      "when": 1795955148017,
+      "tag": "0355_audit_hash_stichtag",
+      "breakpoints": true
+    },
+    {
+      "idx": 356,
+      "version": "7",
+      "when": 1795955196222,
+      "tag": "0356_hash_weggelassene_spalten",
+      "breakpoints": true
+    },
+    {
+      "idx": 357,
+      "version": "7",
+      "when": 1795958482246,
+      "tag": "0357_satz_unter_summe",
+      "breakpoints": true
+    },
+    {
+      "idx": 358,
+      "version": "7",
+      "when": 1795965831261,
+      "tag": "0358_jsonb_typ_im_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 359,
+      "version": "7",
+      "when": 1795977288542,
+      "tag": "0359_amazon_sp_abruf",
+      "breakpoints": true
+    },
+    {
+      "idx": 360,
+      "version": "7",
+      "when": 1795977294043,
+      "tag": "0360_amazon_sp_abruf_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 361,
+      "version": "7",
+      "when": 1795982515092,
+      "tag": "0361_liquiditaet_lohn",
+      "breakpoints": true
+    },
+    {
+      "idx": 362,
+      "version": "7",
+      "when": 1795984215763,
+      "tag": "0362_positionen_gliedern",
+      "breakpoints": true
+    },
+    {
+      "idx": 363,
+      "version": "7",
+      "when": 1795989424673,
+      "tag": "0363_lohn_vermerke",
+      "breakpoints": true
+    },
+    {
+      "idx": 364,
+      "version": "7",
+      "when": 1795993779793,
+      "tag": "0364_belegnummer_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 365,
+      "version": "7",
+      "when": 1795995661304,
+      "tag": "0365_volltext_positionen",
+      "breakpoints": true
+    },
+    {
+      "idx": 366,
+      "version": "7",
+      "when": 1795995798014,
+      "tag": "0366_suche_datum",
+      "breakpoints": true
+    },
+    {
+      "idx": 367,
+      "version": "7",
+      "when": 1796016956406,
+      "tag": "0367_positionen_parent_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 368,
+      "version": "7",
+      "when": 1796017005402,
+      "tag": "0368_positionen_parent_id_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 369,
+      "version": "7",
+      "when": 1796017120907,
+      "tag": "0369_beleg_gesamt_laut_beleg",
+      "breakpoints": true
+    },
+    {
+      "idx": 370,
+      "version": "7",
+      "when": 1796018797650,
+      "tag": "0370_abschluss_vermerke",
+      "breakpoints": true
+    },
+    {
+      "idx": 371,
+      "version": "7",
+      "when": 1796018799591,
+      "tag": "0371_abschluss_vermerke_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 372,
+      "version": "7",
+      "when": 1796026899633,
+      "tag": "0372_textebene_pdf",
+      "breakpoints": true
+    },
+    {
+      "idx": 373,
+      "version": "7",
+      "when": 1796026901606,
+      "tag": "0373_textebene_pdf_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 374,
+      "version": "7",
+      "when": 1796031720204,
+      "tag": "0374_textebene_umzugsarchiv",
+      "breakpoints": true
+    },
+    {
+      "idx": 375,
+      "version": "7",
+      "when": 1796043341693,
+      "tag": "0375_teilleistungen_13b",
+      "breakpoints": true
+    },
+    {
+      "idx": 376,
+      "version": "7",
+      "when": 1796072344783,
+      "tag": "0376_nur_passkey",
+      "breakpoints": true
+    },
+    {
+      "idx": 377,
+      "version": "7",
+      "when": 1796072354768,
+      "tag": "0377_nur_passkey_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 378,
+      "version": "7",
+      "when": 1796074587012,
+      "tag": "0378_authenticator",
+      "breakpoints": true
+    },
+    {
+      "idx": 379,
+      "version": "7",
+      "when": 1796074597211,
+      "tag": "0379_authenticator_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 380,
+      "version": "7",
+      "when": 1796104081058,
+      "tag": "0380_ki_schluessel",
+      "breakpoints": true
+    },
+    {
+      "idx": 381,
+      "version": "7",
+      "when": 1796104087149,
+      "tag": "0381_ki_schluessel_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 382,
+      "version": "7",
+      "when": 1796108729139,
+      "tag": "0382_sitzung_anmeldeart",
+      "breakpoints": true
+    },
+    {
+      "idx": 383,
+      "version": "7",
+      "when": 1796114587844,
+      "tag": "0383_iab",
+      "breakpoints": true
+    },
+    {
+      "idx": 384,
+      "version": "7",
+      "when": 1796117748768,
+      "tag": "0384_korrektur_ohne_original",
+      "breakpoints": true
+    },
+    {
+      "idx": 385,
+      "version": "7",
+      "when": 1796119205999,
+      "tag": "0385_passwort_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 386,
+      "version": "7",
+      "when": 1796119226008,
+      "tag": "0386_passwort_link_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 387,
+      "version": "7",
+      "when": 1796124168729,
+      "tag": "0387_mail_gesendet_ablage",
+      "breakpoints": true
+    },
+    {
+      "idx": 388,
+      "version": "7",
+      "when": 1796129700990,
+      "tag": "0388_average_tax_rate_applies",
+      "breakpoints": true
+    },
+    {
+      "idx": 389,
+      "version": "7",
+      "when": 1796130649315,
+      "tag": "0389_sevdesk_bankumsaetze",
+      "breakpoints": true
+    },
+    {
+      "idx": 390,
+      "version": "7",
+      "when": 1796130668659,
+      "tag": "0390_sevdesk_bankumsaetze_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 391,
+      "version": "7",
+      "when": 1796131231841,
+      "tag": "0391_sevdesk_anfangsbestand",
+      "breakpoints": true
+    },
+    {
+      "idx": 392,
+      "version": "7",
+      "when": 1796131234402,
+      "tag": "0392_sevdesk_anfangsbestand_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 393,
+      "version": "7",
+      "when": 1796148525711,
+      "tag": "0393_artikel_englisch",
+      "breakpoints": true
+    },
+    {
+      "idx": 394,
+      "version": "7",
+      "when": 1796192138527,
+      "tag": "0394_sparkling_energizer",
+      "breakpoints": true
+    },
+    {
+      "idx": 395,
+      "version": "7",
+      "when": 1796196577153,
+      "tag": "0395_reserved_ledger_accounts",
+      "breakpoints": true
+    },
+    {
+      "idx": 396,
+      "version": "7",
+      "when": 1796196588538,
+      "tag": "0396_reserved_ledger_accounts_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 397,
+      "version": "7",
+      "when": 1796197623605,
+      "tag": "0397_sevdesk_tags_verlauf",
+      "breakpoints": true
+    },
+    {
+      "idx": 398,
+      "version": "7",
+      "when": 1796197635341,
+      "tag": "0398_sevdesk_tags_verlauf_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 399,
+      "version": "7",
+      "when": 1796199786098,
+      "tag": "0399_moco",
+      "breakpoints": true
+    },
+    {
+      "idx": 400,
+      "version": "7",
+      "when": 1796199798637,
+      "tag": "0400_moco_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 401,
+      "version": "7",
+      "when": 1796202526298,
+      "tag": "0401_eigene_schriften",
+      "breakpoints": true
+    },
+    {
+      "idx": 402,
+      "version": "7",
+      "when": 1796202528362,
+      "tag": "0402_eigene_schriften_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 403,
+      "version": "7",
+      "when": 1796207810786,
+      "tag": "0403_positionsgruppen",
+      "breakpoints": true
+    },
+    {
+      "idx": 404,
+      "version": "7",
+      "when": 1796208851085,
+      "tag": "0404_mahngebuehr_verzugszins_gezahlt",
+      "breakpoints": true
+    },
+    {
+      "idx": 405,
+      "version": "7",
+      "when": 1796214741482,
+      "tag": "0405_brave_gressill",
+      "breakpoints": true
+    },
+    {
+      "idx": 406,
+      "version": "7",
+      "when": 1796240909009,
+      "tag": "0406_geschaeftsbereiche_fork",
+      "breakpoints": true
+    },
+    {
+      "idx": 407,
+      "version": "7",
+      "when": 1796240924584,
+      "tag": "0407_geschaeftsbereiche_fork_trigger",
       "breakpoints": true
     }
   ]

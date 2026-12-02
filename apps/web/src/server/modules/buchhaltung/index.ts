@@ -1,40 +1,47 @@
 /*
  * Buchhaltung: Hauptbuch (ledger.post ist der einzige Schreiber des Journals), Kontennamen, Anlagenverzeichnis mit AfA
- * Pauschalen ohne Beleg, manuelle Buchungen, Jahresabschluss mit Restlaufzeiten und Bilanz zur Hinterlegung (GmbH, UG).
+ * Pauschalen ohne Beleg, manuelle Buchungen, Jahresabschluss (GmbH, UG).
  *
  * Öffentliche Schnittstelle des Moduls: Andere Module, Server Functions und Routen importieren nur von hier
  * (Modulgrenzen, scripts/modulgrenzen/regel.ts).
  */
-export { AbschlussError, closeYear, jahresabschluss, reportIssues as abschlussHinweise, type AbschlussHinweis } from "./abschluss.ts";
+export { reverseLinesIn } from "./gegenbuchung.ts";
 export {
   assetInputSchema,
   assetUpdateSchema,
-  bookDepreciation,
   canBookYear,
   createAsset,
   deleteAsset,
-  depreciationForEuer,
   getAsset,
   listAssets,
-  pendingDepreciation,
   privateUseForMonth,
   updateAsset,
   withdrawalsForEuer,
 } from "./assets.ts";
-export { assetImportStichtagProblem, insertImportedAssets, planAssetImport } from "./asset-import.ts";
-export { HinterlegungError, hinterlegungAngabenSchema, hinterlegungPdf, hinterlegungStand, type HinterlegungStand } from "./hinterlegung.ts";
+export { depreciationForEuer, iabAnlagenGewinn, iabAnlagenUeberleitungen, pendingDepreciation } from "./assets-auswertung.ts";
+export { bookDepreciation } from "./assets-buchen.ts";
+export { assetWithdrawalsForMonth } from "./asset-entnahme.ts";
+export { assetImportStichtagProblem, insertImportedAssets, planAssetCandidates, planAssetImport } from "./asset-import.ts";
+export { accountName, buchungenZu, knownAccounts, loadJournal, transitBalance, type BuchungVerweis } from "./journal.ts";
 export {
-  bilanzVermerkeFuer,
-  ebilanzDavon,
-  RestlaufzeitError,
-  restlaufzeitenAnsicht,
-  restlaufzeitenSchema,
-  saveRestlaufzeiten,
-  type RestlaufzeitBlock,
-  type RestlaufzeitenAnsicht,
-} from "./restlaufzeiten.ts";
-export { accountName, knownAccounts, loadJournal, transitBalance } from "./journal.ts";
-export { kontenblatt, ledgerPeriodSchema, ledgerRange, openBooks, post, saldenliste } from "./ledger.ts";
+  searchBuchhaltung,
+  type AccountHit,
+  type AssetHit,
+  type BookingHit,
+  type PauschaleHit,
+} from "./search.ts";
+export {
+  datumGesperrt,
+  kontenblatt,
+  ledgerPeriodSchema,
+  ledgerRange,
+  ledgerRangeVonBis,
+  ledgerVonBisSchema,
+  openBooks,
+  post,
+  saldenliste,
+  uebernahmen,
+} from "./ledger.ts";
 export {
   activeOpenings,
   firstEntryBefore,
@@ -55,3 +62,14 @@ export {
 } from "./manual.ts";
 export { periodReported, vatPeriodsOf } from "./gemeldet.ts";
 export { createPauschale, listPauschalen, pauschaleInputSchema, reversePauschale } from "./pauschalen.ts";
+export {
+  iabBestand,
+  iabErfassen,
+  iabErfassungSchema,
+  iabEuerWerte,
+  iabRestZuruecknehmen,
+  iabZuordnen,
+  iabZuordnungSchema,
+  iabZuordnungen,
+  iabZuordnungZuruecknehmen,
+} from "./iab.ts";

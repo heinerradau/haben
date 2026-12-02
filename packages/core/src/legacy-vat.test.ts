@@ -36,8 +36,29 @@ const creditNote: LegacyVatVoucher = {
 };
 
 const EMPTY = {
-  ...{ kz81: 0, tax81: 0, kz86: 0, tax86: 0, kz87: 0, kz41: 0, kz43: 0, kz21: 0, kz45: 0, kz60: 0, steuerfrei: 0, oss: 0, otherBase: 0, kz66: 0 },
-  ...{ kz46: 0, kz47: 0, kz84: 0, kz85: 0, kz67: 0, kz89: 0, tax89: 0, kz61: 0 },
+  kz81: 0,
+  tax81: 0,
+  kz86: 0,
+  tax86: 0,
+  kz87: 0,
+  kz41: 0,
+  kz43: 0,
+  kz21: 0,
+  kz45: 0,
+  kz60: 0,
+  steuerfrei: 0,
+  oss: 0,
+  otherBase: 0,
+  kz66: 0,
+  kz46: 0,
+  kz47: 0,
+  kz84: 0,
+  kz85: 0,
+  kz67: 0,
+  kz89: 0,
+  kz93: 0,
+  kz61: 0,
+  otherPurchases: 0,
 };
 
 function zeroRated(taxType: string, date: string, net: number, extra: Partial<LegacyVatVoucher> = {}): LegacyVatVoucher {
@@ -113,19 +134,29 @@ describe("legacyVatByMonth", () => {
     ]);
   });
 
-  it("meldet bei Ist innergemeinschaftliche Lieferungen und § 13b nach Belegdatum, den Rest nach Zahlung", () => {
+  it("meldet bei Ist innergemeinschaftliche Lieferungen, § 13b und Drittland nach Belegdatum, den Rest nach Zahlung", () => {
     const months = legacyVatByMonth(
       [
         zeroRated("intraCommunitySupply", "2025-07-10", 1_000),
         zeroRated("externalService13b", "2025-07-11", 2_000),
         zeroRated("constructionService13b", "2025-07-12", 3_000),
         zeroRated("thirdPartyCountryService", "2025-07-13", 4_000),
+        zeroRated("thirdPartyCountryDelivery", "2025-07-14", 5_000),
       ],
       "ist",
     );
     expect(months).toEqual([
-      { ...EMPTY, month: "2025-07", kz41: 1_000, kz21: 2_000, kz60: 3_000 },
-      { ...EMPTY, month: "2025-08", kz45: 4_000 },
+      { ...EMPTY, month: "2025-07", kz41: 1_000, kz21: 2_000, kz60: 3_000, kz45: 4_000 },
+      { ...EMPTY, month: "2025-08", kz43: 5_000 },
     ]);
+  });
+
+  // #1402: wie Haben selbst (DATEV-Dok. 1080673), auch bei einer eigenen Steuerart aus sevDesk mit Kz 45 (Regel 17, noteu)
+  it.each<[string, string, Partial<LegacyVatVoucher>]>([
+    ["Lexoffice", "thirdPartyCountryService", {}],
+    ["sevDesk", "sevdesk:custom", { vatFields: { rate: 0, net: "45", tax: [] } }],
+  ])("zählt Kz 45 bei Ist im Monat der Rechnung, nicht der Zahlung (%s)", (_, taxType, extra) => {
+    const voucher = zeroRated(taxType, "2025-03-20", 4_000, { ...extra, payments: [{ date: "2025-04-08", amount: 4_000 }] });
+    expect(legacyVatByMonth([voucher], "ist")).toEqual([{ ...EMPTY, month: "2025-03", kz45: 4_000 }]);
   });
 });

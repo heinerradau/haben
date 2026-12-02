@@ -1,11 +1,12 @@
 import { formatEuro, periodKey, periodRange, vatReturnSendProblem, type Cents } from "@haben/core";
+import { transferticketProblem } from "@haben/elster";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
 import { lockFileUse } from "../../db/file-in-use.ts";
 import { db, schema } from "../../db/index.ts";
 import { loadFile, sha256Of, sniff, storeFile } from "../../storage.ts";
 import { today } from "../../today.ts";
-import { MAX_DOCUMENT_SIZE } from "../belege/index.ts";
+import { MAX_DOCUMENT_SIZE } from "../../grenzen.ts";
 import { underSendLock } from "../elster/index.ts";
 import { saveDraft, VatError, type VatReturn } from "./vat.ts";
 import { loadFrequencies, periodProblem } from "./zeitraum.ts";
@@ -27,15 +28,14 @@ export interface VermerkInput {
   file: { bytes: Uint8Array; filename: string };
 }
 
-/** Transfertickets von ELSTER bestehen aus Buchstaben und Ziffern; Bindestrich und Punkt lassen wir zu */
-const TICKET = /^[A-Za-z0-9][A-Za-z0-9.-]{3,63}$/;
-
 /** Was gegen die Eingaben spricht, die ohne Datenbank prüfbar sind, oder null */
 export function vermerkProblem(input: VermerkInput, period: { year: number; month: number }, heute: string): string | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.filedOn) || Number.isNaN(Date.parse(input.filedOn))) return "Bitte den Tag der Abgabe angeben.";
   if (input.filedOn > heute) return "Der Tag der Abgabe liegt in der Zukunft.";
   if (input.filedOn < periodRange(period).start) return "Der Tag der Abgabe liegt vor Beginn des Zeitraums.";
-  if (!TICKET.test(input.transferTicket.trim())) return "Bitte das Transferticket aus dem Übermittlungsprotokoll angeben (Buchstaben und Ziffern).";
+  // Dasselbe Muster wie im Jahresvermerk aus @haben/elster; die Meldung nennen beide gleich
+  const ticketProblem = transferticketProblem(input.transferTicket);
+  if (ticketProblem) return ticketProblem;
   if (input.file.bytes.byteLength === 0) return "Die Datei des Protokolls ist leer.";
   if (input.file.bytes.byteLength > MAX_DOCUMENT_SIZE) return "Das Protokoll ist größer als 20 MB.";
   if (sniff(input.file.bytes)?.kind !== "pdf") return "Das Übermittlungsprotokoll muss eine PDF-Datei sein.";
@@ -82,7 +82,7 @@ export function vermerkeAbgabe(actor: string, returnId: string, input: VermerkIn
       if (lockedProblem) throw new VatError(lockedProblem);
       if (locked!.kz83 !== input.kz83) {
         throw new VatError(
-          `Kz 83 laut Protokoll (${formatEuro(input.kz83)}) weicht von der Voranmeldung (${formatEuro(locked!.kz83)}) ab. Gemeldet ist also etwas anderes; passe die Anmeldung an (manuell überschreiben, mit Begründung) und vermerke dann.`,
+          `Kz 83 laut Protokoll (${formatEuro(input.kz83)}) weicht von der Voranmeldung (${formatEuro(locked!.kz83)}) ab. Gemeldet ist also etwas anderes; passe die Anmeldung an (Werte von Hand ändern, mit Begründung) und vermerke dann.`,
         );
       }
       await lockFileUse(tx, sha256);

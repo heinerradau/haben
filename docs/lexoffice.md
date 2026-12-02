@@ -1,5 +1,5 @@
 ---
-title: "Umzug aus Lexoffice / Lexware Office ohne Datenverlust"
+title: "Umzug aus Lexoffice / Lexware Office mit Abgleich je Jahr"
 description: >-
   Von Lexware Office (Lexoffice) zu Haben wechseln: Rechnungen, Belege, Kontakte und Buchungen
   übernehmen, unveränderlich archivieren und das Abo kündigen.
@@ -7,7 +7,7 @@ description: >-
 
 # Umzug aus Lexoffice / Lexware Office
 
-Haben übernimmt deinen Bestand aus Lexware Office (früher Lexoffice), damit du das Abo kündigen kannst, ohne Daten zu verlieren. Der Umzug läuft auf der Seite **Archiv** unter „Umzug“, je nach Tarif auf einem von [drei Wegen](#drei-wege). Kommst du aus einem anderen Programm, lies [Umzug aus sevDesk](sevdesk.md), [Umzug aus BuchhaltungsButler](buchhaltungsbutler.md) oder [Umzug aus Accountable](accountable.md).
+Haben übernimmt deinen Bestand aus Lexware Office (früher Lexoffice), damit du das Abo kündigen kannst; der Abgleich je Jahr zeigt vorher, ob alles da ist. Der Umzug läuft auf der Seite **Archiv** unter „Umzug“, je nach Tarif auf einem von [drei Wegen](#drei-wege). Kommst du aus einem anderen Programm, lies [Umzug aus sevDesk](sevdesk.md), [Umzug aus FastBill](fastbill.md), [Umzug aus MOCO](moco.md), [Umzug aus BuchhaltungsButler](buchhaltungsbutler.md) oder [Umzug aus Accountable](accountable.md).
 
 <img src="screenshot-archiv.png" alt="Seite Archiv mit den Schritten des Umzugs und dem Abgleich je Geschäftsjahr" width="900">
 
@@ -46,7 +46,7 @@ Bei jedem Weg gilt: Anlagen trägst du mit dem Restbuchwert ein, einzeln oder al
 ## Voraussetzungen
 
 - Für den Abruf über die API in Schritt 1 und 2 brauchst du die Public API von Lexware Office, und die gibt es nur im **Tarif XL**. Hast du einen kleineren Tarif, holst du dieselben Daten mit einem Skript über die Web-Oberfläche (siehe [Umzug ohne Public API](#umzug-ohne-public-api-tarife-s-m-und-l)).
-- Den API-Schlüssel erzeugst du in Lexware Office unter **Erweiterungen → Public API** (`app.lexware.de/addons/public-api`).
+- Den API-Schlüssel erzeugst du in Lexware Office unter **Erweiterungen › Public API** (`app.lexware.de/addons/public-api`).
 - In Haben sollten Firmendaten, Kontenrahmen und Versteuerungsart (Ist oder Soll) eingerichtet sein ([Einrichtung](einrichtung.md)). Die Versteuerungsart bestimmt, wie offene Posten gebucht und wie die Umsatzsteuer im Abgleich gerechnet wird. Sie sollte dieselbe sein wie in Lexware Office.
 - Der Server braucht Zugriff auf `https://api.lexware.io`.
 
@@ -65,7 +65,7 @@ Ein Wechsel **unter dem Jahr** geht auch, ist aber aufwendiger: Für das laufend
 
 ## Umzug ohne Public API (Tarife S, M und L)
 
-Ohne Tarif XL gibt es keinen API-Schlüssel. Dieselben Daten holst du dann über die Web-Oberfläche, die du ohnehin bezahlst: Ein Skript läuft in deinem angemeldeten Lexware Office, liest Kontakte, Rechnungen, Gutschriften und Belege mit Zahlungen, Original-PDF und E-Rechnungs-XML sowie die [Buchungen ohne Beleg](#buchungen-ohne-beleg) und lädt sie als ZIP-Dateien herunter. Haben übernimmt diese Sicherung genauso wie einen Abruf über die API; Schritt 2 bis 5 laufen danach unverändert.
+Deine eigenen Daten holst du für den Umzug über die Web-Oberfläche: Ein Skript läuft in deinem angemeldeten Lexware Office, liest Kontakte, Rechnungen, Gutschriften und Belege mit Zahlungen, Original-PDF und E-Rechnungs-XML sowie die [Buchungen ohne Beleg](#buchungen-ohne-beleg) und lädt sie als ZIP-Dateien herunter. Haben übernimmt diese Sicherung genauso wie einen Abruf über die API; Schritt 2 bis 5 laufen danach unverändert.
 
 ### Sicherung aus der Web-Oberfläche
 
@@ -74,11 +74,26 @@ Ohne Tarif XL gibt es keinen API-Schlüssel. Dieselben Daten holst du dann über
 3. Warten, bis die Konsole „Fertig“ meldet. Das Skript holt etwa einen Beleg pro Sekunde; bei tausend Belegen dauert es eine Viertelstunde bis zwanzig Minuten. Danach geht es die Bankumsätze durch, um die Buchungen ohne Beleg zu finden; das dauert bei tausend Umsätzen etwa eine halbe Minute. Den Tab offen lassen und darin nicht weiterklicken.
 4. Die heruntergeladenen Dateien `lexware-sicherung-<Datum>-teil-01.zip`, `…-teil-02.zip` usw. (je bis etwa 50 MB) in Haben im selben Kasten auswählen und **Hochladen und übernehmen**. Haben übernimmt einen Teil nach dem anderen; den Fortschritt zeigt Schritt 2.
 
+> [!WARNING]
+> Füge in die Konsole nur dieses Skript aus deiner eigenen Haben-Instanz ein, nie Code, den dir jemand schickt. Kein Support fragt dich danach.
+
 Das Skript ändert nichts in Lexware Office. Es ruft nur die Adressen auf, die die Web-Oberfläche beim Anzeigen selbst abfragt, mit kurzen Pausen dazwischen, und schickt nichts an Haben oder sonst wohin: Die Daten landen nur als Download in deinem Browser.
 
-Belege, die das Skript nicht laden konnte, stehen in der ZIP-Datei und nach dem Hochladen in Schritt 2 unter „nicht übernommen“. Lässt du das Skript später noch einmal laufen und lädst die neue Sicherung hoch, überspringt Haben alles, was schon da ist, und holt die fehlenden nach.
+Schritt 2 zeigt unter „Die Sicherung lässt … aus“, wie viele Entwürfe, Angebote, Auftragsbestätigungen, Lieferscheine und sonstige Vorgänge das Skript ausgelassen hat, gezählt über die ganze Sicherung, nicht je ZIP-Teil. Ein Entwurf zählt dabei nur als Entwurf. Sicherungen aus einer älteren Skriptversion enthalten diese Zahlen nicht; Haben übernimmt sie trotzdem, nur ohne den Hinweis.
+
+Belege, die das Skript nicht laden konnte, stehen in der ZIP-Datei und nach dem Hochladen in Schritt 2 unter den offenen Punkten beim Abruf. Lässt du das Skript später noch einmal laufen und lädst die neue Sicherung hoch, überspringt Haben alles, was schon da ist, und holt die fehlenden nach — auch das Original-PDF einer Rechnung und jeden einzelnen fehlenden Anhang eines Belegs.
 
 Buchungen, Bankumsätze, Voranmeldungen und Anlagen holst du wie beim Abruf über die API aus den Exporten (Schritt 4).
+
+### Darf ich das?
+
+Wir halten das für zulässig, können es aber nicht zusichern; das ist keine Rechtsberatung. Das Skript ist dafür gedacht, deine eigenen Daten zum Umzug mitzunehmen, nicht für den laufenden Betrieb. Du holst sie mit deiner eigenen Anmeldung, das Skript umgeht keinen Schutz und ändert nichts. Dafür sprechen:
+
+- **EU Data Act** ([Verordnung (EU) 2023/2854](https://eur-lex.europa.eu/eli/reg/2023/2854/oj), Art. 23 ff., seit 12. September 2025): Anbieter von Cloud- und Software-Diensten dürfen den Wechsel zu einem anderen Dienst und die Mitnahme deiner Daten nicht behindern.
+- **Datenübertragbarkeit** ([Art. 20 DSGVO](https://eur-lex.europa.eu/eli/reg/2016/679/oj)), soweit die Daten dich als Person betreffen, etwa als Einzelunternehmer.
+- **Aufbewahrungspflicht** ([§ 147 AO](https://www.gesetze-im-internet.de/ao_1977/__147.html)): Du musst Rechnungen, Belege und Buchungen zehn Jahre vorlegen können, auch nach der Kündigung.
+
+Lies trotzdem die AGB deines Anbieters; sie gelten zwischen dir und ihm. Haben gehört nicht zu den Anbietern, aus denen es Daten übernimmt, und wird von ihnen weder unterstützt noch geprüft; ihre Namen sind Marken ihrer Inhaber.
 
 ### Was die Web-Oberfläche anders liefert
 
@@ -103,7 +118,6 @@ Unterschiede zur Public API:
 - **Steuer je Position:** Die Belegansicht nennt je Position nur Betrag und Steuersatz. Haben rechnet die Steuer daraus (aus dem Bruttobetrag herausgerechnet bzw. auf den Nettobetrag aufgeschlagen, kaufmännisch gerundet). Bei mehreren Positionen kann das im Cent von Lexware Office abweichen; maßgeblich bleibt der Bruttobetrag des Belegs.
 - **Schlussrechnungen:** Haben nimmt den geforderten Betrag (`claimed…`), in dem die Abschläge schon abgezogen sind.
 - **Zahlungsarten:** „Sonstige Zahlung“ (`partPaymentOther`) zählt wie `manualPayment` der Public API als Entgelt.
-- **Angebote, Aufträge, Lieferscheine und Entwürfe** lädt das Skript nicht.
 - **Buchungen ohne Beleg** kommen nur über das Skript, siehe unten.
 - Die Originalantworten liegen im übernommenen Beleg unter `web`, zum Nachweis.
 
@@ -116,9 +130,10 @@ In Lexware Office kannst du einen Bankumsatz direkt einer Kategorie zuordnen, oh
 Das Skript findet sie über die Bankumsätze: Hat ein Umsatz mehr Zuordnungen, als Belege aus der Belegliste auf ihn verweisen, fragt es die Zuordnungen ab und lädt jede Buchung ohne Beleg mit Kategorie, Steuersatz und Betrag. Haben übernimmt sie so:
 
 - Als Einnahme- bzw. Ausgabebeleg ohne Nummer und ohne Datei. Als Kontakt steht der Name aus dem Bankumsatz da, als Notiz „Buchung ohne Beleg“ und der Verwendungszweck.
+- In der Belegansicht bestätigst du eine solche Buchung über „Buchung ohne Beleg bestätigen“; danach steht sie auf „ohne Datei, bestätigt“, mit Zeitpunkt und Benutzer. Das gilt nur für Ausgaben, die die Sicherung als Buchung ohne Beleg führt: Eine Ausgabe, deren Datei nur im Export fehlt, bleibt gesperrt, ebenso Einnahmen ohne Beleg, Rechnungen und Gutschriften. Die Bestätigung ersetzt keinen Eigenbeleg; für den Vorsteuerabzug braucht es die Rechnung.
 - Die Steuer rechnet Haben aus Betrag und Satz wie bei den übrigen Belegen; Lexware Office rechnet die Vorsteuer aus dem Bruttobetrag heraus (250,00 € zu 19 % → 39,92 €).
 - Bezahlt ist die Buchung am Buchungstag des Bankumsatzes; bei Ist-Versteuerung zählen Einnahmen in diesem Monat.
-- Im Abgleich je Jahr zählt die Prüfung „Jeder Beleg hat eine Datei“ sie nicht mit, die erste Prüfung nennt ihre Zahl.
+- Im Abgleich je Jahr zählt die Prüfung „Jeder Beleg hat eine Datei“ sie nicht mit, die erste Prüfung nennt ihre Zahl. Nach einer Bestätigung steht bei ihnen „ohne Datei (bestätigt)“, wie bei den übrigen Quellen.
 - **Privat und Geldtransit:** Buchungen, deren Kategorien alle „privat“, „Geldtransit“, „Einkommensteuer“, „Kirchensteuer“ oder „Solidaritätszuschlag“ im Namen tragen, sind archiviert, zählen aber weder in den Einnahmen und Ausgaben noch in der Umsatzsteuer je Monat. Der Abgleich je Jahr weist sie getrennt aus. Lexware Office kennzeichnet private Kategorien nicht, Haben erkennt sie nur am Namen. Bei GmbH und UG ordnet Haben anders ein, siehe [Einordnung bei GmbH und UG](#einordnung-bei-gmbh-und-ug).
 
 Hast du per API umgezogen, fehlen diese Buchungen. Lass dann zusätzlich das Skript laufen und lade die Sicherung hoch; den Kasten dafür zeigt Haben erst, wenn kein API-Schlüssel mehr gespeichert ist, entferne ihn also vorher mit „Schlüssel entfernen“: Haben überspringt die Belege, die schon da sind, und übernimmt nur die Buchungen ohne Beleg.
@@ -151,15 +166,17 @@ Haben liest nur. Es legt in Lexware Office nichts an und ändert nichts. Nach de
 
 „Alles abrufen“ startet den Abruf im Hintergrund. Du kannst die Seite verlassen; der Fortschritt aktualisiert sich alle zwei Sekunden. Der Abruf läuft in drei Phasen:
 
-1. **Kontakte:** alle Kontakte mit Name, Rolle (Kunde, Lieferant oder beides; ohne Rolle als Kunde), Kunden- und Lieferantennummer, Rechnungsadresse (sonst Lieferadresse), erster E-Mail-Adresse und USt-IdNr. Archivierte Kontakte werden in Haben archiviert angelegt.
-2. **Belegliste:** alle Ausgangsrechnungen, Gutschriften und Abschlagsrechnungen aus dem Rechnungsmodul sowie alle Einnahme- und Ausgabebelege samt Gutschriften aus der Buchhaltung, archiviert und nicht archiviert. Entwürfe bleiben draußen.
+1. **Kontakte:** alle Kontakte mit Name, Rolle (Kunde, Lieferant oder beides; ohne Rolle als Kunde), Kunden- und Lieferantennummer, Rechnungsadresse (sonst Lieferadresse) mit Adresszusatz, erster E-Mail-Adresse und USt-IdNr. Archivierte Kontakte werden in Haben archiviert angelegt.
+2. **Belegliste:** alle Ausgangsrechnungen, Gutschriften und Abschlagsrechnungen aus dem Rechnungsmodul sowie alle Einnahme- und Ausgabebelege samt Gutschriften aus der Buchhaltung, archiviert und nicht archiviert. Entwürfe bleiben draußen; Schritt 2 nennt ihre Zahl unter „Übergangen, kein Beleg“.
 3. **Belege und Dateien:** je Beleg die Details, der Zahlungsstatus mit den einzelnen Zahlungen, das Original-PDF, bei E-Rechnungen das XML und bei Buchhaltungsbelegen alle angehängten Dateien. Die Kategorien aus Lexware Office kommen mit ihrem Namen dazu.
+
+Der Fortschritt unter **Dateien** zählt sowohl beim API-Abruf als auch beim ZIP-Import die neu an Belegen gespeicherten Dateien. Dazu gehören auch Dateien, die Haben an bereits archivierte Belege anhängt.
 
 Die Antwort der API wird je Beleg vollständig gespeichert, zum Nachweis. Beträge rechnet Haben in Cent um; maßgeblich sind Brutto und Steuer des Belegs, Netto ergibt sich daraus. Bei Schlussrechnungen rechnet Haben die verrechneten Abschläge je Steuersatz heraus, die Beträge entsprechen also dem geforderten Restbetrag. Die Abschlagsrechnungen sind eigene Belege; so zählen ihre Umsätze und Steuern im Abgleich und bei den offenen Posten nicht doppelt. Das gilt für Belege, die mit dieser Version abgerufen werden; schon gespeicherte Belege bleiben unverändert.
 
 ### Kontakte verknüpfen
 
-Gibt es in Haben schon einen Kontakt mit demselben Namen (Groß- und Kleinschreibung egal) und ohne Lexoffice-Herkunft, verknüpft Haben ihn statt einen zweiten anzulegen. Der Fortschritt zeigt das unter „verknüpft“. Kontakte, die schon aus einem früheren Abruf stammen, überspringt Haben.
+Gibt es in Haben schon einen Kontakt mit demselben Namen (Groß- und Kleinschreibung egal) und ohne Lexoffice-Herkunft, verknüpft Haben ihn statt einen zweiten anzulegen. Der Fortschritt zeigt das unter „verknüpft“. Kontakte, die schon aus einem früheren Abruf stammen, überspringt Haben. Stammen sie aus einem Abruf, der den Adresszusatz noch in Klammern hinter die Straße schrieb, bleibt er dort, bis du den Kontakt änderst.
 
 ### Rate-Limit, Abbruch und Fortsetzen
 
@@ -169,6 +186,7 @@ Die API erlaubt etwa zwei Anfragen pro Sekunde. Haben hält zwischen zwei Anfrag
 - Wird der Server während des Abrufs neu gestartet, markiert Haben den Lauf nach drei Minuten ohne Fortschritt als abgebrochen. Auch dann setzt „Erneut abrufen“ fort.
 - Ist der Schlüssel ungültig oder fehlt die Berechtigung (Tarif gewechselt), bricht der Lauf mit Fehlermeldung ab.
 - Schlägt ein einzelner Beleg fehl, läuft der Abruf weiter. Die fehlgeschlagenen Belege stehen mit Nummer und Fehlermeldung in einer aufklappbaren Liste; der nächste Abruf versucht sie erneut.
+- Kommt nur eine Datei eines Belegs nicht (PDF, XML der E-Rechnung oder ein Anhang), legt Haben den Beleg trotzdem an und vermerkt die Datei am Beleg ([Dateistand](sevdesk-belege.md#dateistand)). Der nächste Abruf holt sie nach; meldet Lexware Office dann ohne Fehler kein XML, ist nichts mehr offen. Fehlt das PDF einer Rechnung, das XML ihrer E-Rechnung oder eine Datei eines Ausgabebelegs, lässt er sich bis dahin in Schritt 3 nicht übernehmen.
 
 Der Schritt ist erledigt, wenn ein Lauf fertig ist und die Liste der fehlgeschlagenen Belege leer ist.
 
@@ -214,21 +232,24 @@ Wähle den Stichtag vor der ersten Übernahme. Sobald ein Posten übernommen ist
 
 ### Wie gebucht wird
 
-Die Erlöse und Aufwände stehen schon in den Büchern von Lexware Office. Haben bucht deshalb nicht noch einmal Erlös oder Aufwand, sondern gegen den Saldenvortrag (Konto 9000), mit dem Tag nach dem Stichtag, dem ersten Tag in Haben (meist dem 1. Januar). Schon vorher übernommene Posten behalten ihre Buchung. Die genauen Buchungssätze stehen in [Buchhaltung in Haben](buchhaltung.md#eröffnungsbuchungen-für-offene-posten-aus-lexoffice).
+Die Erlöse und Aufwände stehen schon in den Büchern von Lexware Office. Haben bucht deshalb nicht noch einmal Erlös oder Aufwand, sondern gegen den Saldenvortrag (Konto 9000), mit dem Tag nach dem Stichtag, dem ersten Tag in Haben (meist dem 1. Januar). Schon vorher übernommene Posten behalten ihre Buchung. Die genauen Buchungssätze stehen in [Buchungssätze](buchhaltung-buchungssaetze.md#eröffnungsbuchungen-für-offene-posten-aus-lexoffice).
 
 | Fall | Buchung | Umsatz- bzw. Vorsteuer |
 | --- | --- | --- |
 | Rechnung, Ist-Versteuerung | Forderung an Umsatzsteuer nicht fällig und Saldenvortrag | Noch nicht angemeldet; wird mit dem Zahlungseingang in Haben fällig und landet in der Voranmeldung des Zahlungsmonats |
 | Rechnung, Soll-Versteuerung | Forderung an Saldenvortrag | Schon in Lexware Office angemeldet; Haben zählt sie nicht noch einmal |
 | Eingangsbeleg | Saldenvortrag an Verbindlichkeiten | Vorsteuer schon in Lexware Office angemeldet; Haben zählt sie nicht noch einmal |
+| Gutschrift an einen Kunden, Ist-Versteuerung | Rechnungskorrektur mit negativen Beträgen: Umsatzsteuer nicht fällig und Saldenvortrag an Forderung | Die Minderung ist noch nicht angemeldet; die Rückzahlung im Bankabgleich mindert sie im Monat der Zahlung ([§ 17 Abs. 1 Satz 8 UStG](https://www.gesetze-im-internet.de/ustg_1980/__17.html)) |
+| Gutschrift an einen Kunden, Soll-Versteuerung | Rechnungskorrektur mit negativen Beträgen: Saldenvortrag an Forderung | Lexware Office meldet die Minderung mit dem Datum der Gutschrift, wie im Abgleich; Haben zählt sie nicht noch einmal. Erstattet die Gutschrift eine bereits bezahlte Rechnung, wäre die Minderung nach [§ 17 Abs. 1 Satz 8 UStG](https://www.gesetze-im-internet.de/ustg_1980/__17.html) erst mit der Rückzahlung fällig; weicht die übermittelte Voranmeldung deshalb ab, zeigt das der Abgleich |
+| Gutschrift vom Lieferanten | Beleg mit negativen Beträgen: Verbindlichkeiten an Saldenvortrag | Lexware Office meldet die Minderung der Vorsteuer mit dem Datum der Gutschrift; so rechnet auch der [Abgleich](#schritt-5-abgleich-je-jahr). Haben zählt sie nicht noch einmal, die Erstattung mindert dort nur die Ausgaben der EÜR. Erstattet die Gutschrift schon Bezahltes, wäre die Minderung nach [§ 17 Abs. 1 Satz 8 UStG](https://www.gesetze-im-internet.de/ustg_1980/__17.html) erst mit der Rückzahlung fällig; weicht die übermittelte Voranmeldung deshalb ab, zeigt das der Abgleich |
 
-So wird keine Steuer doppelt angemeldet. In der EÜR von Haben zählt die Zahlung, wenn sie in Haben eingeht oder abfließt, wie jede andere Zahlung. Das ist im Einzelunternehmen auch für eine Rechnung vom Dezember richtig, die im Januar bezahlt wird: In der EÜR zählt der Zufluss (§ 11 Abs. 1 Satz 1 EStG), bei Ist-Versteuerung entsteht die Umsatzsteuer mit Ablauf des Voranmeldungszeitraums, in dem das Entgelt vereinnahmt wird (§ 13 Abs. 1 Nr. 1 Buchst. b UStG); beides gehört zum ersten Jahr in Haben und fehlt in der EÜR und den Voranmeldungen von Lexware Office. Die Buchung gegen 9000 berührt die EÜR nicht.
+In der EÜR von Haben zählt die Zahlung, wenn sie in Haben eingeht oder abfließt, wie jede andere Zahlung. Das ist im Einzelunternehmen auch für eine Rechnung vom Dezember richtig, die im Januar bezahlt wird: In der EÜR zählt der Zufluss (§ 11 Abs. 1 Satz 1 EStG), bei Ist-Versteuerung entsteht die Umsatzsteuer mit Ablauf des Voranmeldungszeitraums, in dem das Entgelt vereinnahmt wird (§ 13 Abs. 1 Nr. 1 Buchst. b UStG); beides gehört zum ersten Jahr in Haben und fehlt in der EÜR und den Voranmeldungen von Lexware Office. Die Buchung gegen 9000 berührt die EÜR nicht.
 
 Die Zahlung muss in Haben ankommen: Ruft Haben die Bank erst ab einem späteren Tag ab als dem ersten Tag in Haben, lädst du den Kontoauszug für die Tage davor als Datei hoch (siehe [Bank](bank.md)).
 
 ### Was nicht übernommen wird
 
-Übernehmen lassen sich nur Rechnungen aus dem Rechnungsmodul und Ausgabebelege, die am Stichtag offen waren. Heute offene Belege mit einem Datum nach dem Stichtag stehen ebenfalls in der Liste, lassen sich aber nicht übernehmen. Statt des Knopfs steht der Grund da, wenn einer dieser Punkte zutrifft:
+Übernehmen lassen sich Rechnungen aus dem Rechnungsmodul, Ausgabebelege und Gutschriften, die am Stichtag offen waren. Eine Gutschrift an einen Kunden wird Korrektur der Rechnung, auf die sie sich bezieht, wenn diese in Haben übernommen ist; sonst eine Korrektur ohne Rechnung in Haben, die auf die Rechnung im Archiv verweist, wenn die Gutschrift eine nennt. Lässt sich die Rechnung selbst nicht übernehmen, gilt das ebenso. Offene Einnahmebelege sowie heute offene Belege mit einem Datum nach dem Stichtag stehen ebenfalls in der Liste, lassen sich aber nicht übernehmen. Statt des Knopfs steht der Grund da, wenn einer dieser Punkte zutrifft:
 
 | Hinweis | Was du tun kannst |
 | --- | --- |
@@ -238,8 +259,15 @@ Die Zahlung muss in Haben ankommen: Ruft Haben die Bank erst ab einem späteren 
 | Stand am Stichtag unklar | Nach dem Stichtag steht eine Zahlung ohne Datum oder eine Zahlungsart, die Haben nicht kennt; in Lexware Office prüfen und von Hand erfassen |
 | Steuersatz, den Haben nicht kennt | Haben kennt 19 %, 7 % und 0 % |
 | Umsatzsteuer an das Finanzamt | Die Zahlung im Bankabgleich als „Umsatzsteuer an das Finanzamt“ zuordnen (eine Sondervorauszahlung als „Sondervorauszahlung (Dauerfristverlängerung)“), siehe oben |
-| Betrag nicht positiv | Gutschriften werden nicht übernommen |
+| Gutschrift zu Rechnung …, die noch offen ist | Erst die Rechnung übernehmen; **Alle … übernehmen** macht das in dieser Reihenfolge |
+| Einnahmebeleg | Kein Beleg aus dem Rechnungsmodul, also keine Rechnung in Haben: den Zahlungseingang direkt buchen. Ist die Umsatzsteuer dazu schon angemeldet (Soll-Versteuerung), darf sie in Haben nicht noch einmal anfallen |
+| Privatentnahme bzw. Privateinlage, Stammkapital oder Darlehen, Gesellschafter, Steuern vom Einkommen, Geldtransit | Weder Einnahme noch Ausgabe, wie im [Abgleich](#einordnung-bei-gmbh-und-ug): die Zahlung im Bankabgleich der genannten Art zuordnen, Stammkapital in Haben direkt buchen |
+| Gewerbesteuer, Einkommensteuer (Einzelunternehmen) | Am Namen der Kategorie erkannt. Gewerbesteuer ist keine Betriebsausgabe (§ 4 Abs. 5b EStG), Einkommen- und Kirchensteuer sind privat (§ 12 Nr. 3 EStG): die Zahlung im Bankabgleich als „Steuerzahlung“ zuordnen |
+| Betrag nicht positiv | Rechnung über 0 € oder weniger, Ausgabebeleg über 0 €: von Hand erfassen |
 | keine Datei aus Lexoffice | Erst die Datei in Lexware Office anhängen und erneut abrufen |
+| XML der E-Rechnung fehlt | Erneut abrufen; bei der Sicherung das Skript noch einmal laufen lassen und die neue Sicherung hochladen |
+| Datei fehlt in der Sicherung | Eine neue Sicherung mit der fehlenden Datei importieren |
+| Datei erwartet, Abruf aus Lexware Office fehlgeschlagen | Im Umzug **Erneut abrufen** wählen |
 
 Warum eine Teilzahlung vor dem Stichtag sperrt: Die Rechnung in Haben trägt den Betrag des Original-PDFs, und offen ist in Haben, was keine Zahlung im Bankabgleich deckt. Für die Zahlung vor dem Stichtag gibt es in Haben keinen Bankumsatz. Sie als Ausbuchung zu erfassen, minderte die Umsatzsteuer wie eine Änderung der Bemessungsgrundlage (§ 17 Abs. 1 UStG), obwohl das Entgelt gezahlt ist. Eine Teilzahlung nach dem Stichtag sperrt nicht: Am Stichtag war der ganze Betrag offen, und die Zahlung kommt in Haben an.
 
@@ -266,9 +294,9 @@ Jede Datei bleibt byte-genau erhalten und liegt unter ihrem SHA-256. Dieselbe Da
 
 ### DATEV-Buchungsstapel
 
-Haben erkennt einen Buchungsstapel am Inhalt, auch wenn du eine andere Art gewählt hast. Erwartet wird das DATEV-Format EXTF (oder DTVF), Formatkategorie 21 „Buchungsstapel“, Version 7xx. Andere DATEV-Exporte, etwa Kontenbeschriftungen oder Debitoren/Kreditoren, werden mit Namen abgelehnt.
+Haben erkennt einen Buchungsstapel am Inhalt, auch wenn du eine andere Art gewählt hast. Erwartet wird das DATEV-Format EXTF (oder DTVF), Formatkategorie 21 „Buchungsstapel“, Version 7xx. Andere DATEV-Exporte, etwa Kontenbeschriftungen oder Debitoren/Kreditoren, liest Haben hier nicht ein: Sie liegen als Originale unter der gewählten Art im Archiv. Debitoren/Kreditoren übernimmst du über den [CSV-Import der Kontakte](csv-import.md#kontakte-aus-datev). Hast du **DATEV-Buchungsstapel** gewählt, legt Haben sie als **Sonstiges** ab und sagt es dir; das Geschäftsjahr gibst du dann selbst an. Ein beschädigter Buchungsstapel wird weiter abgelehnt.
 
-- **Kodierung:** UTF-8 (mit oder ohne BOM), UTF-16 mit BOM; alles andere liest Haben als Windows-1252.
+- **Kodierung:** UTF-8 (mit oder ohne BOM), UTF-16 mit BOM; alles andere liest Haben als Windows-1252. Bei unbekannten Formatkategorien nennt der Hinweis den vollständigen Exportnamen aus der Kopfzeile, auch mit Umlauten.
 - **Spalten:** Haben sucht die Spalten über ihren Namen, nicht ihre Position. Pflicht sind Umsatz, Soll/Haben-Kennzeichen, Konto, Gegenkonto und Belegdatum. Beim Vergleich der Namen zählen Groß- und Kleinschreibung, Leerzeichen und Bindestriche nicht, und „ae“, „oe“, „ue“, „ss“ gelten wie „ä“, „ö“, „ü“, „ß“. So passen auch die vereinfachten Namen aus Lexware Office wie „Umsatz“, „Gegenkonto“, „BU-Schluessel“ oder „Basisumsatz“. Übernommen werden außerdem Währung, BU-Schlüssel, Belegfeld 1 und 2, Buchungstext und Beleglink; alle anderen nicht leeren Spalten bleiben je Zeile unverändert gespeichert.
 - **Belegdatum:** DATEV schreibt meist nur Tag und Monat (`TTMM`). Das Jahr ergibt sich aus dem Wirtschaftsjahresbeginn in der Kopfzeile; Monate vor dem Beginnmonat gehören ins Folgejahr. Liegt das Datum außerhalb des Zeitraums aus der Kopfzeile, nimmt Haben das andere Kalenderjahr des Zeitraums, sonst gibt es eine Warnung. `TTMMJJJJ` wird direkt gelesen.
 - **Geschäftsjahr:** Lässt du das Feld leer, nimmt Haben das Jahr des Wirtschaftsjahresbeginns.
@@ -277,17 +305,17 @@ Haben erkennt einen Buchungsstapel am Inhalt, auch wenn du eine andere Art gewä
 
 Ein [KI-Assistent](ki-assistenten.md#voranmeldungen-aus-lexware-office-vergleichen) liest die Salden je Konto und Monat und die einzelnen Buchungen über die Werkzeuge `lexoffice_konten` und `lexoffice_buchungen`.
 
-Unter **DATEV-Buchungen** siehst du die Zeilen je Jahr, durchsuchbar nach Text, Belegfeld und Konto, mit dem Filter „Nur ohne passenden Beleg“, und darunter die Umsätze je Konto. Dort, wo eine Steuerautomatik greift, sind die Beträge brutto; die Steuer ist nicht auf ein Steuerkonto aufgeteilt.
+Unter **DATEV-Buchungen** siehst du die Zeilen je Jahr, durchsuchbar nach Text, Belegfeld und Konto, mit zwei Filtern, „Nur ohne passenden Beleg“ und „Aufladung ohne Bezug“ (siehe [Bank](bank.md#aufladung-eines-guthabens)), und darunter die Umsätze je Konto. Eine Zeile, deren Buchungstext mit „Aufladung Guthaben“ beginnt und deren Belegfeld 1 leer ist, steht unter „Aufladung ohne Bezug“ und nicht unter „Nur ohne passenden Beleg“: Für die Aufladung gibt es keine Rechnung, und den Bezug zu der späteren Rechnung setzt Haben noch nicht. Trägt eine solche Zeile eine Belegnummer, ist sie ein offener Punkt wie jede andere und bleibt im Filter „Nur ohne passenden Beleg“, bis ein Beleg sie trägt; findet sie ihren Beleg, steht sie in keinem der beiden Filter. Enthält Belegfeld 1 keine einzige Ziffer (etwa den Namen eines Zahlungsdienstleisters in einer Zahlungszeile), trägt kein Beleg das Feld als Nummer und findet die Buchung auch sonst keinen Beleg, ist sie kein offener Punkt: Sie bleibt sichtbar, erscheint nicht im Filter „Nur ohne passenden Beleg“ und zählt im Abgleich unter „ohne Belegnummer“, wie ein leeres Feld, solange die Zeile einen Beleg braucht (nicht Privat, Geldtransit oder Vortrag). Dort, wo eine Steuerautomatik greift, sind die Beträge brutto; die Steuer ist nicht auf ein Steuerkonto aufgeteilt.
 
 ### Abschluss aus dem DATEV-Stapel (GmbH und UG)
 
-Bei GmbH und UG rechnet Haben unter **DATEV-Buchungen** aus dem Stapel eines Jahres auch Bilanz, GuV, Körperschaft- und Gewerbesteuer, mit denselben Funktionen wie den [Jahresabschluss](buchhaltung.md#jahresabschluss-gmbh-und-ug) aus dem eigenen Journal. So lässt sich ein Jahr der alten Buchhaltung mit dem Abschluss der Steuerberatung vergleichen, bevor die Buchhaltung in Haben beginnt. Gebucht wird dabei nichts: Die Zahlen fließen weder ins Journal noch in Voranmeldung oder Saldenvortrag.
+Bei GmbH und UG rechnet Haben unter **DATEV-Buchungen** aus dem Stapel eines Jahres auch Bilanz, GuV, Körperschaft- und Gewerbesteuer, mit denselben Funktionen wie den [Jahresabschluss](gmbh-abschluss.md#jahresabschluss-gmbh-und-ug) aus dem eigenen Journal. So lässt sich ein Jahr der alten Buchhaltung mit dem Abschluss der Steuerberatung vergleichen, bevor die Buchhaltung in Haben beginnt. Gebucht wird dabei nichts: Die Zahlen fließen weder ins Journal noch in Voranmeldung oder Saldenvortrag.
 
 Aus den Buchungen werden Salden je Sachkonto, so wie Haben sie selbst gebucht hätte:
 
 - **Steuer:** Wo eine Steuerautomatik oder ein BU-Schlüssel (2, 3, 8, 9) greift, ist der Betrag brutto. Der Steueranteil geht auf das Umsatz- bzw. Vorsteuerkonto zu 19 % oder 7 % (SKR03 1776, 1771, 1576, 1571; SKR04 3806, 3801, 1406, 1401), das Erlös- oder Aufwandskonto behält den Nettobetrag. BU-Schlüssel 40 hebt die Automatik auf. Es sind dieselben Regeln wie für die Jahressummen im [Abgleich](#schritt-5-abgleich-je-jahr), mit denselben Grenzen bei Sonderfällen wie § 13b.
 - **Personenkonten:** Debitoren (erste Ziffer 1 bis 6) stehen auf Forderungen aus Lieferungen und Leistungen (SKR03 1400, SKR04 1200), Kreditoren (7 bis 9) auf Verbindlichkeiten (SKR03 1600, SKR04 3300). So vergibt DATEV die Nummern: 10000 bis 69999 Debitoren, 70000 bis 99999 Kreditoren bei vierstelligen Sachkonten ([Kontenrahmen SKR 03](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11174%20SKR03%20BilrUg.pdf) und [SKR 04](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11175%20SKR04%20BilrUg.pdf), gültig für 2026). Bei längeren Sachkonten (Sachkontenlänge 5 bis 8 in der Kopfzeile) hat ein Personenkonto genau eine Stelle mehr ([DATEV-Format, Buchungsstapel](https://developer.datev.de/de/file-format/details/datev-format/format-description/booking-batch)); die erste Ziffer entscheidet weiter.
-- **Bestände zum Jahresbeginn:** Enthält der Stapel Buchungen auf die Saldenvortragskonten 9000 bis 9009, bringt er seine Eröffnungsbilanz selbst mit. Sonst trägt Haben die Bestandskonten aus den Stapeln der Vorjahre vor, das Ergebnis der Vorjahre als Gewinn- oder Verlustvortrag, wie beim [Saldenvortrag](buchhaltung.md#saldenvortrag-und-eröffnung-gmbh-und-ug) im Journal. Gibt es weder das eine noch das andere, fehlen die Bestände und die Bilanz ist unvollständig; GuV und Steuern stimmen trotzdem.
+- **Bestände zum Jahresbeginn:** Enthält der Stapel Buchungen auf die Saldenvortragskonten 9000 bis 9009, bringt er seine Eröffnungsbilanz selbst mit. Sonst trägt Haben die Bestandskonten aus den Stapeln der Vorjahre vor, das Ergebnis der Vorjahre als Gewinn- oder Verlustvortrag, wie beim [Saldenvortrag](gmbh-abschluss.md#saldenvortrag-und-eröffnung-gmbh-und-ug) im Journal. Gibt es weder das eine noch das andere, fehlen die Bestände und die Bilanz ist unvollständig; GuV und Steuern stimmen trotzdem.
 - **Kontenrahmen:** Gerechnet wird im Kontenrahmen der Firmendaten. Steht im Kopf eines Stapels ein anderer, nennt Haben das als Fehler, denn die Posten stimmen dann nicht.
 
 Für die Steuern braucht Haben Hebesatz und Verlustvorträge des Jahres; du trägst sie unter **Buchhaltung › Jahresabschluss** für dieses Jahr ein. Konten ohne Posten in Bilanz oder GuV und nicht ausgeglichene Vortragskonten stehen als Hinweis über der Bilanz.
@@ -321,7 +349,7 @@ Bringt der letzte Stapel keine Eröffnungsbuchungen mit und gibt es keinen Stape
 | --- | --- |
 | Offene Posten | Schon übernommene Rechnungen und Belege (Forderung bzw. Verbindlichkeit gegen 9000) rechnet der Vorschlag heraus: Er bucht nur den Rest bis zum Saldo der Schlussbilanz und auf 9000 das Gegenteil der Übernahmen. Wer einen Posten nach der Eröffnung übernimmt, dessen Belegdatum davor liegt, bekommt Rechnung bzw. Beleg für den Bankabgleich, aber keine zweite Buchung gegen 9000; der Posten steckt schon im Saldo. Das gilt auch für einen Posten, der erst im Januar bezahlt wurde: Am Stichtag, dem 31.12. des Stapeljahres, war er offen und steht in der Schlussbilanz. |
 | Anlagen | Ebenso: Die Eröffnung einer übernommenen Anlage, die schon gebucht ist, rechnet der Vorschlag heraus; wird die AfA erst danach gebucht, verweist die Anlage auf die Eröffnung aus dem Stapel statt noch einmal gegen 9000 zu buchen. |
-| Umsatzsteuer | Umsatzsteuer, Vorsteuer, nicht fällige Umsatzsteuer und Vorauszahlungen werden mit ihrem Saldo vorgetragen, wie beim Saldenvortrag in Haben. Eröffnungsbuchungen zählen in den Kennzahlen der Voranmeldung nicht, auch nicht ab dem [Stichjahr](umsatzsteuer.md#wie-die-kennzahlen-entstehen), wenn sie aus dem Journal rechnet; der vorgetragene Saldo gehört zu Voranmeldungen des Vorjahres und zählt nicht noch einmal: Die Vorauszahlung gilt je Voranmeldungszeitraum ([§ 18 Abs. 1 UStG](https://www.gesetze-im-internet.de/ustg_1980/__18.html)), Besteuerungszeitraum ist das Kalenderjahr ([§ 16 Abs. 1 Satz 2 UStG](https://www.gesetze-im-internet.de/ustg_1980/__16.html)). Der Abgleich zwischen Journal und Voranmeldung lässt Eröffnungen deshalb außen vor. Zahlst du im Januar die Zahllast für Dezember, ordnest du die Abbuchung im Bankabgleich als **Umsatzsteuer an das Finanzamt** zu; sie läuft auf SKR03 1780 bzw. SKR04 3820 gegen den vorgetragenen Saldo, die Steuerkonten gleichen sich danach zusammen aus. |
+| Umsatzsteuer | Umsatzsteuer, Vorsteuer, nicht fällige Umsatzsteuer und Vorauszahlungen werden mit ihrem Saldo vorgetragen, wie beim Saldenvortrag in Haben. Eröffnungsbuchungen zählen in den [Kennzahlen der Voranmeldung](umsatzsteuer.md#wie-die-kennzahlen-entstehen) nicht; der vorgetragene Saldo gehört zu Voranmeldungen des Vorjahres und zählt nicht noch einmal: Die Vorauszahlung gilt je Voranmeldungszeitraum ([§ 18 Abs. 1 UStG](https://www.gesetze-im-internet.de/ustg_1980/__18.html)), Besteuerungszeitraum ist das Kalenderjahr ([§ 16 Abs. 1 Satz 2 UStG](https://www.gesetze-im-internet.de/ustg_1980/__16.html)). Der Abgleich zwischen Journal und Voranmeldung lässt Eröffnungen deshalb außen vor. Zahlst du im Januar die Zahllast für Dezember, ordnest du die Abbuchung im Bankabgleich als **Umsatzsteuer an das Finanzamt** zu; sie läuft auf SKR03 1780 bzw. SKR04 3820 gegen den vorgetragenen Saldo, die Steuerkonten gleichen sich danach zusammen aus. |
 | Kasse | Das Kassenbuch zählt den Kassenbestand der Eröffnung zum Anfangsbestand des Jahres, ohne eigene Zeile und ohne zweite Buchung (siehe [Kassenbuch](kasse.md)). |
 
 **Storno.** Die Eröffnung aus dem Stapel stornierst du wie jede manuelle Buchung in den aufgeklappten Buchungszeilen. Haben lehnt den Storno ab, solange etwas ohne eigene Buchung auf ihr aufbaut: offene Posten, die nach der Eröffnung übernommen wurden und nur in ihrem Saldo stehen, und Anlagen, die auf sie verweisen. Ein Storno nähme deren Bestände mit, und eine Eröffnung von Hand brächte sie nicht zurück. Ebenso, wenn das Kassenbuch am Eröffnungsbestand hängt und ohne ihn negativ würde. Passt an der Eröffnung etwas nicht, korrigierst du es dann mit einer Umbuchung. Ohne solche Abhängigkeiten lässt sich die Eröffnung nach dem Storno neu vorschlagen und buchen.
@@ -333,9 +361,9 @@ Für jedes Geschäftsjahr, aus dem Belege, Buchungen oder Dateien vorliegen, zei
 | Prüfung | Erfüllt, wenn |
 | --- | --- |
 | Belege und Rechnungen per API abgerufen | mindestens ein Beleg mit Datum in diesem Jahr vorliegt; Buchungen ohne Beleg werden extra gezählt |
-| Jeder Beleg hat eine Datei | kein Beleg des Jahres ohne Datei ist, Buchungen ohne Beleg ausgenommen; „Belege ohne Datei ansehen“ zeigt die Liste |
+| Jeder Beleg hat eine Datei | kein Beleg des Jahres ohne Datei ist, Buchungen ohne Beleg, bestätigt dateilose Belege aus sevDesk, aus dem Accountable-Stapel und aus der Lexoffice-Sicherung ([Dateistand](sevdesk-belege.md#dateistand)) und Belege aus der Export-ZIP ohne Belegbild ausgenommen; „Belege mit fehlender Datei ansehen“ zeigt die Liste |
 | DATEV-Buchungsstapel übernommen | Buchungen mit Datum in diesem Jahr eingelesen sind |
-| Jede Buchung mit Belegnummer findet ihren Beleg | für jede Buchung mit Belegfeld 1 ein Lexoffice-Beleg mit derselben Nummer existiert (Leerzeichen und Groß-/Kleinschreibung egal); Buchungen ohne Belegnummer, etwa Umbuchungen, werden nur gezählt; „Buchungen ohne passenden Beleg ansehen“ zeigt die übrigen |
+| Jede Buchung mit Belegnummer findet ihren Beleg | für jede Buchung mit Belegfeld 1 ein Beleg mit derselben Nummer oder über die GUID im Beleglink existiert (Leerzeichen und Groß-/Kleinschreibung egal; bei Buchungen aus der Export-ZIP von sevDesk zählt nur die GUID); Buchungen ohne Belegnummer, etwa Umbuchungen, werden nur gezählt; ein Belegfeld ohne Ziffer ist keine Nummer ([DATEV-Buchungen](#datev-buchungsstapel)); „Buchungen ohne passenden Beleg ansehen“ zeigt die übrigen |
 | IDEA-Export archiviert | eine Datei der Art IDEA mit diesem Jahr vorliegt |
 | ELSTER-Protokolle archiviert | mindestens ein ELSTER-Protokoll mit diesem Jahr vorliegt |
 | Kontoauszüge archiviert | mindestens ein Kontoauszug mit diesem Jahr vorliegt |
@@ -373,7 +401,7 @@ Aufgeklappt zeigt jede Karte eine Tabelle je Monat, berechnet aus den abgerufene
 | Kz 46/47, 84/85, 67 | § 13b als Leistungsempfänger aus der Sicherung der Web-Oberfläche (siehe unten); die Spalten erscheinen nur, wenn im Jahr etwas drinsteht |
 | Kz 89, 61 | Innergemeinschaftliche Erwerbe zu 19 % aus der Sicherung der Web-Oberfläche: Netto und Vorsteuer |
 | Kz 21, 41, 43, 45, 60, 87 | Sonderfälle nach der Steuerart der Rechnung in Lexware Office (siehe unten); die Spalte erscheint nur, wenn im Jahr etwas drinsteht |
-| Steuerfrei | Rechnungen mit Steuerart „steuerfrei“: Kz 48, wenn sie nach § 4 Nr. 8–28 UStG steuerfrei sind, bei Kleinunternehmern gar nicht gemeldet |
+| Steuerfrei | Rechnungen mit Steuerart „steuerfrei“: Kz 48, wenn sie nach § 4 Nr. 8–29 UStG steuerfrei sind; als Kleinunternehmer ab 2025 ebenfalls Kz 48, vorher gar nicht gemeldet ([Umsätze ohne Steuer](umsatzsteuer.md#umsätze-ohne-steuer-kz-21-41-43-45-und-48)) |
 | OSS | Fernverkäufe und elektronische Dienstleistungen ins EU-Ausland über das OSS-Verfahren; gehören nicht in die Voranmeldung |
 | Andere Sätze | Umsätze zu 0 % und Altsätzen (16 %, 5 %) sowie unbekannte Steuerarten, nur zur Information |
 
@@ -391,7 +419,7 @@ Die Steuerart liest Haben aus der gespeicherten Antwort der API (`taxConditions.
 | Steuerfrei (`vatfree`) | Steuerfrei |
 | mit Unterart Fernverkauf oder elektronische Dienstleistung | OSS |
 
-Kz 21, 41 und 60 zählen auch bei Ist-Versteuerung im Monat des Belegdatums, die übrigen wie die regulären Umsätze.
+Kz 21, 41, 45 und 60 zählen auch bei Ist-Versteuerung im Monat des Belegdatums, die übrigen wie die regulären Umsätze. Kz 45 meldet Haben selbst [mit der Rechnung](umsatzsteuer.md#umsätze-ohne-steuer-kz-21-41-43-45-und-48); hat Lexware Office sie mit der Zahlung gemeldet, weicht Kz 45 im Abgleich zwischen dem Monat der Rechnung und dem der Zahlung ab.
 
 **§ 13b und innergemeinschaftlicher Erwerb auf der Eingangsseite:** In der Sicherung aus der Web-Oberfläche trägt jede Position ihren Steuerschlüssel. Lexware Office bucht Leistungen nach § 13b mit „ReC19“ und innergemeinschaftliche Erwerbe mit „IgE19“: Satz 0 % auf dem Beleg, gerechnet wird mit 19 %, der Betrag ist das Netto. Haben liest das beim Anzeigen aus der gespeicherten Antwort, auch für schon übernommene Belege:
 
@@ -415,7 +443,9 @@ Im laufenden Jahr erinnert die Karte daran, die nächste Rechnungsnummer in den 
 
 Abgerufene Belege, ihre Dateien, archivierte Exporte und DATEV-Buchungen kann niemand mehr ändern oder löschen, auch nicht direkt in der Datenbank: Postgres-Trigger lehnen `UPDATE` und `DELETE` ab. Das Ablegen jeder Datei und jeder Abruf stehen im Änderungsprotokoll. Ändern dürfen sich nur der gespeicherte Schlüssel und der Fortschritt eines laufenden Abrufs.
 
-Unter **Belege** findest du den Altbestand je Jahr, filterbar nach Einnahmen und Ausgaben, nach Nummer, Kontakt oder Notiz durchsuchbar und mit dem Filter „ohne Datei“. Jeder Beleg zeigt die Beträge je Steuersatz, die Kategorien, den Zahlungsstatus und seine Dateien. Unter **Originaldateien** liegen die hochgeladenen Exporte zum Herunterladen.
+Unter **Belege** findest du den Altbestand je Jahr, filterbar nach Einnahmen und Ausgaben, nach Nummer, Kontakt oder Notiz und ab drei Zeichen nach dem [Text im PDF](suche.md#was-sie-findet) durchsuchbar und mit dem Filter „ohne Datei“. Jeder Beleg zeigt die Beträge je Steuersatz, die Kategorien, den Zahlungsstatus und seine Dateien. Unter **Originaldateien** liegen die hochgeladenen Exporte zum Herunterladen.
+
+Archivierte Belege mit Kontakt stehen außerdem auf dessen Kontaktseite, zusammen mit den Rechnungen und Belegen aus Haben und mit Summen je Jahr ([Rechnungen und Belege am Kontakt](kontakte.md#rechnungen-und-belege-am-kontakt)).
 
 Im [Jahresexport](auswertungen.md#jahresexport) steht der Altbestand jedes Jahres unter `lexoffice/`: Belege mit Originaldateien, `belege.csv`, `datev-buchungen.csv` und die Originalexporte unter `originale/`.
 
@@ -425,7 +455,7 @@ Haben spricht standardmäßig mit `https://api.lexware.io/v1`. Mit der Umgebungs
 
 ## Umzug einer GmbH oder UG
 
-Für eine GmbH oder UG läuft der Umzug genauso. Weil sie bilanziert, kommen zu den offenen Posten die übrigen Bestände zum Stichtag dazu. Liegt der DATEV-Stapel des Vorjahres im Archiv, schlägt Haben die ganze [Eröffnung aus dem DATEV-Stapel](#eröffnung-aus-dem-datev-stapel-gmbh-und-ug) vor, samt Bank, Kasse, offenen Posten und Umsatzsteuer; schon übernommene offene Posten rechnet sie heraus. Ohne Stapel erfasst du Bank, Stammkapital, Gewinnvortrag und Gesellschafter-Verrechnungskonto als [Eröffnungsbuchung](buchhaltung.md#saldenvortrag-und-eröffnung-gmbh-und-ug) von Hand gegen 9000, Anlagen über das [Anlagenverzeichnis](anlagen.md). Die Werte stehen in der Schlussbilanz des Vorjahres von der Steuerberatung. Sind alle Bestände übernommen, ist 9000 ausgeglichen. Den ganzen Ablauf zeigt [GmbH und UG](gmbh.md).
+Für eine GmbH oder UG läuft der Umzug genauso. Weil sie bilanziert, kommen zu den offenen Posten die übrigen Bestände zum Stichtag dazu. Liegt der DATEV-Stapel des Vorjahres im Archiv, schlägt Haben die ganze [Eröffnung aus dem DATEV-Stapel](#eröffnung-aus-dem-datev-stapel-gmbh-und-ug) vor, samt Bank, Kasse, offenen Posten und Umsatzsteuer; schon übernommene offene Posten rechnet sie heraus. Ohne Stapel erfasst du Bank, Stammkapital, Gewinnvortrag und Gesellschafter-Verrechnungskonto als [Eröffnungsbuchung](gmbh-abschluss.md#saldenvortrag-und-eröffnung-gmbh-und-ug) von Hand gegen 9000, Anlagen über das [Anlagenverzeichnis](anlagen.md). Die Werte stehen in der Schlussbilanz des Vorjahres von der Steuerberatung. Sind alle Bestände übernommen, ist 9000 ausgeglichen. Den ganzen Ablauf zeigt [GmbH und UG](gmbh.md).
 
 ## Grenzen
 
@@ -433,7 +463,7 @@ Für eine GmbH oder UG läuft der Umzug genauso. Weil sie bilanziert, kommen zu 
 - Buchungen kommen nur aus dem DATEV-Stapel und werden archiviert, nicht in das Journal von Haben übernommen. Bei GmbH und UG wird die Schlussbilanz des letzten Stapeljahres auf deine Bestätigung als [Eröffnung](#eröffnung-aus-dem-datev-stapel-gmbh-und-ug) gebucht; im Einzelunternehmen hältst du Salden für den Jahreswechsel selbst bzw. mit deiner Steuerberatung fest.
 - Der Abgleich prüft Vollständigkeit und Nummern, keine Kontierung. Summen und Umsatzsteuer vergleichst du selbst mit Lexware Office.
 - Die Umsatzsteuer je Monat kennt die Eingangsseite von § 13b (Kz 46, 47, 84, 85, 67) und innergemeinschaftliche Erwerbe (Kz 89, 61) nur aus der Sicherung der Web-Oberfläche, nicht über die Public API; Erwerbe zu 7 % (Kz 93) gar nicht. Sie kennt keine Berichtigungen nach § 17 und keine von Hand geänderten Voranmeldungen.
-- Bis zum Stichtag teilweise bezahlte Posten, Gutschriften, Fremdwährung und andere Steuersätze als 19, 7 und 0 % werden nicht als offene Posten übernommen.
+- Bis zum Stichtag teilweise bezahlte Posten, Fremdwährung und andere Steuersätze als 19, 7 und 0 % werden nicht als offene Posten übernommen.
 - Bei ungeprüften Belegen ohne Belegdatum nimmt Haben das Anlagedatum; solche Belege haben oft keine Beträge.
 
 ## Vor der Kündigung
@@ -446,7 +476,7 @@ Für eine GmbH oder UG läuft der Umzug genauso. Weil sie bilanziert, kommen zu 
 - [ ] Offene Posten übernommen oder die Gründe geklärt
 - [ ] Nächste Rechnungsnummer in Haben gesetzt
 - [ ] Jahresexport für jedes übernommene Jahr heruntergeladen und die Prüfsummen geprüft
-- [ ] Backup von Datenbank und Belegdateien läuft ([Installation](installation.md))
+- [ ] Backup von Datenbank und Belegdateien läuft ([Backup und Updates](installation-backup.md))
 - [ ] API-Schlüssel in Haben entfernt und in Lexware Office widerrufen
 
 > [!NOTE]

@@ -1,6 +1,7 @@
-import { ACCOUNTS, type JournalZeile, type Kontenrahmen } from "@haben/core";
+import { ACCOUNTS, type EuerAusJournal, type JournalZeile, type Kontenrahmen, resolveOwnAccount } from "@haben/core";
 import { and, asc, eq, inArray, type SQL } from "drizzle-orm";
 import { schema, type Db, type Tx } from "../../db/index.ts";
+import { loadOwnAccountParents } from "../eigene-konten/index.ts";
 
 /*
  * Buchungen aus dem Journal für die EÜR (euer-journal.ts, euer-formel.ts), gesammelt geladen: Was die EÜR je Rechnung
@@ -17,6 +18,48 @@ export interface Buchung {
   sourceType: string;
   sourceId: string;
   zeilen: Zeile[];
+  /** Position der Buchung im Audit-Log: daran richtet sich die Reihenfolge von Zahlungen und Verrechnungen (#877) */
+  position?: number;
+  /** Datum im Journal, wenn die EÜR die Buchung an einem anderen Tag zählt (verschobeneBuchungen); sonst gleich `date` */
+  buchungsdatum?: string;
+}
+
+/**
+ * Empfängt, was eine Buchung bzw. eine Verrechnung (#274, `sourceType` „verrechnung“) in der EÜR bewirkt, mit der Rechnung bzw.
+ * dem Beleg, den sie ausgleicht: die Grundlage der BWA nach Zufluss und Abfluss (#1380)
+ */
+export type EuerBeitraege = (
+  buchung: Pick<Buchung, "id" | "date" | "buchungsdatum" | "kontenrahmen" | "sourceType" | "sourceId" | "zeilen"> & {
+    invoiceId: string | null;
+    documentId: string | null;
+  },
+  beitrag: EuerAusJournal,
+) => void;
+
+/** Meldet die Wirkung einer Buchung dem Sammler der BWA, falls es einen gibt, mit ihrem Ausgleich; gibt sie unverändert zurück */
+export function melden(
+  beitraege: EuerBeitraege | undefined,
+  b: Buchung,
+  ziel: { invoiceId: string | null; documentId: string | null } | undefined,
+  beitrag: EuerAusJournal,
+): EuerAusJournal {
+  beitraege?.({ ...b, invoiceId: ziel?.invoiceId ?? null, documentId: ziel?.documentId ?? null }, beitrag);
+  return beitrag;
+}
+
+/** Wie melden für eine Verrechnung (#274): Sie gleicht den Beleg aus; der Rahmen ist der der Firma */
+export function meldenVerrechnung(
+  beitraege: EuerBeitraege | undefined,
+  v: { id: string; date: string; dokumentId: string },
+  kontenrahmen: Kontenrahmen,
+  beitrag: EuerAusJournal,
+): EuerAusJournal {
+  // Ohne eigene Zeilen: Die Verrechnung führt über ihren Beleg, nicht ins Kontenblatt
+  beitraege?.(
+    { id: v.id, date: v.date, kontenrahmen, sourceType: "verrechnung", sourceId: v.id, zeilen: [], invoiceId: null, documentId: v.dokumentId },
+    beitrag,
+  );
+  return beitrag;
 }
 
 /** Höchstzahl der IDs je Abfrage mit inArray; PostgreSQL nimmt höchstens 65 535 Parameter je Abfrage */
@@ -98,6 +141,13 @@ export async function buchungen(q: Db | Tx, where: SQL | undefined): Promise<Buc
         b.kontenrahmen = o.kontenrahmen;
     }
   }
+  // Eigene Sachkonten (#270): Die EÜR rechnet nach Kontonummer, ein eigenes Konto zählt dort wie das seiner Elternkategorie
+  const eigene = new Map<Kontenrahmen, Awaited<ReturnType<typeof loadOwnAccountParents>>>();
+  for (const b of byId.values()) {
+    if (!eigene.has(b.kontenrahmen)) eigene.set(b.kontenrahmen, await loadOwnAccountParents(b.kontenrahmen, q));
+    const parents = eigene.get(b.kontenrahmen)!;
+    if (parents.size > 0) b.zeilen = b.zeilen.map((z) => ({ ...z, account: resolveOwnAccount(b.kontenrahmen, z.account, parents) }));
+  }
   return [...byId.values()];
 }
 
@@ -114,7 +164,7 @@ function anhaengen<T>(map: Map<string, T[]>, key: string, b: T) {
  * Buchungen je Rechnung bzw. Beleg (Herkunft `typ`), je ID in der Reihenfolge von `buchungen`. Alle Buchungen einer ID
  * stehen im selben Block, die Reihenfolge ist deshalb dieselbe wie mit einer Abfrage je ID.
  */
-export async function buchungenJe(q: Db | Tx, typ: "invoice" | "document", ids: string[]): Promise<Map<string, Buchung[]>> {
+export async function buchungenJe(q: Db | Tx, typ: "invoice" | "document" | "freigabe", ids: string[]): Promise<Map<string, Buchung[]>> {
   const e = schema.journalEntries;
   const result = new Map<string, Buchung[]>();
   for (const block of bloecke([...new Set(ids)]))
@@ -187,10 +237,11 @@ export async function ausgleichsBuchungenJe(q: Db | Tx, invoiceIds: string[]): P
   }
   const position = await positionen(
     q,
-    [...gefunden.values()].flatMap((liste) => (liste.length < 2 ? [] : liste.map((b) => b.id))),
+    [...gefunden.values()].flatMap((liste) => liste.map((b) => b.id)),
   );
   const result = new Map<string, Buchung[]>();
   for (const [invoiceId, liste] of gefunden) {
+    for (const b of liste) b.position = position.get(b.id);
     if (liste.length < 2) {
       result.set(invoiceId, liste);
       continue;
@@ -203,4 +254,111 @@ export async function ausgleichsBuchungenJe(q: Db | Tx, invoiceIds: string[]): P
     );
   }
   return result;
+}
+
+/**
+ * Eine Verrechnung aus Sicht der EÜR (#877): der mit dieser Rechnung verrechnete Betrag, die Zeilen der Gegenrechnung und
+ * die Position der eigenen Buchung im Audit-Log.
+ */
+export interface Verrechnung {
+  /** Zeile in invoice_settlements */
+  id: string;
+  /** Bei einer Aufhebung die Zeile der Verrechnung, die sie aufhebt; ab ihrer Position mindert jene den Mix nicht mehr */
+  hebtAuf?: string;
+  kontenrahmen: Kontenrahmen;
+  /** Zeilen der Gegenrechnung ohne ihren offenen Posten */
+  zeilen: Zeile[];
+  /** Offener Posten der Gegenrechnung (Soll − Haben, bei einer Korrektur negativ) */
+  gesamt: number;
+  /** Verrechneter Betrag, positiv */
+  betrag: number;
+  position: number;
+}
+
+/**
+ * Verrechnungen je Rechnung (#274, #877): je Aufrechnung mit einer Gegenrechnung der Betrag und die Zeilen der
+ * Gegenrechnung, dazu je Aufhebung ein Eintrag mit `hebtAuf`: Ab ihrer Position mindert die aufgehobene Verrechnung den
+ * Mix nicht mehr, eine Zahlung davor bleibt beim damaligen Rest. Dazu die Position der Buchung im Audit-Log, damit die EÜR
+ * sie zwischen die Zahlungen stellt: Der Bankabgleich
+ * rechnet beim Buchen, eine Zahlung vor der Verrechnung verteilt sich deshalb über die volle Rechnung, eine danach nur über
+ * den Rest (Befund 3 im Review zu #877).
+ */
+export async function verrechnungenJeRechnung(q: Db | Tx, invoiceIds: string[]): Promise<Map<string, Verrechnung[]>> {
+  const result = new Map<string, Verrechnung[]>();
+  if (invoiceIds.length === 0) return result;
+  const s = schema.invoiceSettlements;
+  const zeilen: { id: string; invoiceId: string; counterInvoiceId: string; amount: number; reversesId: string | null }[] = [];
+  for (const block of bloecke([...new Set(invoiceIds)]))
+    zeilen.push(
+      ...(await q
+        .select({ id: s.id, invoiceId: s.invoiceId, counterInvoiceId: s.counterInvoiceId, amount: s.amount, reversesId: s.reversesId })
+        .from(s)
+        .where(inArray(s.invoiceId, block))),
+    );
+  const offen = zeilen.filter((z) => z.amount > 0 && !z.reversesId);
+  if (offen.length === 0) return result;
+  // Eine Aufhebung hebt genau ihre ursprüngliche Zeile auf, und zwar ab ihrer eigenen Position
+  const offenIds = new Set(offen.map((z) => z.id));
+  const aufhebungen = zeilen.filter((z) => z.reversesId && offenIds.has(z.reversesId));
+  const e = schema.journalEntries;
+  const gebucht = await buchungen(
+    q,
+    and(
+      eq(e.sourceType, "verrechnung"),
+      inArray(
+        e.sourceId,
+        [...offen, ...aufhebungen].map((z) => z.id),
+      ),
+    ),
+  );
+  const position = await positionen(
+    q,
+    gebucht.map((b) => b.id),
+  );
+  const gegen = await buchungenJe(q, "invoice", [...new Set(offen.map((z) => z.counterInvoiceId))]);
+  const stelle = (id: string) => {
+    const buchung = gebucht.find((b) => b.sourceId === id);
+    return buchung ? (position.get(buchung.id) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+  };
+  for (const z of offen) {
+    const gegenbuchungen = gegen.get(z.counterInvoiceId) ?? [];
+    const kontenrahmen = gegenbuchungen[0]?.kontenrahmen;
+    if (!kontenrahmen) continue;
+    const alle = gegenbuchungen.flatMap((b) => b.zeilen);
+    const gesamt = alle.filter((x) => offenerPosten(kontenrahmen, x)).reduce((sum, x) => sum + x.debit - x.credit, 0);
+    if (gesamt === 0) continue;
+    const liste = result.get(z.invoiceId) ?? [];
+    const v: Verrechnung = {
+      id: z.id,
+      kontenrahmen,
+      zeilen: alle.filter((x) => !offenerPosten(kontenrahmen, x)),
+      gesamt,
+      betrag: z.amount,
+      position: stelle(z.id),
+    };
+    liste.push(v);
+    for (const a of aufhebungen.filter((x) => x.reversesId === z.id)) liste.push({ ...v, id: a.id, hebtAuf: z.id, position: stelle(a.id) });
+    result.set(z.invoiceId, liste);
+  }
+  return result;
+}
+
+/**
+ * Das Zwischenkonto der noch nicht abziehbaren Vorsteuer (SKR03 1548, SKR04 1434; #693, #786) zählt wie die Vorsteuer: In
+ * der EÜR ist gezahlte Vorsteuer Betriebsausgabe im Jahr der Zahlung (§ 11 Abs. 2 EStG), gleich, ob sie bis zur Ausführung
+ * geparkt ist. Die Umbuchung vom Zwischenkonto auf die Vorsteuer (Freigabe, Zahlung vor der Ausführung) hebt sich so auf;
+ * eine Zahlung zieht ihren Anteil an der geparkten Steuer, gerundet wie die Steuer der Nebenbücher (zahlungsStand).
+ * Die geparkte Steuer nach § 13b (#2181) zählt ebenso wie die entstandene: die Vorsteuer § 13b auf dem Zwischenkonto wie
+ * SKR03 1577 / SKR04 1407, die Umsatzsteuer „in Folgeperiode fällig“ wie 1787 / 3837. So ist die EÜR dieselbe wie ohne
+ * Parken (journal-euer.ts: die Steuer nach § 13b ist keine Ausgabe, nur ihr privater Teil zählt als Umsatzsteuer).
+ * Liefert die Zeilen ohne Forderungen und Verbindlichkeiten (offenerPosten).
+ */
+export function zwischenkontoAlsVorsteuer(kr: Kontenrahmen, zeilen: readonly Zeile[]): Zeile[] {
+  const a = ACCOUNTS[kr];
+  const konto = (z: Zeile) => {
+    if (z.account === a.ustRcNochNichtEntstanden) return a.ustRc;
+    if (z.account !== a.vorsteuerNochNichtAbziehbar) return z.account;
+    return z.taxCode === "VSt13b" ? a.vorsteuerRc : a.vorsteuer[1900];
+  };
+  return zeilen.filter((z) => !offenerPosten(kr, z)).map((z) => ({ ...z, account: konto(z) }));
 }

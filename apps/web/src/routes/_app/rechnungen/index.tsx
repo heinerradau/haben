@@ -1,42 +1,107 @@
-import { formatEuro } from "@haben/core";
+import { formatEuro, inCentRange, parseEuroSearchRange } from "@haben/core";
 import { Link, createFileRoute } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+import { z } from "zod/mini";
+import { useVorschauFenster, VorschauKnopf } from "../../../components/DokumentVorschau.tsx";
+import { Field } from "../../../components/Field.tsx";
+import { ForeignInvoiceImport } from "../../../components/ForeignInvoiceImport.tsx";
+import { PostfachAusgang } from "../../../components/PostfachAusgang.tsx";
 import { InvoiceTabs } from "../../../components/InvoiceTabs.tsx";
 import { InvoiceStatus } from "../../../components/InvoiceStatus.tsx";
+import { rechnungBild } from "../../../lib/dokument-vorschau.ts";
+import { useBereichAktiv } from "../../../lib/use-bereich.ts";
 import { formatDate } from "../../../lib/format.ts";
 import { VARIANT_TITLE } from "../../../lib/invoice.ts";
-import { getInvoices } from "../../../server/functions/invoices.ts";
+import { useTextTreffer } from "../../../lib/use-text-treffer.ts";
+import { getInvoiceTextHits, getInvoices } from "../../../server/functions/invoices.ts";
+import styles from "../../../styles/dokument-vorschau.css?url";
 import { Icon } from "../../../components/Icon.tsx";
+import { menueGruppe } from "../../../lib/menue-gruppe.ts";
+import { RechnungFenster } from "./-rechnung-fenster.tsx";
 
 export const Route = createFileRoute("/_app/rechnungen/")({
+  validateSearch: z.object({ suche: z.optional(z.string()) }),
   loader: () => getInvoices(),
-  head: () => ({ meta: [{ title: "Rechnungen · Haben" }] }),
+  head: () => ({ meta: [{ title: "Rechnungen · Haben" }], links: [{ rel: "stylesheet", href: styles }] }),
   component: InvoicesPage,
 });
 
+const ladeTextTreffer = (suche: string) => getInvoiceTextHits({ data: { suche } });
+
 function InvoicesPage() {
   const invoices = Route.useLoaderData();
-  const inhaber = Route.useRouteContext().user.role === "inhaber";
+  const rolle = Route.useRouteContext().user.role;
+  const inhaber = rolle === "inhaber";
+  const { suche } = Route.useSearch();
+  const [query, setQuery] = useState(suche ?? "");
+  const [importing, setImporting] = useState(false);
+  const schreiben = useBereichAktiv("rechnungserstellung");
+  useEffect(() => {
+    setQuery(suche ?? "");
+  }, [suche]);
+  const needle = query.trim().toLowerCase();
+  const range = parseEuroSearchRange(query);
+  // Positionen, Einleitung, Hinweis und Lieferscheinnummer durchsucht der Server (#2075)
+  const nachText = useTextTreffer(query, ladeTextTreffer, invoices);
+  const shown = needle
+    ? invoices.filter(
+        (invoice) =>
+          nachText.has(invoice.id) ||
+          (range !== null && inCentRange(range, invoice.gross)) ||
+          [invoice.number, invoice.customer, invoice.contactName, invoice.buyerOrderReference, invoice.sellerOrderReference].some((v) =>
+            v?.toLowerCase().includes(needle),
+          ),
+      )
+    : invoices;
+  const fenster = useVorschauFenster(shown.map((invoice) => invoice.id));
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Verkauf</div>
+          <div className="eyebrow">{menueGruppe("/rechnungen", inhaber)}</div>
           <h1>Rechnungen</h1>
         </div>
         {inhaber && (
           <div className="actions">
-            <Link to="/rechnungen/neu" className="btn btn-primary">
-              Neue Rechnung
-            </Link>
+            <button type="button" className="btn" onClick={() => setImporting(true)}>
+              Ausgangsrechnung hochladen
+            </button>
+            {schreiben && (
+              <Link to="/rechnungen/neu" className="btn btn-primary">
+                Neue Rechnung
+              </Link>
+            )}
           </div>
         )}
       </div>
       {/* Wiederkehrend und Mahnwesen sind Arbeit des Inhabers */}
       {inhaber && <InvoiceTabs />}
+      {inhaber && importing && <ForeignInvoiceImport onClose={() => setImporting(false)} />}
+      {inhaber && <PostfachAusgang />}
+      {invoices.length > 0 && (
+        <div className="filter-row" style={{ marginBottom: 0 }}>
+          <Field label="Rechnungen durchsuchen" hideLabel style={{ flex: "1 1 260px", maxWidth: 420 }}>
+            {(control) => (
+              <input {...control} type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Suchen: Nummer, Kunde oder Text" />
+            )}
+          </Field>
+        </div>
+      )}
       <section className="card" aria-label="Rechnungsliste">
         {invoices.length === 0 ? (
+          <>
+            <p className="muted" style={{ margin: 0 }}>
+              {inhaber && schreiben ? "Hier stehen die Rechnungen, die du an Kunden schreibst." : "Hier stehen die Rechnungen an Kunden."}
+            </p>
+            {inhaber && schreiben && (
+              <Link to="/rechnungen/neu" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
+                Neue Rechnung
+              </Link>
+            )}
+          </>
+        ) : shown.length === 0 ? (
           <p className="muted" style={{ margin: 0 }}>
-            Noch keine Rechnungen. Die erste legst du mit „Neue Rechnung“ an.
+            Keine Rechnung passt zu „{query}“.
           </p>
         ) : (
           <div className="table">
@@ -47,30 +112,38 @@ function InvoicesPage() {
               <div className="num">Brutto</div>
               <div>Status</div>
             </div>
-            {invoices.map((invoice) => (
-              <Link key={invoice.id} to="/rechnungen/$id" params={{ id: invoice.id }} className="table-row invoice-cols">
-                <div className="mono small">{invoice.number ?? "–"}</div>
-                <div>
-                  {invoice.customer}
-                  {invoice.variant && (
-                    <span className="small muted" style={{ display: "block" }}>
-                      {VARIANT_TITLE[invoice.variant]}
-                    </span>
-                  )}
-                </div>
-                <div className="muted small">{formatDate(invoice.issueDate)}</div>
-                <div className="num">{formatEuro(invoice.gross)}</div>
-                <div>
-                  <InvoiceStatus status={invoice.listStatus} />
-                  {invoice.mailed && (
-                    <span className="small muted" title="per E-Mail versendet" style={{ marginLeft: 8, verticalAlign: "middle" }}>
-                      <Icon name="mail" size={14} />
-                      <span className="visually-hidden"> per E-Mail versendet</span>
-                    </span>
-                  )}
-                </div>
-              </Link>
+            {shown.map((invoice) => (
+              <div key={invoice.id} className="doc-wrap">
+                <VorschauKnopf
+                  bild={rechnungBild(invoice.id, invoice.number)}
+                  name={`${invoice.customer}, ${invoice.number ?? "Entwurf"}`}
+                  onOeffnen={(knopf) => fenster.oeffnen(invoice.id, knopf)}
+                />
+                <Link to="/rechnungen/$id" params={{ id: invoice.id }} className="table-row invoice-cols">
+                  <div className="mono small">{invoice.number ?? "–"}</div>
+                  <div>
+                    {invoice.customer}
+                    {invoice.variant && (
+                      <span className="small muted" style={{ display: "block" }}>
+                        {VARIANT_TITLE[invoice.variant]}
+                      </span>
+                    )}
+                  </div>
+                  <div className="muted small">{formatDate(invoice.issueDate)}</div>
+                  <div className="num">{formatEuro(invoice.gross)}</div>
+                  <div>
+                    <InvoiceStatus invoice={invoice} />
+                    {invoice.mailed && (
+                      <span className="small muted mail-mark" title="per E-Mail versendet">
+                        <Icon name="mail" size={14} />
+                        <span className="visually-hidden"> per E-Mail versendet</span>
+                      </span>
+                    )}
+                  </div>
+                </Link>
+              </div>
             ))}
+            <RechnungFenster rechnungen={shown} fenster={fenster} rolle={rolle} />
           </div>
         )}
       </section>

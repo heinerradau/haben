@@ -1,3 +1,4 @@
+import { lastStapelYear } from "../auswertungen/index.ts";
 import {
   datevOpeningIssues,
   datevOpeningLines,
@@ -8,7 +9,7 @@ import {
   type Kontenrahmen,
   type ManualLine,
 } from "@haben/core";
-import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
@@ -16,6 +17,7 @@ import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
 import { formatDate } from "../../../lib/format.ts";
 import { lockCash } from "../bank/index.ts";
+import { refreshOwnAccountNames } from "../eigene-konten/index.ts";
 import { accountName, activeOpenings, firstEntryBefore, lockOpenings, openBooks, openingAfter, post, takeoverBalances } from "../buchhaltung/index.ts";
 import { loadCompany } from "../stammdaten/index.ts";
 import { datevAbschluss, type DatevVortrag } from "./datev-abschluss.ts";
@@ -55,11 +57,6 @@ export interface DatevEroeffnung {
   gebucht: { id: string; date: string } | null;
 }
 
-export async function lastStapelYear(q: Db | Tx): Promise<number | null> {
-  const [row] = await q.select({ last: sql<string | null>`max(${schema.datevBookings.date})` }).from(schema.datevBookings);
-  return row?.last ? Number(row.last.slice(0, 4)) : null;
-}
-
 /** Die Stapel-Datei des Jahres als Beleg der Eröffnung (sourceId); bei mehreren die zuletzt archivierte */
 async function stapelFile(q: Db | Tx, year: number): Promise<string> {
   const [row] = await q
@@ -92,6 +89,7 @@ async function journalIssues(q: Db | Tx, year: number, spaeter: string | null): 
 
 /** Vorschlag (oder gebuchte Eröffnung) aus dem letzten archivierten Stapeljahr; null ohne Stapel oder im Einzelunternehmen */
 async function proposal(q: Db | Tx, today: string): Promise<DatevEroeffnung | null> {
+  await refreshOwnAccountNames(q);
   const company = await loadCompany(q);
   if (!isKapitalgesellschaft(company.rechtsform)) return null;
   const schlussjahr = await lastStapelYear(q);

@@ -1,8 +1,7 @@
 import { notFound } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { listTextBlocks, loadCompany } from "../modules/stammdaten/index.ts";
-import { listContacts } from "../modules/stammdaten/index.ts";
+import { contactsLastUsed, listContacts, listTextBlocks, listUnits, loadCompany } from "../modules/stammdaten/index.ts";
 import { authMiddleware } from "../middleware.ts";
 import {
   createRecurring,
@@ -14,14 +13,24 @@ import {
   runDueRecurring,
   updateRecurring,
 } from "../modules/rechnungen/index.ts";
+import { fastbillRecurringOrigin, sevdeskRecurringOrigin } from "../modules/archiv/index.ts";
+import { kleinunternehmerStand } from "../modules/auswertungen/index.ts";
 import { today } from "../today.ts";
 import { detailId } from "./schemas.ts";
 
 async function formContext() {
-  const [company, textBlocks] = await Promise.all([loadCompany(), listTextBlocks()]);
+  const [company, textBlocks, units, contacts, lastUsed] = await Promise.all([
+    loadCompany(),
+    listTextBlocks(),
+    listUnits(),
+    listContacts(),
+    contactsLastUsed("kunde"),
+  ]);
   return {
     textBlocks: textBlocks.map(({ id, name, kind, text, contactId }) => ({ id, name, kind, text, contactId })),
-    contacts: (await listContacts()).map((c) => ({
+    /** Eigene Einheiten (#748), ohne archivierte */
+    units: units.filter((unit) => !unit.archivedAt).map((unit) => unit.label),
+    contacts: contacts.map((c) => ({
       id: c.id,
       name: c.name,
       ort: c.ort,
@@ -31,6 +40,7 @@ async function formContext() {
       ustId: c.ustId,
       isCustomer: c.isCustomer,
       isSupplier: c.isSupplier,
+      lastUsed: lastUsed.get(c.id) ?? null,
     })),
     defaults: { paymentTermDays: company.paymentTermDays, format: company.defaultFormat, kleinunternehmer: company.kleinunternehmer },
     today: today(),
@@ -52,7 +62,13 @@ export const getRecurringDetail = createServerFn({ method: "GET" })
     const result = await getRecurring(data);
     if (!result) throw notFound();
     // Vorschau der nächsten Rechnung mit ersetzten Platzhaltern
-    return { ...result, preview: invoiceForDate(result.recurring, result.recurring.nextDate), ...(await formContext()) };
+    return {
+      ...result,
+      preview: invoiceForDate(result.recurring, result.recurring.nextDate),
+      sevdesk: await sevdeskRecurringOrigin(result.recurring.id),
+      fastbill: await fastbillRecurringOrigin(result.recurring.id),
+      ...(await formContext()),
+    };
   });
 
 export const saveRecurring = createServerFn({ method: "POST" })
@@ -74,4 +90,4 @@ export const removeRecurring = createServerFn({ method: "POST" })
 /** Fällige Termine sofort ausführen, statt auf den stündlichen Lauf zu warten */
 export const runRecurringNow = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .handler(() => runDueRecurring(today()));
+  .handler(() => runDueRecurring(today(), kleinunternehmerStand));

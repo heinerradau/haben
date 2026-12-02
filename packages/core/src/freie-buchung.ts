@@ -1,8 +1,9 @@
 import { euerZuordnung } from "./journal-euer.ts";
 import { kontoart } from "./ledger.ts";
-import { FREIE_STEUERSCHLUESSEL, isPrivateAccount, type ManualLine } from "./manual.ts";
-import { roundHalfAwayFromZero } from "./money.ts";
-import { ACCOUNTS, type Kontenrahmen, type PostingLine } from "./posting.ts";
+import { FREIE_STEUERSCHLUESSEL, isPrivateAccount, type ManualFinding, manualFindingTexts, type ManualLine } from "./manual.ts";
+import { roundHalfAwayFromZero, type Cents } from "./money.ts";
+import { resolveOwnAccount } from "./own-accounts.ts";
+import { ACCOUNTS, type ExpenseCategory, type Kontenrahmen, type PostingLine } from "./posting.ts";
 import { isKapitalgesellschaft, type Rechtsform } from "./rechtsform.ts";
 
 /*
@@ -10,7 +11,7 @@ import { isKapitalgesellschaft, type Rechtsform } from "./rechtsform.ts";
  * Erlöszeile einen Steuerschlüssel trägt. Wie die DATEV-Automatik teilt Haben den Bruttobetrag in Netto und Steuer; die
  * Netto-Zeile trägt den Schlüssel (Bemessungsgrundlage), die Steuer geht auf das Umsatzsteuerkonto des Satzes. Keine
  * Vorsteuer: Eine freie Buchung ist ein Eigenbeleg, der Vorsteuerabzug braucht eine Rechnung (§ 15 Abs. 1 Nr. 1 Satz 2
- * UStG); dafür gibt es Belege. Nur ab dem Stichjahr, wenn Voranmeldung und EÜR aus dem Journal rechnen.
+ * UStG); dafür gibt es Belege. Voranmeldung und EÜR rechnen aus dem Journal und sehen sie deshalb (#1116).
  */
 
 export interface FreieBuchungKontext {
@@ -18,49 +19,52 @@ export interface FreieBuchungKontext {
   rechtsform: Rechtsform;
   /** Kleinunternehmer am Buchungstag: dann keine Umsatzsteuer (§ 19 Abs. 1 UStG) */
   kleinunternehmer: boolean;
-  /** Voranmeldung und EÜR rechnen im Jahr der Buchung aus dem Journal (Jahr ≥ Stichjahr) */
-  ausDemJournal: boolean;
+  /** Eigene Sachkonten (#270) des Kontenrahmens: Nummer → Elternkategorie; sie haben die Zeile der EÜR ihrer Elternkategorie */
+  eigene?: ReadonlyMap<string, ExpenseCategory>;
 }
 
 /**
- * Was einer manuellen Buchung als freie Buchung fehlt, zusätzlich zu manualPostingIssues; leer = buchbar. Im Einzelunternehmen
- * braucht jede Buchung das Stichjahr (davor rechnet die EÜR aus den Nebenbüchern und sähe sie nicht); jedes Erfolgskonto
- * muss eine Zeile der EÜR haben. Mit Steuerschlüssel ist das Gegenkonto ein Erfolgs- oder Privatkonto, in GmbH und UG ein
- * Erfolgskonto oder das Gesellschafter-Verrechnungskonto.
+ * Was einer manuellen Buchung als freie Buchung fehlt, zusätzlich zu manualPostingFindings, je Zeile und Feld oder für die
+ * ganze Buchung; leer = buchbar. Im Einzelunternehmen muss jedes Erfolgskonto eine Zeile der EÜR haben. Mit Steuerschlüssel
+ * ist das Gegenkonto ein Erfolgs- oder Privatkonto, in GmbH und UG ein Erfolgskonto oder das Gesellschafter-Verrechnungskonto.
  */
-export function freieBuchungIssues(lines: readonly ManualLine[], k: FreieBuchungKontext): string[] {
-  const issues: string[] = [];
+export function freieBuchungFindings(lines: readonly ManualLine[], k: FreieBuchungKontext): ManualFinding[] {
+  const findings: ManualFinding[] = [];
   const mitSchluessel = lines.some((l) => l.taxCode);
   const gmbh = isKapitalgesellschaft(k.rechtsform);
-  if (!gmbh && !k.ausDemJournal) {
-    issues.push("Im Einzelunternehmen gibt es manuelle Buchungen erst ab dem Stichjahr, wenn die EÜR aus dem Journal rechnet");
-  } else if (mitSchluessel && !k.ausDemJournal) {
-    issues.push("Buchungen mit Steuerschlüssel gibt es erst ab dem Stichjahr, wenn die Voranmeldung aus dem Journal rechnet");
-  }
-  if (mitSchluessel && k.kleinunternehmer) issues.push("Als Kleinunternehmer bucht Haben keine Umsatzsteuer (§ 19 Abs. 1 UStG)");
+  if (mitSchluessel && k.kleinunternehmer) findings.push({ text: "Als Kleinunternehmer bucht Haben keine Umsatzsteuer (§ 19 Abs. 1 UStG)" });
   const erfolg = (account: string) => kontoart(k.kontenrahmen, account) !== "bestand";
-  for (const [index, line] of lines.entries()) {
-    const row = `Zeile ${index + 1}`;
-    if (line.taxCode && !(line.taxCode in FREIE_STEUERSCHLUESSEL)) issues.push(`${row}: Steuerschlüssel ${line.taxCode} ist hier nicht erlaubt`);
-    if (!gmbh && erfolg(line.account) && euerZuordnung(k.kontenrahmen, line.account) === null) {
-      issues.push(`${row}: Konto ${line.account} hat keine Zeile in der EÜR`);
+  for (const [row, line] of lines.entries()) {
+    if (line.taxCode && !(line.taxCode in FREIE_STEUERSCHLUESSEL))
+      findings.push({ text: `Steuerschlüssel ${line.taxCode} ist hier nicht erlaubt`, row, field: "taxCode" });
+    const konto = resolveOwnAccount(k.kontenrahmen, line.account, k.eigene ?? new Map());
+    if (!gmbh && erfolg(line.account) && euerZuordnung(k.kontenrahmen, konto) === null) {
+      findings.push({ text: `Konto ${line.account} hat keine Zeile in der EÜR`, row, field: "account" });
     }
     if (mitSchluessel && !line.taxCode) {
       const gegenkonto =
         erfolg(line.account) || (gmbh ? line.account === ACCOUNTS[k.kontenrahmen].gesellschafter : isPrivateAccount(k.kontenrahmen, line.account));
       if (!gegenkonto) {
-        issues.push(
-          `${row}: Gegenkonto einer Zeile mit Steuerschlüssel ist ein Erfolgskonto oder ${gmbh ? "das Gesellschafter-Verrechnungskonto" : "ein Privatkonto"}`,
-        );
+        findings.push({
+          text: `Gegenkonto einer Zeile mit Steuerschlüssel ist ein Erfolgskonto oder ${gmbh ? "das Gesellschafter-Verrechnungskonto" : "ein Privatkonto"}`,
+          row,
+          field: "account",
+        });
       }
     }
   }
   // Im Einzelunternehmen wirkt in der EÜR nur, was Erfolgskonten und Privat berühren; eine Buchung zwischen anderen
   // Bestandskonten neben einem Erfolgskonto wäre eine Einnahme oder Ausgabe ohne Zahlung
   if (!gmbh && lines.some((l) => erfolg(l.account)) && lines.some((l) => !erfolg(l.account) && !isPrivateAccount(k.kontenrahmen, l.account))) {
-    issues.push("Im Einzelunternehmen steht neben einem Erfolgskonto nur ein Privatkonto; Zahlungen gehen über Bank oder Kasse");
+    // Ein leeres oder falsches Konto zählt hier als Bestandskonto; die Meldung kann also eine Folge des Fehlers am Konto sein
+    findings.push({ text: "Im Einzelunternehmen steht neben einem Erfolgskonto nur ein Privatkonto; Zahlungen gehen über Bank oder Kasse", folge: true });
   }
-  return issues;
+  return findings;
+}
+
+/** Was einer manuellen Buchung als freie Buchung fehlt, als Sätze; leer = buchbar */
+export function freieBuchungIssues(lines: readonly ManualLine[], k: FreieBuchungKontext): string[] {
+  return manualFindingTexts(freieBuchungFindings(lines, k));
 }
 
 /**
@@ -79,7 +83,7 @@ export function freieBuchungPosting(lines: readonly ManualLine[], kontenrahmen: 
     const brutto = l.debit - l.credit;
     const steuer = satz === 0 ? 0 : roundHalfAwayFromZero((brutto * satz) / (10_000 + satz));
     const netto = brutto - steuer;
-    const seite = (account: string, betrag: number, taxCode: PostingLine["taxCode"]): PostingLine => ({
+    const seite = (account: string, betrag: Cents, taxCode: PostingLine["taxCode"]): PostingLine => ({
       account,
       debit: Math.max(betrag, 0),
       credit: Math.max(-betrag, 0),

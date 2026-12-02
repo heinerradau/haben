@@ -4,6 +4,7 @@ import {
   formatPercent,
   parseEuro,
   parsePercent,
+  PLAN_ROWS_MAX,
   planProblem,
   planSchedule,
   type OrderRateAmount,
@@ -12,6 +13,7 @@ import {
   type PriceMode,
 } from "@haben/core";
 import { Field } from "./Field.tsx";
+import { Icon } from "./Icon.tsx";
 
 /** Zeile im Formular: Anteil als Text, damit Zwischenstände wie „30,“ stehen bleiben */
 export interface PlanRowState {
@@ -40,9 +42,14 @@ export function parsePlanRows(rows: PlanRowState[]): { rows: PaymentPlanRow[]; v
   const parsed = rows.map((row): PaymentPlanRow => {
     const base = { label: row.label.trim(), due: row.due.trim() };
     if (row.kind === "rest") return { ...base, share: { kind: "rest" } };
-    const value = row.kind === "prozent" ? parsePercent(row.value) : parseEuro(row.value);
-    if (value === null || value <= 0 || (row.kind === "prozent" && value > 10_000)) valid = false;
-    return { ...base, share: row.kind === "prozent" ? { kind: "prozent", value: value ?? 0 } : { kind: "betrag", value: value ?? 0 } };
+    if (row.kind === "prozent") {
+      const value = parsePercent(row.value);
+      if (value === null || value <= 0 || value > 10_000) valid = false;
+      return { ...base, share: { kind: "prozent", value: value ?? 0 } };
+    }
+    const value = parseEuro(row.value);
+    if (value === null || value <= 0) valid = false;
+    return { ...base, share: { kind: "betrag", value: value ?? 0 } };
   });
   return { rows: parsed, valid };
 }
@@ -147,7 +154,7 @@ export function PaymentPlanFields({
                       <span className="plan-share">
                         <input
                           {...control}
-                          className="mono"
+                          className="amount"
                           inputMode="decimal"
                           value={row.value}
                           aria-label={`Anteil Zahlung ${n} in ${row.kind === "prozent" ? "Prozent" : "Euro"}`}
@@ -182,13 +189,11 @@ export function PaymentPlanFields({
                 {!rest && (
                   <button
                     type="button"
-                    className="icon-btn"
+                    className="btn btn-ghost btn-icon btn-danger"
                     aria-label={`Zahlung ${n} entfernen`}
                     onClick={() => onChange(rows.filter((r) => r.key !== row.key))}
                   >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                      <path d="M6 6l12 12M18 6L6 18" />
-                    </svg>
+                    <Icon name="close" size={16} />
                   </button>
                 )}
               </fieldset>
@@ -203,10 +208,18 @@ export function PaymentPlanFields({
               {problem}
             </span>
           )}
+          {/* Bei der Höchstzahl steht die Grenze an der Stelle des Knopfs, über der Knopfzeile (DESIGN.md, Gesperrte Knöpfe) */}
+          {rows.length >= PLAN_ROWS_MAX && (
+            <p className="small muted" style={{ margin: 0 }}>
+              Höchstens {PLAN_ROWS_MAX} Zahlungen.
+            </p>
+          )}
           <div className="actions">
-            <button type="button" className="btn btn-dashed" onClick={addRow} disabled={rows.length >= 12}>
-              + Zahlung hinzufügen
-            </button>
+            {rows.length < PLAN_ROWS_MAX && (
+              <button type="button" className="btn btn-dashed" onClick={addRow}>
+                + Zahlung hinzufügen
+              </button>
+            )}
             <button type="button" className="btn" onClick={() => onChange([])}>
               Zahlungsplan entfernen
             </button>

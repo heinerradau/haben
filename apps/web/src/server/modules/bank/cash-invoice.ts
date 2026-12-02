@@ -1,11 +1,14 @@
-import { formatEuro, invoiceCashPaymentPosting, invoiceOpen, type Cents, type SkontoZahlfrist } from "@haben/core";
-import { and, asc, eq } from "drizzle-orm";
+import { insertCashEntry } from "./settlement-store.ts";
+import { advancePaymentDateProblem, formatEuro, invoiceCashPaymentPosting, invoiceOpen, type Cents, type SkontoZahlfrist, inCents } from "@haben/core";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
-import { db, schema } from "../../db/index.ts";
+import { schema } from "../../db/index.ts";
 import { openBooks, post } from "../buchhaltung/index.ts";
-import { invoiceTotalsById } from "../rechnungen/index.ts";
-import { bookWriteOff, invoiceTaxShares, openItems, settledOn } from "./bank.ts";
+import { invoicePaymentPostingMode, invoiceTotalsById, lockInvoice, paymentProcedure } from "../rechnungen/index.ts";
+import { openItems } from "./offene-posten.ts";
+import { invoiceTaxShares, settledOn } from "./settled-amounts.ts";
+import { bookWriteOff } from "./write-offs.ts";
 import { CashError, lockCash, nextNumber, type CashEntry } from "./cash.ts";
 import { bareinnahmeSteuerSchema, bookCashIncome } from "./cash-income.ts";
 
@@ -19,7 +22,7 @@ export const cashInvoiceInputSchema = z.object({
   invoiceId: z.uuid(),
   date: z.iso.date(),
   /** Cent, immer positiv: Geld kommt in die Kasse */
-  amount: z.number().int().min(1, "Betrag fehlt").max(100_000_000),
+  amount: inCents(z.number().int().min(1, "Betrag fehlt").max(100_000_000)),
   text: z.string().trim().max(300).default(""),
   /** Rest der Rechnung als gewährtes Skonto ausbuchen, mit Datum der Bareinnahme (wie „Rest als Skonto“ im Bankabgleich) */
   skonto: z.boolean().default(false),
@@ -29,7 +32,7 @@ export const cashInvoiceInputSchema = z.object({
    */
   extra: z
     .object({
-      amount: z.number().int().min(1, "Betrag der weiteren Einnahme fehlt").max(100_000_000),
+      amount: inCents(z.number().int().min(1, "Betrag der weiteren Einnahme fehlt").max(100_000_000)),
       steuer: bareinnahmeSteuerSchema,
       text: z.string().trim().max(250).default(""),
     })
@@ -46,13 +49,15 @@ export async function createCashInvoiceEntry(actor: string, input: CashInvoiceIn
     // Erst die Kasse, dann Rechnung und Buchungen sperren (lockCash)
     await lockCash(tx);
     const books = await openBooks(tx);
-    const [invoice] = await tx.select().from(schema.invoices).where(eq(schema.invoices.id, parsed.invoiceId)).for("update");
+    const invoice = await lockInvoice(tx, parsed.invoiceId);
     if (invoice?.status !== "final") throw new CashError("Rechnung nicht gefunden.");
+
     if (invoice.kind === "storno") throw new CashError("Eine Stornorechnung lässt sich nicht bar kassieren.");
     if (invoice.currency !== "EUR") throw new CashError("Bar kassieren geht nur bei Rechnungen in Euro.");
-    // Ein Datum vor dem Rechnungsdatum ist erlaubt (#455), wie im Bankabgleich: Der Kunde hat bar bezahlt, die Rechnung
-    // (etwa eine Sammelrechnung) kam später. Bei Ist zählt die Steuer im Monat der Bareinnahme (§ 13 Abs. 1 Nr. 1 Buchst. b
-    // UStG), bei Soll bleibt sie bei der Rechnung, die EÜR zählt den Zufluss am Tag der Bareinnahme (§ 11 Abs. 1 EStG).
+    const dateProblem = advancePaymentDateProblem(invoice, parsed.date, parsed.amount, await paymentProcedure(invoice, tx));
+    if (dateProblem) throw new CashError(dateProblem);
+    // Eine Zahlung nach belegter Leistung bleibt auch vor dem Rechnungsdatum erlaubt (#455), wie im Bankabgleich:
+    // Der Kunde hat bar bezahlt, die Rechnung kam später. Die EÜR zählt den tatsächlichen Zufluss (§ 11 Abs. 1 EStG).
     const [storno] = await tx
       .select({ id: schema.invoices.id })
       .from(schema.invoices)
@@ -77,24 +82,30 @@ export async function createCashInvoiceEntry(actor: string, input: CashInvoiceIn
       description: text,
       sourceType: "kasse",
       sourceId: id,
-      lines: invoiceCashPaymentPosting(totals, parsed.amount, books.kontenrahmen, books.versteuerung, taxShares, invoice.taxTreatment),
-    });
-    const [row] = await tx
-      .insert(schema.cashEntries)
-      .values({
-        id,
-        number: await nextNumber(tx),
-        date: parsed.date,
-        amount: parsed.amount,
-        kind: "rechnung",
-        text,
-        invoiceId: invoice.id,
+      lines: invoiceCashPaymentPosting(
+        totals,
+        parsed.amount,
+        books.kontenrahmen,
+        await invoicePaymentPostingMode(invoice, tx),
         taxShares,
-        taxSharesInvoiceId: invoice.id,
-        journalEntryId,
-      })
-      .returning();
-    if (parsed.skonto) await bookWriteOff(tx, books, { kind: "skonto", invoiceId: invoice.id, date: parsed.date, cashEntryId: id });
+        invoice.taxTreatment,
+      ),
+    });
+    const [row] = await insertCashEntry(tx, {
+      id,
+      number: await nextNumber(tx),
+      date: parsed.date,
+      amount: parsed.amount,
+      kind: "rechnung",
+      text,
+      invoiceId: invoice.id,
+      taxShares,
+      taxSharesInvoiceId: invoice.id,
+      journalEntryId,
+    });
+    // Der ganze Rest, wie im Formular: Mindern offene Korrekturen ihn, weist das Ausbuchen ab und nennt den möglichen Betrag (#2136)
+    if (parsed.skonto)
+      await bookWriteOff(tx, books, { kind: "skonto", invoiceId: invoice.id, date: parsed.date, cashEntryId: id, amount: open - parsed.amount });
     // Der Teil über dem Rechnungsbetrag ist eine eigene Zeile mit der nächsten Nummer, gebucht wie eine Bareinnahme ohne
     // Rechnung; scheitert sie (etwa am Kleinunternehmer-Stand), bucht die Transaktion auch den Rechnungsteil nicht
     if (parsed.extra) {
@@ -117,6 +128,8 @@ export interface CashInvoiceCandidate {
   open: Cents;
   /** Skonto je Stufe, nur solange die Rechnung noch ganz offen ist (wie im Bankabgleich) */
   skonto: SkontoZahlfrist[];
+  /** Eine offene Korrektur mindert den Rest: Skonto als ganzer Rest geht dann nicht (#2136) */
+  offeneKorrektur: boolean;
 }
 
 /** Offene Ausgangsrechnungen in Euro, die sich bar kassieren lassen: dieselben offenen Posten wie im Bankabgleich */
@@ -124,45 +137,16 @@ export async function cashInvoiceCandidates(): Promise<CashInvoiceCandidate[]> {
   const items = await openItems();
   return items
     .filter((i) => i.type === "invoice" && i.currency === "EUR" && i.open > 0)
-    .map((i) => ({ id: i.id, number: i.number, date: i.date, customer: i.partyName, open: i.open, skonto: i.skonto ?? [] }))
+    .map((i) => ({
+      id: i.id,
+      number: i.number,
+      date: i.date,
+      customer: i.partyName,
+      open: i.open,
+      skonto: i.skonto ?? [],
+      offeneKorrektur: (i.openCorrections?.length ?? 0) > 0,
+    }))
     .sort((a, b) => a.number.localeCompare(b.number));
 }
 
-export interface InvoicePayment {
-  id: string;
-  date: string;
-  amount: Cents;
-  /** bank: Zuordnung eines Bankumsatzes; bar: Bareinnahme im Kassenbuch */
-  via: "bank" | "bar";
-  text: string;
-  /** Nur bar: Nummer der Zeile im Kassenbuch */
-  cashNumber: number | null;
-  reversed: boolean;
-}
-
-/** Zahlungen auf eine Rechnung, über die Bank und bar, ohne Gegenzeilen, mit Merker „storniert“ bzw. „aufgehoben“ */
-export async function invoicePaymentList(invoiceId: string): Promise<InvoicePayment[]> {
-  const allocations = await db
-    .select({
-      id: schema.allocations.id,
-      date: schema.bankTransactions.bookingDate,
-      amount: schema.allocations.amount,
-      text: schema.bankTransactions.counterpartyName,
-      reversesId: schema.allocations.reversesId,
-    })
-    .from(schema.allocations)
-    .innerJoin(schema.bankTransactions, eq(schema.bankTransactions.id, schema.allocations.transactionId))
-    .where(eq(schema.allocations.invoiceId, invoiceId))
-    .orderBy(asc(schema.allocations.createdAt));
-  const cash = await db.select().from(schema.cashEntries).where(eq(schema.cashEntries.invoiceId, invoiceId)).orderBy(asc(schema.cashEntries.number));
-  const reversed = new Set([...allocations, ...cash].flatMap((r) => (r.reversesId ? [r.reversesId] : [])));
-  const payments: InvoicePayment[] = [
-    ...allocations
-      .filter((a) => !a.reversesId)
-      .map((a) => ({ id: a.id, date: a.date, amount: a.amount, via: "bank" as const, text: a.text, cashNumber: null, reversed: reversed.has(a.id) })),
-    ...cash
-      .filter((c) => !c.reversesId)
-      .map((c) => ({ id: c.id, date: c.date, amount: c.amount, via: "bar" as const, text: c.text, cashNumber: c.number, reversed: reversed.has(c.id) })),
-  ];
-  return payments.sort((a, b) => a.date.localeCompare(b.date));
-}
+export { documentPaymentList, invoicePaymentList, type InvoicePayment } from "../rechnungen/index.ts";

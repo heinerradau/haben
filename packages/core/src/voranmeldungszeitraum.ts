@@ -81,6 +81,60 @@ export function latestEndedPeriod(settings: readonly VatFrequencySetting[], toda
   return null;
 }
 
+/** Zeiträume als Zahl JJJJMM, damit sie sich vergleichen und in einer Menge führen lassen */
+const periodNumber = (period: VatPeriod) => period.year * 100 + period.month;
+
+const nextMonth = ({ year, month }: VatPeriod): VatPeriod => (month === 12 ? { year: year + 1, month: 1 } : { year, month: month + 1 });
+
+/**
+ * Zählt der Zeitraum für Voranmeldung und Fristen (#2103)? Ab dem ersten Buchungsmonat (`start`), denn davor war nichts
+ * in Haben; ein Zeitraum zählt mit seinem letzten Monat. Nur nach der Einstellung des Monats (nicht befreit, Monat bzw.
+ * Quartal wie eingestellt) und nicht, wenn am Ende des Zeitraums Kleinunternehmer (Stand im Monat, nicht heute: Wer zum
+ * Jahreswechsel umstellt, schuldet die Voranmeldung für Dezember noch). Dieselbe Regel für Fristen, Übersicht und
+ * /umsatzsteuer.
+ */
+export function zeitraumZaehlt(settings: readonly VatFrequencySetting[], start: VatPeriod, period: VatPeriod, kleinunternehmer: boolean): boolean {
+  const last = lastMonthOfPeriod(period);
+  const eingestellt = filingPeriodOfMonth(last, frequencyAt(settings, last));
+  return !kleinunternehmer && periodNumber(last) >= periodNumber(start) && eingestellt !== null && periodNumber(eingestellt) === periodNumber(period);
+}
+
+/**
+ * Alle Zeiträume, die zählen (`zeitraumZaehlt`) und deren letzter Monat ab `start` und vor dem Monat `bis` liegt, älteste
+ * zuerst. `kleinunternehmerAm` bekommt den letzten Monat des Zeitraums.
+ */
+export function zaehlendeZeitraeume(
+  settings: readonly VatFrequencySetting[],
+  start: VatPeriod,
+  bis: VatPeriod,
+  kleinunternehmerAm: (letzterMonat: VatPeriod) => boolean = () => false,
+): VatPeriod[] {
+  const periods: VatPeriod[] = [];
+  // Monat für Monat; ein Zeitraum kommt mit seinem letzten Monat dazu
+  for (let monat = start; periodNumber(monat) < periodNumber(bis); monat = nextMonth(monat)) {
+    const period = filingPeriodOfMonth(monat, frequencyAt(settings, monat));
+    if (period && lastMonthOfPeriod(period).month === monat.month && zeitraumZaehlt(settings, start, period, kleinunternehmerAm(monat))) periods.push(period);
+  }
+  return periods;
+}
+
+/**
+ * Der Zeitraum, den /umsatzsteuer öffnet: der älteste abgelaufene, der weder gesendet noch vermerkt ist, ab dem ersten
+ * Buchungsmonat wie bei den Fristen (#2103, vorher ab der ersten Abgabe in Haben, #1102), ohne festes Fenster: Ein
+ * Rückstand verjährt nicht nach einem Jahr (§ 18 Abs. 1 UStG). null, wenn alle abgelaufenen abgegeben sind. Nie der
+ * laufende Zeitraum, denn eine Voranmeldung ist erst nach Ablauf abzugeben (§ 18 Abs. 1 UStG).
+ */
+export function openFilingPeriod(
+  settings: readonly VatFrequencySetting[],
+  today: VatPeriod,
+  abgegeben: readonly VatPeriod[],
+  start: VatPeriod,
+  kleinunternehmerAm: (letzterMonat: VatPeriod) => boolean = () => false,
+): VatPeriod | null {
+  const erledigt = new Set(abgegeben.map(periodNumber));
+  return zaehlendeZeitraeume(settings, start, today, kleinunternehmerAm).find((p) => !erledigt.has(periodNumber(p))) ?? null;
+}
+
 /** Die Zeiträume der letzten `months` Monate bis einschließlich `today`, neueste zuerst; befreite Monate fehlen */
 export function recentFilingPeriods(settings: readonly VatFrequencySetting[], today: VatPeriod, months = 13): VatPeriod[] {
   const periods: VatPeriod[] = [];

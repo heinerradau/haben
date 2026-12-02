@@ -3,12 +3,15 @@ import { getRequestHeaders } from "@tanstack/react-start/server";
 import { count } from "drizzle-orm";
 import { db, schema } from "../db/index.ts";
 import { listCustomPages } from "../modules/eigene-seiten/index.ts";
+import { firmaInNavigation, navMark } from "../../lib/navigation.ts";
 import { hasEmployees } from "../modules/lohn/index.ts";
-import { loadCompany } from "../modules/stammdaten/index.ts";
-import { env } from "../env.ts";
+import { type Company, loadCompany, loadEinrichtung, logoInfo } from "../modules/stammdaten/index.ts";
+import { fragenFehlen, type OffeneFrage } from "../../lib/einrichtung.ts";
+import { betreiberAngaben, env } from "../env.ts";
+import { andereFirmen } from "../../lib/firmen.ts";
 import { oidcPublicConfig } from "../oidc.ts";
 import { ssoInitialized } from "../sso-callback.ts";
-import { ssoOnly } from "../sso-policy.ts";
+import { ssoOnly, ssoSitzungAbgelaufen } from "../sso-policy.ts";
 import { sessionUser } from "../rollen.ts";
 
 /** Eingerichtet heißt im Standardmodus: es gibt ein Konto. Im SSO-Modus: ein Inhaber hat sich für diesen Issuer angemeldet. */
@@ -18,18 +21,58 @@ async function initialized(): Promise<boolean> {
   return (row?.n ?? 0) > 0;
 }
 
+function einrichtungFuerNavigation(
+  company: Company | null,
+  einrichtung: Awaited<ReturnType<typeof loadEinrichtung>>,
+): { ausgeblendet: string[]; einrichtung: { fehlt: boolean; offen: OffeneFrage[] } | null } {
+  if (!company) return { ausgeblendet: [], einrichtung: null };
+  const fehlt = fragenFehlen({
+    eingerichtet: einrichtung?.fragenAt != null,
+    firmendatenGespeichert: company.companySavedAt !== null,
+    firmenname: company.name,
+  });
+  return { ausgeblendet: einrichtung?.ausgeblendeteBereiche ?? [], einrichtung: { fehlt, offen: einrichtung?.offen ?? [] } };
+}
+
 /** Öffentlich: Betriebsart, ob Haben schon eingerichtet ist und ob jemand angemeldet ist. */
 export const getAuthState = createServerFn({ method: "GET" }).handler(async () => {
-  const user = await sessionUser(getRequestHeaders());
+  const headers = getRequestHeaders();
+  const [user, init] = await Promise.all([sessionUser(headers), initialized()]);
+  const inhaber = user?.role === "inhaber";
+  const [company, eigeneSeiten, hatMitarbeiter, einrichtung] = user
+    ? await Promise.all([
+        loadCompany(),
+        inhaber ? listCustomPages() : Promise.resolve([]),
+        inhaber ? hasEmployees() : Promise.resolve(false),
+        inhaber ? loadEinrichtung() : Promise.resolve(null),
+      ])
+    : [null, [], false, null];
+  const logo = company?.navLogo ? await logoInfo() : null;
   return {
     oidc: oidcPublicConfig(),
-    initialized: await initialized(),
-    user: user ? { name: user.name, email: user.email, role: user.role } : null,
+    // Öffentlich, auch vor der Anmeldung: nur die vier Angaben des Betreibers (#949), `null` ohne HABEN_BETREIBER_*
+    betreiber: betreiberAngaben(),
+    initialized: init,
+    user: user ? { name: user.name, email: user.email, role: user.role, nurPasskey: user.nurPasskey, mitPasskey: user.mitPasskey } : null,
+    // Frist abgelaufen (#2048): die App führt dann zur Anmeldung, die von selbst startet und auf dieselbe Seite zurückkehrt
+    sitzungAbgelaufen: ssoSitzungAbgelaufen(headers, user !== null),
     // Für die Navigation: eine GmbH oder UG hat keine Pauschalen; erst nach der Anmeldung
-    rechtsform: user ? (await loadCompany()).rechtsform : null,
+    rechtsform: company?.rechtsform ?? null,
+    // Nummern der Konten vor den Kategorien (#1438)
+    kontenrahmen: company?.kontenrahmen ?? null,
+    // Mehrere Firmen (#504): in welcher Instanz man gerade arbeitet, für alle Rollen dieser Instanz
+    firma: company ? firmaInNavigation(company.name) : null,
+    // Zeichen der Firma (#504), getrennt von der Beleggestaltung; das Logo nur auf ausdrückliche Wahl
+    zeichen: company ? navMark({ color: company.navColor, logo: company.navLogo }, logo?.sha256 ?? null) : null,
     // Eigene Seiten (#199) als Menüeinträge des Inhabers, ebenfalls erst nach der Anmeldung
-    eigeneSeiten: user?.role === "inhaber" ? (await listCustomPages()).map(({ id, name }) => ({ id, name })) : [],
+    eigeneSeiten: eigeneSeiten.map(({ id, name, url, openInNewTab }) => ({ id, name, url, openInNewTab })),
     // Menüpunkt SV-Meldeportal erst mit dem ersten Mitarbeiter; die Steuerberatung hat ihre eigene Navigation
-    hatMitarbeiter: user?.role === "inhaber" ? await hasEmployees() : false,
+    hatMitarbeiter,
+    // Bereiche ohne Menüpunkt und Erinnerung an die Fragen zur Einrichtung (#266); die Steuerberatung hat ihre eigene Navigation
+    ...einrichtungFuerNavigation(inhaber ? company : null, einrichtung),
+    // Firma wechseln (#504): die Instanzen der anderen Firmen, nur für den Inhaber
+    firmen: user ? andereFirmen(env().HABEN_FIRMEN, env().BETTER_AUTH_URL, user.role) : [],
+    // Mit Firmenportal (#504, Stufe 2) führt „Zum Firmenportal“ dorthin, ebenfalls nur für den Inhaber
+    firmenportal: inhaber ? (env().HABEN_FIRMENPORTAL_URL ?? null) : null,
   };
 });

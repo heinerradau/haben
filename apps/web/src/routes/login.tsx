@@ -1,11 +1,16 @@
 import { PASSKEY_ERROR_CODES } from "@better-auth/passkey/client";
 import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
+import { TwoFactorChallenge } from "../components/TwoFactorChallenge.tsx";
 import { SsoSignIn } from "../components/SsoSignIn.tsx";
 import { authClient } from "../lib/auth-client.ts";
 import { errorMessage } from "../lib/format.ts";
 import { getAuthState } from "../server/functions/setup.ts";
+import { AuthKarte } from "../components/AuthKarte.tsx";
+import { BetreiberAngaben } from "../components/BetreiberAngaben.tsx";
 import { Field } from "../components/Field.tsx";
+import { emailFehler, useSubmitCheck } from "../lib/use-submit-check.ts";
+import { weiterNachAnmeldung } from "../lib/weiter.ts";
 
 export const Route = createFileRoute("/login")({
   beforeLoad: async ({ location }) => {
@@ -13,7 +18,8 @@ export const Route = createFileRoute("/login")({
     // Den Hinweis eines abgewiesenen SSO-Callbacks (?sso=…) mitnehmen
     if (!state.initialized) throw redirect({ href: `/setup${location.searchStr}` });
     if (state.user) throw redirect({ to: "/" });
-    return { oidc: state.oidc };
+    // Nach „Nur mit Passkey anmelden“ (#2280) führt NurPasskey hierher; schon beim Server, damit nichts nachrückt
+    return { oidc: state.oidc, betreiber: state.betreiber, nurPasskeyHinweis: new URLSearchParams(location.searchStr).get("hinweis") === "nur-passkey" };
   },
   head: () => ({ meta: [{ title: "Anmelden · Haben" }] }),
   component: LoginPage,
@@ -21,10 +27,21 @@ export const Route = createFileRoute("/login")({
 
 function LoginPage() {
   const router = useRouter();
-  const { oidc } = Route.useRouteContext();
+  const { oidc, betreiber, nurPasskeyHinweis } = Route.useRouteContext();
   const [error, setError] = useState<string | null>(null);
+  const [challenge, setChallenge] = useState(false);
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const {
+    form,
+    error: fieldError,
+    check,
+  } = useSubmitCheck({
+    email: email.trim() === "" ? "Gib deine E-Mail-Adresse ein." : emailFehler(email),
+    password: password === "" ? "Gib dein Passwort ein." : null,
+  });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Autofill nur einmal beim Öffnen des Formulars anbieten
   useEffect(() => {
@@ -43,9 +60,19 @@ function LoginPage() {
     }
   }, [showPassword]);
 
-  async function onResult(result: { error?: { message?: string } | null } | undefined) {
+  async function onResult(result: { data?: unknown; error?: { message?: string } | null } | undefined) {
     if (result?.error) setError(result.error.message ?? "Anmeldung fehlgeschlagen.");
-    else await router.navigate({ to: "/" });
+    else if (result?.data && typeof result.data === "object" && "twoFactorRedirect" in result.data && result.data.twoFactorRedirect) {
+      setPassword("");
+      setShowPassword(false);
+      setError(null);
+      setChallenge(true);
+    } else {
+      // Zurück zur Zustimmungsseite eines KI-Assistenten, roh und mit vollem Laden, damit state unverändert bleibt
+      const weiter = weiterNachAnmeldung(window.location.search);
+      if (weiter) window.location.assign(weiter);
+      else await router.navigate({ to: "/" });
+    }
   }
 
   async function withPasskey() {
@@ -62,11 +89,11 @@ function LoginPage() {
 
   async function withPassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    if (!check()) return;
     setBusy(true);
     setError(null);
     try {
-      await onResult(await authClient.signIn.email({ email: String(form.get("email")), password: String(form.get("password")) }));
+      await onResult(await authClient.signIn.email({ email: email.trim(), password }));
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -75,47 +102,98 @@ function LoginPage() {
   }
 
   return (
-    <main className="auth-page">
-      <div className="card auth-card">
-        <div className="brand" style={{ color: "var(--ink)", padding: 0 }}>
-          <span className="brand-mark">H</span>Haben
-        </div>
-        <h1 style={{ fontSize: 24 }}>Anmelden</h1>
-        {oidc.only ? (
-          <>
-            <p className="muted" style={{ margin: 0 }}>
-              Haben nutzt ausschließlich {oidc.name}. Deine Berechtigung wird bei jeder Anmeldung und spätestens nach 15 Minuten neu bestätigt.
-            </p>
-            <SsoSignIn name={oidc.name} />
-          </>
-        ) : (
-          <>
-            <button type="button" className="btn btn-primary" onClick={withPasskey} disabled={busy}>
-              Mit Passkey anmelden
-            </button>
-            {showPassword ? (
-              <form className="stack" onSubmit={withPassword}>
-                <Field label="E-Mail">
-                  {(control) => <input {...control} name="email" type="email" required autoComplete="username webauthn" autoFocus />}
-                </Field>
-                <Field label="Passwort">{(control) => <input {...control} name="password" type="password" required autoComplete="current-password" />}</Field>
-                <button type="submit" className="btn" disabled={busy}>
-                  Mit Passwort anmelden
-                </button>
-              </form>
-            ) : (
-              <button type="button" className="btn" onClick={() => setShowPassword(true)}>
-                Passwort verwenden
-              </button>
-            )}
-          </>
-        )}
-        {error && (
-          <p className="field-error" role="alert">
-            {error}
+    <AuthKarte titel={challenge ? "Anmeldung bestätigen" : "Anmelden"}>
+      {challenge ? (
+        <TwoFactorChallenge
+          onSuccess={() => onResult(undefined)}
+          onBack={() => {
+            setChallenge(false);
+            setError(null);
+          }}
+        />
+      ) : oidc.only ? (
+        <>
+          <p className="muted">
+            Haben nutzt ausschließlich {oidc.name}. Deine Berechtigung wird bei jeder Anmeldung und spätestens nach 15 Minuten neu bestätigt.
           </p>
+          <SsoSignIn name={oidc.name} weiter autoStart />
+        </>
+      ) : (
+        <>
+          {nurPasskeyHinweis && (
+            <div className="banner banner-info" role="status">
+              Die Anmeldung mit Passwort ist für deinen Zugang abgeschaltet, du bist überall abgemeldet. Melde dich mit einem Passkey wieder an.
+            </div>
+          )}
+          <button type="button" className="btn btn-primary" onClick={withPasskey} disabled={busy}>
+            Mit Passkey anmelden
+          </button>
+          {showPassword ? (
+            <form ref={form} className="stack" onSubmit={withPassword} noValidate>
+              <Credentials email={email} password={password} setEmail={setEmail} setPassword={setPassword} error={fieldError} />
+              <button type="submit" className="btn" disabled={busy}>
+                Mit Passwort anmelden
+              </button>
+            </form>
+          ) : (
+            <button type="button" className="btn" onClick={() => setShowPassword(true)}>
+              Passwort verwenden
+            </button>
+          )}
+        </>
+      )}
+      {error && (
+        <p className="field-error" role="alert">
+          {error}
+        </p>
+      )}
+      <BetreiberAngaben betreiber={betreiber} ort="anmeldung" />
+    </AuthKarte>
+  );
+}
+
+function Credentials({
+  email,
+  password,
+  setEmail,
+  setPassword,
+  error,
+}: {
+  email: string;
+  password: string;
+  setEmail: (value: string) => void;
+  setPassword: (value: string) => void;
+  error: (name: "email" | "password") => string | undefined;
+}) {
+  return (
+    <>
+      <Field label="E-Mail" error={error("email")}>
+        {(control) => (
+          <input
+            {...control}
+            name="email"
+            type="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            required
+            autoComplete="username webauthn"
+            autoFocus
+          />
         )}
-      </div>
-    </main>
+      </Field>
+      <Field label="Passwort" error={error("password")}>
+        {(control) => (
+          <input
+            {...control}
+            name="password"
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+            autoComplete="current-password"
+          />
+        )}
+      </Field>
+    </>
   );
 }

@@ -1,9 +1,11 @@
+import { addDays } from "@haben/core";
 import type { ElsterClient } from "@haben/elster";
 import { unzipSync } from "fflate";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { EricGeprueftClient } from "../../test-eric.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 /*
  * Voranmeldung als offener Posten (Roadmap Platz 5): Abgabe außerhalb von Haben vermerken, Zahllast bzw. Erstattung
@@ -40,8 +42,8 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung als offener Posten (Postgres)", 
   let vermerk: typeof import("./vermerk.ts");
   let zahlung: typeof import("./zahlung.ts");
   let dauerfrist: typeof import("./dauerfrist.ts");
-  let bank: typeof import("../bank/bank.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let bank: typeof import("../bank/index.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let documents: typeof import("../belege/documents.ts");
   let fristen: typeof import("../finanzamt/fristen.ts");
@@ -58,8 +60,8 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung als offener Posten (Postgres)", 
     vermerk = await import("./vermerk.ts");
     zahlung = await import("./zahlung.ts");
     dauerfrist = await import("./dauerfrist.ts");
-    bank = await import("../bank/bank.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    bank = await import("../bank/index.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
     documents = await import("../belege/documents.ts");
     fristen = await import("../finanzamt/fristen.ts");
@@ -106,7 +108,7 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung als offener Posten (Postgres)", 
       note: "",
       lines: [{ description: "Leistung", quantity: 1000, unit: "Psch." as const, unitPrice: net, taxRate: 1900 }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
   async function beleg(date: string, net: number, tax: number) {
@@ -321,29 +323,34 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung als offener Posten (Postgres)", 
     const draft = await vat.saveDraft(actor, oktober, { mode: "manuell", kz81: 100_000, kz86: 0, kz66: 0, reason: "Werte laut Steuerberatung" });
     const first = await vat.submitReturn(actor, draft.id, liveClient(), { kind: "send", pin: "1", herstellerId: "12345" });
     expect(first.ok).toBe(true);
-    // Über ERiC gesendet: ebenso ein Posten, fällig am 10.11. (oder am Tag der Übermittlung, wenn der später liegt)
+    // Über ERiC gesendet: ebenso ein Posten, fällig am 10.11. (oder am Tag der Übermittlung, wenn der später liegt). Gesendet
+    // wird mit der echten Uhr: Davor läge die Anmeldung vor dem Stichtag vat_items_since (Migration) und wäre Altbestand
     const sentDay = (await sql`select to_char(sent_at at time zone 'Europe/Berlin', 'YYYY-MM-DD') as d from vat_returns where id = ${draft.id}`)[0]!
       .d as string;
     const faellig = sentDay > "2026-11-10" ? sentDay : "2026-11-10";
     expect((await zahlung.ustvaPosten()).posten).toEqual([expect.objectContaining({ vatReturnId: draft.id, betrag: 19_000, faellig })]);
 
+    // Die Berichtigungen an den Tagen danach: So bleibt die Reihenfolge der Posten (nach Fälligkeit) gleich, an welchem Tag
+    // der Test auch läuft
+    const berichtigtAm = addDays(faellig, 1);
+    const zweiteAm = addDays(faellig, 2);
     const correction = await vat.createCorrection(actor, oktober);
     await vat.saveDraft(actor, oktober, { mode: "manuell", kz81: 150_000, kz86: 0, kz66: 0, reason: "Rechnung nachträglich gefunden" });
-    await vermerk.vermerkeAbgabe(actor, correction.id, abgabe(28_500, { filedOn: "2026-12-01", transferTicket: "etBERICHTIGUNG1" }), "2026-12-01");
+    await vermerk.vermerkeAbgabe(actor, correction.id, abgabe(28_500, { filedOn: berichtigtAm, transferTicket: "etBERICHTIGUNG1" }), berichtigtAm);
     const posten = (await zahlung.ustvaPosten()).posten;
     expect(posten.map((p) => [p.vatReturnId, p.betrag, p.berichtigt, p.faellig])).toEqual([
       [draft.id, 19_000, false, faellig],
-      [correction.id, 9_500, true, "2026-12-01"],
+      [correction.id, 9_500, true, berichtigtAm],
     ]);
     // Dasselbe Transferticket ein zweites Mal: abgelehnt
     const second = await vat.createCorrection(actor, oktober);
-    await expect(vermerk.vermerkeAbgabe(actor, second.id, abgabe(28_500, { transferTicket: "etBERICHTIGUNG1" }), "2026-12-02")).rejects.toThrow(
+    await expect(vermerk.vermerkeAbgabe(actor, second.id, abgabe(28_500, { filedOn: zweiteAm, transferTicket: "etBERICHTIGUNG1" }), zweiteAm)).rejects.toThrow(
       /schon bei der Voranmeldung 2026-10/,
     );
 
     // Zweite Berichtigung nach unten, bevor etwas gezahlt ist: offen bleibt nur der neue Betrag
     await vat.saveDraft(actor, oktober, { mode: "manuell", kz81: 50_000, kz86: 0, kz66: 0, reason: "Rechnung doch im November" });
-    await vermerk.vermerkeAbgabe(actor, second.id, abgabe(9_500, { filedOn: "2026-12-02", transferTicket: "etBERICHTIGUNG2" }), "2026-12-02");
+    await vermerk.vermerkeAbgabe(actor, second.id, abgabe(9_500, { filedOn: zweiteAm, transferTicket: "etBERICHTIGUNG2" }), zweiteAm);
     const stand = (await zahlung.ustvaPosten()).posten;
     expect(stand.reduce((s, p) => s + p.offen, 0)).toBe(9_500);
     expect(stand.find((p) => p.vatReturnId === second.id)).toMatchObject({ betrag: -19_000, offen: 0 });
@@ -473,5 +480,20 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung als offener Posten (Postgres)", 
     expect(name).toMatch(/2026-11-09_vermerk_.*_protokoll\.pdf$/);
     expect(new TextDecoder().decode(files[name!])).toContain("Übermittlungsprotokoll Oktober");
     expect(new TextDecoder().decode(files["umsatzsteuer/2026-10/übermittlungen.csv"])).toContain("Abgabe vermerkt");
+  }, 60_000);
+
+  it("abgegeben sind gesendete und vermerkte Zeiträume, je einmal; ein Entwurf nicht (#1102)", async () => {
+    const zeitraum = await import("./zeitraum.ts");
+    await firma("SKR03", "ist");
+    await vat.saveDraft(actor, { year: 2026, month: 9 }, { mode: "manuell", kz81: 10_000, kz86: 0, kz66: 0, reason: "Werte laut Steuerberatung" });
+    const oktoberEntwurf = await vat.saveDraft(actor, oktober, { mode: "manuell", kz81: 650_000, kz86: 0, kz66: 45, reason: "Werte laut Steuerberatung" });
+    await vermerk.vermerkeAbgabe(actor, oktoberEntwurf.id, abgabe(123_455), "2026-11-09");
+    const november = { year: 2026, month: 11 };
+    const novemberEntwurf = await vat.saveDraft(actor, november, { mode: "manuell", kz81: 100_000, kz86: 0, kz66: 0, reason: "Werte laut Steuerberatung" });
+    expect((await vat.submitReturn(actor, novemberEntwurf.id, liveClient(), { kind: "send", pin: "1", herstellerId: "12345" })).ok).toBe(true);
+    // Eine offene Berichtigung ändert nichts daran, dass der November abgegeben ist
+    await vat.createCorrection(actor, november);
+    const abgegeben = await zeitraum.abgegebeneZeitraeume();
+    expect(abgegeben.sort((a, b) => a.month - b.month)).toEqual([oktober, november]);
   }, 60_000);
 });

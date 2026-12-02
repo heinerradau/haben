@@ -54,11 +54,55 @@ describe("withDedupHashes", () => {
     expect(bekannt.has(andere[4]!.dedupHash)).toBe(false);
   });
 
+  it("erkennt dieselben C24-Umsätze in überlappenden Exporten", () => {
+    const text = new TextDecoder().decode(fixture("c24.csv"));
+    const [kopf, ...zeilen] = text.split("\n");
+    // Zweiter Export: die drei jüngsten Umsätze fehlen, ein älterer ist dazugekommen
+    const neuer = `Überweisung,30.09.2026,,"500,00 €",Rheinpixel GmbH,DE89370400440532013000,COBADEFFXXX,RE-2026-020,,1234567890,Geschäft,Einkommen,Selbstständige Einkünfte`;
+    const zweiter = new TextEncoder().encode([kopf, ...zeilen.slice(3), neuer].join("\n"));
+    const erste = withDedupHashes(parseStatement(fixture("c24.csv")).transactions);
+    const andere = withDedupHashes(parseStatement(zweiter).transactions);
+    const bekannt = new Set(erste.map((t) => t.dedupHash));
+    expect(andere.filter((t) => bekannt.has(t.dedupHash)).map((t) => t.index)).toEqual([0, 1, 2, 3]);
+    expect(bekannt.has(andere[4]!.dedupHash)).toBe(false);
+  });
+
+  it("erkennt dieselben Deutsche-Bank-Gruppe-Umsätze in überlappenden Exporten", () => {
+    const text = new TextDecoder().decode(fixture("deutsche-bank-group.csv"));
+    const zeilen = text.trimEnd().split("\n");
+    const [kopf, daten, fuss] = [zeilen.slice(0, 8), zeilen.slice(8, -1), zeilen.at(-1)!];
+    // Zweiter Export: der jüngste Umsatz (Entgelt 30.09.) fehlt, ein neuer ist dazugekommen
+    const neuer = `29.9.2026;29.9.2026;SEPA Überweisung;Beispiel AG;Rechnung 2026-020;DE02120300000000202051;BYLADEM1001;2026-020;;;;250;;;;;250;EUR`;
+    const zweiter = new TextEncoder().encode([...kopf, ...daten.slice(0, -1), neuer, fuss].join("\n"));
+    const erste = withDedupHashes(parseStatement(fixture("deutsche-bank-group.csv")).transactions);
+    const andere = withDedupHashes(parseStatement(zweiter).transactions);
+    const bekannt = new Set(erste.map((t) => t.dedupHash));
+    expect(andere.filter((t) => bekannt.has(t.dedupHash)).map((t) => t.index)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(bekannt.has(andere[6]!.dedupHash)).toBe(false);
+  });
+
   it("erkennt dieselben Umsätze in CSV und CAMT der gleichen Bank", () => {
     const camt = withDedupHashes(parseStatement(fixture("camt053-001-02.xml")).transactions);
     const altHashes = new Set(alt.map((t) => t.dedupHash));
     // Die Steuerlastschrift ist im CAMT einen Tag früher gebucht und gilt daher als neuer Umsatz
     expect(camt.filter((t) => altHashes.has(t.dedupHash)).map((t) => t.index)).toEqual([0, 1, 3]);
+  });
+
+  it("erkennt dieselben ING-Umsätze im gefilterten Export und in beiden Sortierungen", () => {
+    const voll = withDedupHashes(parseStatement(fixture("ing.csv")).transactions);
+    const zeilen = new TextDecoder("windows-1252").decode(fixture("ing.csv")).split("\r\n");
+    const kopf = zeilen.findIndex((z) => z.startsWith("Buchung;"));
+    const umsaetze = zeilen.slice(kopf + 1).filter((z) => z !== "");
+    // Suchergebnis mit nur dem Zahlungseingang von Nordwerk, später kommt der volle Export
+    const einer = [...zeilen.slice(0, kopf + 1), umsaetze[3]!]
+      .join("\r\n")
+      .replace("Sortierung;Datum absteigend", "Filter;Nordwerk;Sortierung;Datum absteigend");
+    const bekannt = new Set(withDedupHashes(parseStatement(new TextEncoder().encode(einer)).transactions).map((t) => t.dedupHash));
+    expect(voll.filter((t) => bekannt.has(t.dedupHash)).map((t) => t.index)).toEqual([3]);
+    // Aufsteigend sortiert: dieselben Hashes
+    const aufsteigend = [...zeilen.slice(0, kopf + 1), ...[...umsaetze].reverse()].join("\r\n");
+    const auf = withDedupHashes(parseStatement(new TextEncoder().encode(aufsteigend)).transactions);
+    expect(new Set(auf.map((t) => t.dedupHash))).toEqual(new Set(voll.map((t) => t.dedupHash)));
   });
 });
 
@@ -90,7 +134,7 @@ describe("checkBalanceContinuity", () => {
     const neu = parseStatement(fixture("dkb-neu.csv"));
     const r = checkBalanceContinuity(alt, neu);
     expect(r.ok).toBe(true);
-    expect(r.message).toMatch(/überschneidet/);
+    expect(r.hinweis).toMatch(/überschneidet/);
   });
 
   it("CAMT-Folgeauszug schließt an", () => {

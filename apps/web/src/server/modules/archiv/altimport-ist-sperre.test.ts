@@ -7,12 +7,12 @@ import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
  * Jahres, auch 2026, obwohl ab dem Wechsel zu Lexware Office dort jeder Zahlungseingang einem Beleg zugeordnet ist.
  */
 describe.skipIf(!testDatabaseUrl)("Ist-Sperre durch Altbelege ohne Zahlungsangabe (Postgres)", () => {
-  let lexoffice: typeof import("./lexoffice.ts");
+  let lexoffice: typeof import("./index.ts");
   let sql: postgres.Sql;
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    lexoffice = await import("./lexoffice.ts");
+    lexoffice = await import("./index.ts");
   }, 30_000);
 
   afterAll(async () => {

@@ -1,24 +1,10 @@
-import {
-  ASSET_KINDS,
-  ASSET_METHODS,
-  CAR_DRIVES,
-  formatDecimal,
-  formatEuro,
-  parseEuro,
-  privateUseMonth,
-  suggestedPrivateUseRate,
-  type AssetKind,
-  type AssetMethod,
-  type CarDrive,
-  type CarPrivateUse,
-  type PrivateUseRate,
-  usesUsefulLife,
-  allowsMemoValue,
-} from "@haben/core";
+import { ASSET_KINDS, type AssetKind, type AssetMethod, type AssetWithdrawal, type CarPrivateUse } from "@haben/core";
 import { useState, type FormEvent } from "react";
-import { parseUsefulLifeMonths } from "../lib/format.ts";
-import { AssetMethodOptions, parseRatePercent, ratePercentText } from "./AssetMethodOptions.tsx";
+import { useFokusNachSperre } from "../lib/use-fokus-nach-sperre.ts";
+import { useSubmitCheck } from "../lib/use-submit-check.ts";
 import { Field } from "./Field.tsx";
+import { AssetBasics, AssetDepreciation, AssetDisposal, AssetPrivateUse } from "./AssetFormTeile.tsx";
+import { type AssetState, assetState, readAsset } from "./asset-form-lesen.ts";
 
 export interface AssetFormValues {
   name: string;
@@ -34,16 +20,27 @@ export interface AssetFormValues {
   openingDate: string;
   openingBookValue: number;
   disposalDate: string | null;
+  disposalWithdrawal: AssetWithdrawal | null;
   privateUse: CarPrivateUse | null;
   note: string;
 }
 
-const RATE_LABELS: Record<PrivateUseRate, string> = { 100: "1 %", 50: "0,5 %", 25: "0,25 %" };
+/**
+ * Felder nach der Wahl der Art: Methode und Nutzungsdauer laut AfA-Tabelle. Ohne Vorschlag (sonstige Ausstattung,
+ * sonstige Transportmittel) bleibt keine Nutzungsdauer der vorigen Art stehen, etwa die sechs Jahre für Pkw; sie kommt
+ * aus der AfA-Tabelle des einzelnen Wirtschaftsguts (#312)
+ */
+export function kindPatch(kind: AssetKind): Partial<AssetState> {
+  const suggested = ASSET_KINDS[kind];
+  const years = suggested.method === "linear" ? { years: suggested.usefulLifeYears ? String(suggested.usefulLifeYears) : "" } : {};
+  return { kind, method: suggested.method, ...years };
+}
 
 /**
  * Formular für eine Anlage. `locked` sperrt die Berechnungsgrundlagen (gebucht oder aus einem Beleg),
  * `lifeEditable` erlaubt trotzdem Nutzungsdauer, Abschreibung und ihre Angaben (Beleg-Anlage vor der ersten AfA),
- * `switchEditable` den Wechsel von der degressiven zur linearen AfA (auch nach der ersten Buchung).
+ * `switchEditable` den Wechsel von der degressiven zur linearen AfA (auch nach der ersten Buchung), `disposalLocked` sperrt den
+ * Abgang (AfA des Abgangsjahres gebucht).
  */
 export function AssetForm({
   initial,
@@ -53,6 +50,8 @@ export function AssetForm({
   privateUseLocked,
   privateUseAvailable,
   elektroOffered,
+  disposalLocked = false,
+  inputVatDefault = false,
   showOpening,
   submitLabel,
   busy,
@@ -68,319 +67,69 @@ export function AssetForm({
   privateUseAvailable: boolean;
   /** AfA nach § 7 Abs. 2a EStG nur im Einzelunternehmen (elektroAvailable in @haben/core) */
   elektroOffered: boolean;
+  disposalLocked?: boolean;
+  /** Vorbelegung „Beim Kauf Vorsteuer gezogen“ einer Entnahme: der Anschaffungsbeleg hat Vorsteuer abgezogen */
+  inputVatDefault?: boolean;
   showOpening: boolean;
   submitLabel: string;
   busy: boolean;
   onSubmit: (values: AssetFormValues) => void;
 }) {
-  const [name, setName] = useState(initial.name);
-  const [kind, setKind] = useState<AssetKind>(initial.kind);
-  const [method, setMethod] = useState<AssetMethod>(initial.method);
-  const [acquisitionDate, setAcquisitionDate] = useState(initial.acquisitionDate);
-  const [cost, setCost] = useState(initial.cost ? formatDecimal(initial.cost) : "");
-  const [years, setYears] = useState(initial.usefulLifeMonths ? String(initial.usefulLifeMonths / 12) : "");
-  const [rateText, setRateText] = useState(ratePercentText(initial.degressiveRate));
-  const [linearFrom, setLinearFrom] = useState(initial.linearFromYear ? String(initial.linearFromYear) : "");
-  const [memoValue, setMemoValue] = useState(initial.memoValue);
-  const [openingDate, setOpeningDate] = useState(initial.openingDate);
-  const [openingBookValue, setOpeningBookValue] = useState(initial.openingDate ? formatDecimal(initial.openingBookValue) : "");
-  const [disposalDate, setDisposalDate] = useState(initial.disposalDate ?? "");
-  const [note, setNote] = useState(initial.note);
-  const [privateUsed, setPrivateUsed] = useState(initial.privateUse !== null);
-  const [listPrice, setListPrice] = useState(initial.privateUse ? formatDecimal(initial.privateUse.listPrice) : "");
-  const [drive, setDrive] = useState<CarDrive>(initial.privateUse?.drive ?? "elektro");
-  const [rate, setRate] = useState<PrivateUseRate>(initial.privateUse?.rate ?? 25);
-  const [rateTouched, setRateTouched] = useState(initial.privateUse !== null);
-  const [vat, setVat] = useState(initial.privateUse?.vat ?? true);
+  const [v, setV] = useState<AssetState>(() => assetState(initial, inputVatDefault));
+  const set = (patch: Partial<AssetState>) => setV((prev) => ({ ...prev, ...patch }));
+  const { lifeMonths, suggestion, effectiveRate, monthly, errors, values } = readAsset(v, showOpening);
+  const { form, error, check } = useSubmitCheck(errors);
+  // Nach einem Fehler beim Speichern steht der Fokus wieder im gesperrten Feld
+  useFokusNachSperre(busy);
 
-  const parsedCost = parseEuro(cost);
-  const parsedOpening = parseEuro(openingBookValue);
-  const lifeMonths = parseUsefulLifeMonths(years);
-  const lifeValid = !usesUsefulLife(method) || lifeMonths !== null;
-  const parsedRate = parseRatePercent(rateText);
-  const parsedLinearFrom = /^\d{4}$/.test(linearFrom.trim()) ? Number(linearFrom.trim()) : linearFrom.trim() ? Number.NaN : null;
-  const degressiveValid = method !== "degressiv" || (!Number.isNaN(parsedRate) && !Number.isNaN(parsedLinearFrom));
-  // Bei einer Beleg-Anlage vor der ersten AfA bleibt das Anlagekonto: nur Methoden ohne eigenes Konto
-  const methodLocked = locked && !lifeEditable;
-  const parsedListPrice = parseEuro(listPrice);
-  const privateUseValid = kind !== "kfz" || !privateUsed || (parsedListPrice !== null && parsedListPrice > 0);
-  // Satz folgt Antrieb, Listenpreis und Anschaffungsdatum, bis er von Hand gewählt wurde (ohne Datum: 1 %)
-  const suggestion = suggestedPrivateUseRate(drive, parsedListPrice ?? 0, acquisitionDate);
-  const effectiveRate = rateTouched ? rate : suggestion;
-  const privateUse: CarPrivateUse | null =
-    kind === "kfz" && privateUsed && parsedListPrice ? { listPrice: parsedListPrice, drive, rate: effectiveRate, vat } : null;
-  const monthly = privateUse ? privateUseMonth(privateUse) : null;
-  const valid =
-    privateUseValid &&
-    name.trim() !== "" &&
-    Boolean(acquisitionDate) &&
-    parsedCost !== null &&
-    parsedCost > 0 &&
-    lifeValid &&
-    degressiveValid &&
-    (!showOpening || (Boolean(openingDate) && parsedOpening !== null && parsedOpening >= 0));
-
-  function chooseKind(value: AssetKind) {
-    setKind(value);
-    // Vorschlag laut AfA-Tabelle
-    const suggestion = ASSET_KINDS[value];
-    setMethod(suggestion.method);
-    // Ohne Vorschlag (sonstige Ausstattung, sonstige Transportmittel) bleibt keine Nutzungsdauer der vorigen Art stehen,
-    // etwa die sechs Jahre für Pkw; sie kommt aus der AfA-Tabelle des einzelnen Wirtschaftsguts (#312)
-    if (suggestion.method === "linear") setYears(suggestion.usefulLifeYears ? String(suggestion.usefulLifeYears) : "");
+  function chooseKind(kind: AssetKind) {
+    set(kindPatch(kind));
   }
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!valid) return;
-    onSubmit({
-      name: name.trim(),
-      kind,
-      method,
-      acquisitionDate,
-      cost: parsedCost!,
-      usefulLifeMonths: usesUsefulLife(method) ? lifeMonths : null,
-      degressiveRate: method === "degressiv" ? parsedRate : null,
-      linearFromYear: method === "degressiv" ? parsedLinearFrom : null,
-      // Ein ausgeblendetes Häkchen (GWG, Sammelposten, Computer) geht nicht mit
-      memoValue: allowsMemoValue(method) && memoValue,
-      openingDate,
-      openingBookValue: parsedOpening ?? 0,
-      disposalDate: disposalDate || null,
-      privateUse,
-      note,
-    });
+    if (!check() || !values) return;
+    onSubmit(values);
   }
 
   return (
-    <form className="stack plain-sections" onSubmit={submit}>
-      <section className="form-section" aria-labelledby="asset-basics">
-        <h3 id="asset-basics">Anlage</h3>
-        <Field label="Bezeichnung">
-          {(control) => (
-            <input
-              {...control}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-              maxLength={200}
-              placeholder="z. B. VW Passat, Kennzeichen R-AB 123"
-            />
-          )}
-        </Field>
-        <div className="form-row cols-2">
-          <Field label="Art">
-            {(control) => (
-              <select {...control} value={kind} onChange={(e) => chooseKind(e.target.value as AssetKind)} disabled={locked}>
-                {Object.entries(ASSET_KINDS).map(([value, k]) => (
-                  <option key={value} value={value}>
-                    {k.label}
-                  </option>
-                ))}
-              </select>
-            )}
-          </Field>
-          <Field label="Anschaffungsdatum">
-            {(control) => (
-              <input {...control} type="date" value={acquisitionDate} onChange={(e) => setAcquisitionDate(e.target.value)} disabled={locked} required />
-            )}
-          </Field>
-        </div>
-        <Field label="Anschaffungskosten netto (€)">
-          {(control) => (
-            <input
-              {...control}
-              inputMode="decimal"
-              value={cost}
-              onChange={(e) => setCost(e.target.value)}
-              disabled={locked}
-              aria-invalid={parsedCost === null}
-            />
-          )}
-        </Field>
-      </section>
-
-      <section className="form-section" aria-labelledby="asset-depreciation">
-        <h3 id="asset-depreciation">Abschreibung</h3>
-        <div className="form-row cols-2">
-          <Field label="Abschreibung">
-            {(control) => (
-              <select {...control} value={method} onChange={(e) => setMethod(e.target.value as AssetMethod)} disabled={methodLocked}>
-                {Object.entries(ASSET_METHODS)
-                  .filter(([value]) => value === method || methodChoices(kind, locked, elektroOffered).includes(value as AssetMethod))
-                  .map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-              </select>
-            )}
-          </Field>
-          {usesUsefulLife(method) && (
-            <Field label="Nutzungsdauer in Jahren" describedBy="life-hint">
-              {(control) => (
-                <input
-                  {...control}
-                  inputMode="decimal"
-                  value={years}
-                  onChange={(e) => setYears(e.target.value)}
-                  disabled={locked && !lifeEditable}
-                  aria-invalid={!lifeValid}
-                />
-              )}
-            </Field>
-          )}
-        </div>
-        {usesUsefulLife(method) && (
-          <p id="life-hint" className="field-hint">
-            Laut AfA-Tabelle z. B. Pkw 6, Büromöbel 13 Jahre.
-          </p>
-        )}
-        <AssetMethodOptions
-          method={method}
-          acquisitionDate={acquisitionDate}
-          lifeMonths={lifeMonths}
-          rate={rateText}
-          onRate={setRateText}
-          linearFrom={linearFrom}
-          onLinearFrom={setLinearFrom}
-          memo={memoValue}
-          onMemo={setMemoValue}
-          locked={methodLocked}
+    <form ref={form} className="stack" onSubmit={submit} noValidate>
+      {/* Gesperrt, solange gespeichert wird: Danach baut die Seite das Formular mit dem neuen `updatedAt` im `key` neu auf,
+          und was man bis dahin tippt, ginge verloren (#1793) */}
+      <fieldset className="stack plain-sections fieldset-plain" disabled={busy}>
+        <AssetBasics v={v} set={set} chooseKind={chooseKind} locked={locked} error={error} />
+        <AssetDepreciation
+          v={v}
+          set={set}
+          error={error}
+          locked={locked}
+          lifeEditable={lifeEditable}
           switchEditable={switchEditable}
+          elektroOffered={elektroOffered}
+          showOpening={showOpening}
+          lifeMonths={lifeMonths}
         />
-        {showOpening && (
-          <>
-            <div className="form-row cols-2">
-              <Field label="Übernahmestichtag" describedBy="opening-hint">
-                {(control) => (
-                  <input {...control} type="date" value={openingDate} onChange={(e) => setOpeningDate(e.target.value)} disabled={locked} required />
-                )}
-              </Field>
-              <Field label="Restbuchwert zum Stichtag (€)" describedBy="opening-hint">
-                {(control) => (
-                  <input
-                    {...control}
-                    inputMode="decimal"
-                    value={openingBookValue}
-                    onChange={(e) => setOpeningBookValue(e.target.value)}
-                    disabled={locked}
-                    aria-invalid={parsedOpening === null}
-                  />
-                )}
-              </Field>
-            </div>
-            <p id="opening-hint" className="field-hint">
-              Aus dem Anlagenverzeichnis der bisherigen Buchhaltung, z. B. Buchwert zum 31.12. des Vorjahres und Stichtag 01.01. Haben schreibt ab dem Stichtag
-              über die restliche Nutzungsdauer ab.
-            </p>
-          </>
-        )}
-      </section>
+        {/* Entnahme wie Privatnutzung nur im Einzelunternehmen; in GmbH und UG wäre sie eine verdeckte Gewinnausschüttung */}
+        <AssetDisposal v={v} set={set} error={error} locked={disposalLocked} withdrawalAvailable={privateUseAvailable} />
 
-      <section className="form-section" aria-labelledby="asset-disposal">
-        <h3 id="asset-disposal">Abgang</h3>
-        <div className="form-row cols-2">
-          <Field label="Abgang (Verkauf, Entnahme, Verschrottung)" describedBy="disposal-hint">
-            {(control) => <input {...control} type="date" value={disposalDate} onChange={(e) => setDisposalDate(e.target.value)} />}
-          </Field>
+        <div className="form-grid">
+          {v.kind === "kfz" && privateUseAvailable && (
+            <AssetPrivateUse v={v} set={set} locked={privateUseLocked} suggestion={suggestion} effectiveRate={effectiveRate} monthly={monthly} error={error} />
+          )}
         </div>
-        <p id="disposal-hint" className="field-hint">
-          Bis zum Abgangsmonat wird abgeschrieben, der Rest geht als Restbuchwert in die Ausgaben. Einen Verkauf stellst du als Rechnung.
-        </p>
-      </section>
 
-      <div className="form-grid">
-        {kind === "kfz" && privateUseAvailable && (
-          <fieldset className="stack" style={{ gridColumn: "1 / -1", border: 0, padding: 0, margin: 0, gap: 12 }} disabled={privateUseLocked}>
-            <label className="checkbox">
-              <input type="checkbox" checked={privateUsed} onChange={(e) => setPrivateUsed(e.target.checked)} />
-              Auch privat genutzt (Listenpreismethode, ohne Fahrtenbuch)
-            </label>
-            {privateUsed && (
-              <div className="form-grid">
-                <Field
-                  label="Bruttolistenpreis (€)"
-                  hint="Inländischer Listenpreis bei Erstzulassung inklusive Sonderausstattung und Umsatzsteuer, nicht der Kaufpreis."
-                >
-                  {(control) => (
-                    <input
-                      {...control}
-                      inputMode="decimal"
-                      value={listPrice}
-                      onChange={(e) => setListPrice(e.target.value)}
-                      aria-invalid={parsedListPrice === null}
-                    />
-                  )}
-                </Field>
-                <Field label="Antrieb">
-                  {(control) => (
-                    <select {...control} value={drive} onChange={(e) => setDrive(e.target.value as CarDrive)}>
-                      {Object.entries(CAR_DRIVES).map(([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </Field>
-                <Field label="Satz je Monat">
-                  {(control) => (
-                    <select
-                      {...control}
-                      value={effectiveRate}
-                      onChange={(e) => {
-                        setRate(Number(e.target.value) as PrivateUseRate);
-                        setRateTouched(true);
-                      }}
-                    >
-                      {([100, 50, 25] as const).map((r) => (
-                        <option key={r} value={r}>
-                          {RATE_LABELS[r]}
-                          {r === suggestion ? " (Vorschlag)" : ""}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </Field>
-                <label className="checkbox" style={{ alignSelf: "end" }}>
-                  <input type="checkbox" checked={vat} onChange={(e) => setVat(e.target.checked)} />
-                  Umsatzsteuer auf die Privatnutzung
-                </label>
-                {monthly && (
-                  <p className="small muted" style={{ gridColumn: "1 / -1", margin: 0 }}>
-                    Je Monat {formatEuro(monthly.withdrawal)} Entnahme
-                    {monthly.vat ? `, Umsatzsteuer ${formatEuro(monthly.vat)} auf ${formatEuro(monthly.vatBase)} (1 % des Listenpreises abzüglich 20 %)` : ""}.
-                    Die Umsatzsteuer kommt in die Voranmeldung, gebucht wird mit der AfA zum Jahresende. Ohne Vorsteuerabzug beim Kauf oder als Kleinunternehmer
-                    fällt keine Umsatzsteuer an.
-                  </p>
-                )}
-              </div>
-            )}
-          </fieldset>
-        )}
-      </div>
-
-      <section className="form-section" aria-labelledby="asset-note">
-        <h3 id="asset-note">Notiz</h3>
-        <Field label="Notiz" hideLabel>
-          {(control) => <textarea {...control} value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} />}
-        </Field>
-      </section>
+        <section className="form-section" aria-labelledby="asset-note">
+          <h3 id="asset-note">Notiz</h3>
+          <Field label="Notiz" hideLabel>
+            {(control) => <textarea {...control} value={v.note} onChange={(e) => set({ note: e.target.value })} maxLength={2000} />}
+          </Field>
+        </section>
+      </fieldset>
       <div className="actions">
-        <button type="submit" className="btn btn-primary" disabled={busy || !valid}>
+        <button type="submit" className="btn btn-primary" disabled={busy}>
           {submitLabel}
         </button>
       </div>
     </form>
   );
-}
-
-/**
- * Wählbare Methoden: Elektro nur bei Fahrzeugen im Einzelunternehmen; bei einer Beleg-Anlage (`fromDocument`) nur
- * Methoden auf dem Anlagekonto der Art, GWG und Sammelposten legt die Belegbuchung mit eigenem Konto fest.
- */
-function methodChoices(kind: AssetKind, fromDocument: boolean, elektroOffered: boolean): AssetMethod[] {
-  const all = Object.keys(ASSET_METHODS) as AssetMethod[];
-  return all.filter((m) => (m !== "elektro" || (kind === "kfz" && elektroOffered)) && (!fromDocument || (m !== "gwg" && m !== "sammelposten")));
 }

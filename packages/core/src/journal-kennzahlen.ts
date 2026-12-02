@@ -1,5 +1,6 @@
 import type { Cents } from "./money.ts";
 import { ACCOUNTS, type Kontenrahmen, type Versteuerung } from "./posting.ts";
+import { isLegacyLineOnNewInputTaxAccount } from "./legacy-input-tax-lines.ts";
 
 /*
  * Kennzahlen der Umsatzsteuer-Voranmeldung aus Konto und Steuerschlüssel der Journalzeilen (#542, Schritt 2). Heute
@@ -18,6 +19,8 @@ export const JOURNAL_KENNZAHLEN = [
   "kz86",
   "tax86",
   "kz21",
+  /** Steuerpflichtige Umsätze, für die der Leistungsempfänger die Steuer nach § 13b Abs. 5 UStG schuldet (Zeile 34) */
+  "kz60",
   "kz45",
   "kz48",
   "kz66",
@@ -34,6 +37,11 @@ export const JOURNAL_KENNZAHLEN = [
   "tax93",
   "kz61",
   "kz62",
+  /**
+   * Minderung der Bemessungsgrundlage, weil das Entgelt uneinbringlich ist (§ 17 Abs. 2 Nr. 1 Satz 1 UStG), zusätzlich zur
+   * Minderung von Kz 81 bzw. 86: der Forderungsausfall auf steuerpflichtige Umsätze (Anleitung zur UStVA 2026, Kz 50)
+   */
+  "kz50",
   /** Regulär besteuerte Umsätze zu 0 %: gebucht, aber in keiner Kennzahl gemeldet */
   "steuerfrei",
 ] as const;
@@ -64,7 +72,9 @@ const BEMESSUNG: Record<string, Ziel> = {
   USt19: { feld: "kz81", seite: "haben" },
   USt7: { feld: "kz86", seite: "haben" },
   RC: { feld: "kz21", seite: "haben" },
+  RC13bBau: { feld: "kz60", seite: "haben" },
   Drittland: { feld: "kz45", seite: "haben" },
+  NichtSteuerbar: { feld: "kz45", seite: "haben" },
   Steuerfrei: { feld: "kz48", seite: "haben" },
   IGL: { feld: "kz41", seite: "haben" },
   Ausfuhr: { feld: "kz43", seite: "haben" },
@@ -93,13 +103,28 @@ function steuerkonto(
     case a.vorsteuer[1900]:
     case a.vorsteuer[700]:
       return { steuer: "kz66", seite: "soll" };
+    case a.vorsteuer[1600]:
+    case a.vorsteuer[500]:
+    case a.vorsteuer.custom:
+      // Eine Umbuchung von vor #696 ohne den Schlüssel des Kontos bleibt, was sie war: kein Steuerkonto
+      return isLegacyLineOnNewInputTaxAccount(kontenrahmen, zeile) ? undefined : { steuer: "kz66", seite: "soll" };
+    // Zwischenkonto einer Gutschrift, die bereits Bezahltes erstattet: keine Kennzahl, auch wenn die Zeile einen
+    // Steuerschlüssel trägt. Kz 66 mindert erst die Umbuchung beim Ausgleich (#786).
+    case a.vorsteuerNochNichtAbziehbar:
+      return null;
+    // Umsatzsteuer nach § 13b, die erst mit Ablauf des Monats der Leistung bzw. der Zahlung entsteht (#2181): keine
+    // Kennzahl, Kz 46/47 zählt erst die Umbuchung auf ustRc
+    case a.ustRcNochNichtEntstanden:
+      return null;
     case a.vorsteuerRc:
       return { steuer: "kz67", seite: "soll" };
     case a.vorsteuerIge[1900]:
     case a.vorsteuerIge[700]:
       return { steuer: "kz61", seite: "soll" };
+    // Die Umbuchung der geparkten Steuer (#2181) trägt die Bemessungsgrundlage an dieser Zeile; Belegbuchungen tragen sie
+    // an der Aufwandszeile, nie hier
     case a.ustRc:
-      return { steuer: zeile.taxCode === "RC13bDrittland" ? "kz85" : "kz47", seite: "haben" };
+      return zeile.taxCode === "RC13bDrittland" ? { steuer: "kz85", seite: "haben", bemessung: "kz84" } : { steuer: "kz47", seite: "haben", bemessung: "kz46" };
     case a.ustIge[1900]:
       return { steuer: "tax89", seite: "haben" };
     case a.ustIge[700]:
@@ -125,7 +150,11 @@ export function kennzahlenDerZeile(kontenrahmen: Kontenrahmen, zeile: JournalZei
   }
   const bemessung = zeile.taxCode === null ? undefined : BEMESSUNG[zeile.taxCode];
   if (!bemessung) return [];
-  return [{ feld: bemessung.feld, betrag: zeile.basis ?? betrag(bemessung.seite) }];
+  const treffer = [{ feld: bemessung.feld, betrag: zeile.basis ?? betrag(bemessung.seite) }];
+  // Forderungsausfall auf einen steuerpflichtigen Umsatz (Kz 81, 86): zusätzlich Kz 50, mit umgekehrtem Vorzeichen
+  if (zeile.account === ACCOUNTS[kontenrahmen].forderungsverluste && (bemessung.feld === "kz81" || bemessung.feld === "kz86"))
+    treffer.push({ feld: "kz50", betrag: -treffer[0]!.betrag });
+  return treffer;
 }
 
 export function leereJournalKennzahlen(): JournalKennzahlen {
@@ -133,11 +162,38 @@ export function leereJournalKennzahlen(): JournalKennzahlen {
 }
 
 /**
- * Bemessungsgrundlagen, die bei Ist-Versteuerung erst mit der Zahlung gemeldet werden: steuerpflichtige und steuerfreie
- * inländische Umsätze (Kz 81, 86, 43, 48, 0 %). Reverse Charge, innergemeinschaftliche Lieferung und Drittland zählen
- * auch bei Ist mit der Rechnung (DATEV-Dok. 1080673; NACH_RECHNUNGSDATUM in vat-figures.ts).
+ * Bemessungsgrundlagen, die das Journal bei Ist-Versteuerung erst mit der Zahlung bucht: steuerpflichtige und steuerfreie
+ * inländische Umsätze (Kz 81, 86, 43, 48, 0 %), dazu Kz 50: Ein ausgefallener Rest war bei Ist nie gemeldet. Reverse
+ * Charge (auch § 13b im Inland, Kz 60), innergemeinschaftliche Lieferung und Drittland zählen auch bei Ist mit der Rechnung (DATEV-Dok. 1080673;
+ * NACH_RECHNUNGSDATUM in umsatz-quellen-kontext.ts). Kz 43 und 48 meldet die Voranmeldung trotzdem im Zeitraum der Leistung
+ * (IST_NACH_LEISTUNG).
  */
-const IST_NACH_ZAHLUNG: ReadonlySet<JournalKennzahl> = new Set(["kz81", "kz86", "kz43", "kz48", "steuerfrei"]);
+export const IST_NACH_ZAHLUNG: ReadonlySet<JournalKennzahl> = new Set(["kz81", "kz86", "kz43", "kz48", "kz50", "steuerfrei"]);
+
+/**
+ * Steuerfreie Umsätze, die die Voranmeldung auch bei Ist-Versteuerung im Zeitraum der Leistung meldet, nicht mit der
+ * Zahlung (#1312). Anleitung zur UStVA 2026 unter Kz 43 und Kz 48: „Anzahlungen zu steuerfreien Umsätzen tragen Sie bitte
+ * nicht ein. Den Gesamtbetrag (Anzahlungen und Restzahlung) geben Sie bitte im Voranmeldungszeitraum der
+ * Leistungsausführung an.“ (https://www.elster.de/eportal/helpGlobal?themaGlobal=help_ustva_2026)
+ */
+export const IST_NACH_LEISTUNG = ["kz43", "kz48"] as const satisfies readonly JournalKennzahl[];
+
+/**
+ * Der Teil von Kz 43 und 48, den Zahlungen tragen: je Kennzahl die Bemessungsgrundlage der Zeilen mit `basis` (Zahlung
+ * und Bareinnahme auf eine Rechnung, deren Aufhebung, Kursdifferenz, Steuerplan einer Anzahlung). Bei Ist rechnet die
+ * Voranmeldung ihn heraus und nimmt die Rechnungen nach dem Leistungstag.
+ */
+export function bemessungAnZahlungen(
+  kontenrahmen: Kontenrahmen,
+  buchungen: readonly (readonly JournalZeile[])[],
+): Record<(typeof IST_NACH_LEISTUNG)[number], Cents> {
+  const summe = { kz43: 0, kz48: 0 };
+  for (const zeile of buchungen.flat()) {
+    if (zeile.basis == null) continue;
+    for (const { feld, betrag } of kennzahlenDerZeile(kontenrahmen, zeile)) if (feld === "kz43" || feld === "kz48") summe[feld] += betrag;
+  }
+  return summe;
+}
 
 /**
  * Summe der Kennzahlen über die Buchungen eines Zeitraums, je Buchung ihre Zeilen. Bei Ist-Versteuerung zählt wie bei

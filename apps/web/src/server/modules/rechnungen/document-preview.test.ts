@@ -64,12 +64,57 @@ describe.skipIf(!testDatabaseUrl)("Vorschau aus dem Formular (Postgres)", () => 
     expect(text((await preview.documentPreview(input())).text)).toContain("238,00");
   });
 
+  it("zeigt den Aufbewahrungshinweis nur bei gesetztem Haken neben dem freien Fußtext", async () => {
+    const selected = input({ ...{ propertyRetention: true }, note: "Individueller Fußtext" });
+    expect(selected).toMatchObject({ propertyRetention: true });
+    const result = text((await preview.documentPreview(selected)).text);
+    expect(result).toMatch(/§\s*14b/);
+    expect(result).toContain("Individueller Fußtext");
+    expect(text((await preview.documentPreview(input())).text)).not.toMatch(/§\s*14b/);
+  });
+
+  it("nummeriert Rechnung und Angebot gegliedert nur mit Schalter (#2259)", async () => {
+    const lines = [
+      { description: "Anfahrt", itemNumber: "", quantity: 1000, unit: "Psch.", unitPrice: 8000, taxRate: 1900 },
+      { description: "Konzept", itemNumber: "", quantity: 1000, unit: "Psch.", unitPrice: 80000, taxRate: 1900, heading: "Website" },
+    ];
+    for (const kind of ["rechnung", "angebot"] as const) {
+      const extra = { kind, lines, validUntil: kind === "angebot" ? "2026-11-30" : null };
+      expect(text((await preview.documentPreview(input({ ...extra, groupedNumbering: true }))).text)).toMatch(/2\.1\s+Konzept/);
+      expect(text((await preview.documentPreview(input(extra))).text)).not.toMatch(/2\.1\s+Konzept/);
+    }
+  });
+
+  it("zeigt den Anteil der Arbeits-, Maschinen- und Fahrtkosten nur mit gekennzeichneter Position (#712)", async () => {
+    const lines = [
+      { description: "Rauchwarnmelder", itemNumber: "", quantity: 1000, unit: "Stk.", unitPrice: 3100, taxRate: 1900 },
+      { description: "Montage", itemNumber: "", quantity: 1000, unit: "Stk.", unitPrice: 800, taxRate: 1900, arbeitskosten: true },
+    ];
+    // 8,00 € netto + 19 % = 9,52 €
+    expect(text((await preview.documentPreview(input({ lines }))).text).replace(/\s+/g, " ")).toContain("Fahrtkosten von 9,52 € inkl. USt");
+    expect(text((await preview.documentPreview(input())).text)).not.toMatch(/§\s*35a/);
+  });
+
   it("zeigt ungespeicherte Gestaltung, ohne etwas zu speichern", async () => {
     const standard = await preview.documentPreview(input());
     const farbig = await preview.documentPreview(input({ design: { accent: "#9B1C1C" } }));
     expect(gesetzt(farbig.svg)).not.toBe(gesetzt(standard.svg));
     const danach = await preview.documentPreview(input());
     expect(gesetzt(danach.svg)).toBe(gesetzt(standard.svg));
+  });
+
+  it("setzt ungespeicherte Optionen des eingebauten Layouts, ohne sie zu speichern", async () => {
+    const { assignLayout } = await import("../stammdaten/layouts.ts");
+    const { loadDesign } = await import("../stammdaten/letterhead.ts");
+    await assignLayout("test", "rechnung", { kind: "eingebaut", id: "atelier" });
+    try {
+      const unten = await preview.documentPreview(input());
+      const rechts = await preview.documentPreview(input({ design: { layoutOptions: { atelier: { fuss: "rechts" } } } }));
+      expect(gesetzt(rechts.svg)).not.toBe(gesetzt(unten.svg));
+      expect((await loadDesign()).layoutOptions).toEqual({});
+    } finally {
+      await assignLayout("test", "rechnung", { kind: "eingebaut", id: "klar" });
+    }
   });
 
   it("setzt Angebote mit optionalen Positionen und Zahlungsplan", async () => {
@@ -89,6 +134,29 @@ describe.skipIf(!testDatabaseUrl)("Vorschau aus dem Formular (Postgres)", () => 
     expect(text(result.text)).toContain("1.190,00");
   });
 
+  it("setzt im Angebot Überschrift, Zwischensumme und ausgeblendete Preise wie im PDF (#2084)", async () => {
+    const result = text(
+      (
+        await preview.documentPreview(
+          input({
+            kind: "angebot",
+            validUntil: "2026-12-02",
+            lines: [
+              { description: "Konzept", quantity: 1000, unit: "Psch.", unitPrice: 80000, taxRate: 1900, heading: "Paket Website", hidePrice: true },
+              { description: "Gestaltung", quantity: 1000, unit: "Psch.", unitPrice: 120000, taxRate: 1900, hidePrice: true, subtotalAfter: true },
+              { description: "Schulung", quantity: 5000, unit: "Std.", unitPrice: 9000, taxRate: 1900, heading: "Zusätzlich" },
+            ],
+          }),
+        )
+      ).text,
+    );
+    expect(result).toContain("Paket Website");
+    expect(result).toContain("Zusätzlich");
+    expect(result).toMatch(/Zwischensumme: 2\.000,00\s€/);
+    // Einzelpreis und Betrag der ausgeblendeten Positionen stehen nicht auf dem Blatt
+    expect(result).not.toContain("1.200,00");
+  });
+
   it("zeigt Abzüge und Stornos mit negativen Beträgen", async () => {
     const result = await preview.documentPreview(
       input({
@@ -98,6 +166,20 @@ describe.skipIf(!testDatabaseUrl)("Vorschau aus dem Formular (Postgres)", () => 
       }),
     );
     expect(text(result.text)).toContain("2026-000");
+  });
+
+  it("Korrektur: Steuer aus dem Gesamtstand der Rechnung, wie beim Festschreiben (#2079)", async () => {
+    // Rechnung 100,00 €: −0,50 € für sich −0,10 € Steuer, auf dem Stand 99,50 € → 18,91 € nur −0,09 €
+    const result = await preview.documentPreview(
+      input({
+        kind: "korrektur",
+        corrects: { number: "2026-000", issueDate: "2026-10-01" },
+        lines: [{ description: "Nachlass", quantity: 1000, unit: "Psch.", unitPrice: -50, taxRate: 1900 }],
+        correctionBasis: [{ rate: 1900, base: 10_000, tax: 1_900 }],
+      }),
+    );
+    expect(text(result.text)).toContain("0,59");
+    expect(text(result.text)).not.toContain("0,60");
   });
 
   it("Schlussrechnung: Gesamtrabatt ohne die Abzüge der Abschlagsrechnungen, wie im Editor und beim Speichern", async () => {

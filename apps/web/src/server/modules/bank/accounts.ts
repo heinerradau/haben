@@ -1,0 +1,220 @@
+// Bankkonten und Konten der Zahlungsdienstleister: anlegen, ändern, auflisten
+
+import { BankError } from "./bank-error.ts";
+import { AMAZON_MARKETPLACES, gruppiereGebuehren, type OwnAccount, PAYMENT_PROVIDER_KEYS } from "@haben/core";
+import { and, asc, desc, eq, isNull, type SQL, sql } from "drizzle-orm";
+import { z } from "zod";
+import { withActor } from "../../db/actor.ts";
+import { db, schema, type Tx } from "../../db/index.ts";
+import { bankDuplicateConfirmedSql, bankOpenAmountSql as openAmountSql, echterImport } from "../../db/bank-open.ts";
+import { today } from "../../today.ts";
+import { nichtPrivat, zaehlePrivat } from "./privat-kennzeichnung.ts";
+
+export const normalizeIban = (iban: string) => iban.replace(/\s/g, "").toUpperCase();
+
+const purposeSchema = z.enum(["geschaeft", "steuer", "ruecklage", "privat"]);
+
+export const accountSchema = z.object({
+  name: z.string().trim().min(1, "Name fehlt").max(100),
+  purpose: purposeSchema.default("geschaeft"),
+  iban: z
+    .string()
+    .transform(normalizeIban)
+    .pipe(z.string().regex(/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/, "IBAN ungültig")),
+});
+
+export async function listAccounts() {
+  const accounts = await db.select().from(schema.bankAccounts).where(isNull(schema.bankAccounts.excludedAt)).orderBy(asc(schema.bankAccounts.name));
+  return Promise.all(
+    accounts.map(async (account) => {
+      const [last] = await db
+        .select({
+          periodTo: schema.bankImports.periodTo,
+          closingBalance: schema.bankImports.closingBalance,
+          createdAt: schema.bankImports.createdAt,
+          format: schema.bankImports.format,
+        })
+        .from(schema.bankImports)
+        .where(and(eq(schema.bankImports.bankAccountId, account.id), echterImport))
+        .orderBy(desc(schema.bankImports.periodTo), desc(schema.bankImports.createdAt))
+        .limit(1);
+      const offeneUmsaetze = and(eq(schema.bankTransactions.bankAccountId, account.id), sql`${openAmountSql} <> 0`, nichtPrivat());
+      // Beim Dienstleister stehen Zahlung und Gebühr derselben Bewegung in der Liste in einer Zeile und zählen einmal
+      const dienstleister = account.purpose === "zahlungsdienstleister";
+      const zeilen = (where: SQL | undefined) =>
+        db
+          .select({
+            id: schema.bankTransactions.id,
+            bankAccountId: schema.bankTransactions.bankAccountId,
+            bankReference: schema.bankTransactions.bankReference,
+            amount: schema.bankTransactions.amount,
+            open: openAmountSql.mapWith(Number),
+          })
+          .from(schema.bankTransactions)
+          .where(where);
+      const openCount = dienstleister
+        ? gruppiereGebuehren(await zeilen(offeneUmsaetze)).length
+        : ((await db.select({ n: sql<number>`count(*)::int` }).from(schema.bankTransactions).where(offeneUmsaetze))[0]?.n ?? 0);
+      // Umsätze, die auf einem privaten Konto nicht buchbar sind, zählen nicht als offen, sondern stehen daneben (#1088)
+      const privateCount = await zaehlePrivat(account.id);
+      // Ob das Konto schon Umsätze hat: der Marktplatz eines Amazon-Kontos lässt sich nur solange ändern
+      const [gesamt] = await db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(schema.bankTransactions)
+        .where(eq(schema.bankTransactions.bankAccountId, account.id));
+      // Zahlungsdienstleister nennen keinen Kontostand: Guthaben als Summe der importierten Umsätze
+      const [sum] =
+        account.purpose === "zahlungsdienstleister"
+          ? await db
+              .select({ total: sql<string>`coalesce(sum(${schema.bankTransactions.amount}), 0)` })
+              .from(schema.bankTransactions)
+              .where(and(eq(schema.bankTransactions.bankAccountId, account.id), sql`not ${bankDuplicateConfirmedSql}`))
+          : [];
+      // Beim Dienstleister bleibt nach zwei Wochen nichts offen, was zugeordnet werden kann; sonst fehlt eine Zuordnung
+      const [stale] =
+        account.purpose === "zahlungsdienstleister"
+          ? await db
+              .select({ n: sql<number>`count(*)::int` })
+              .from(schema.bankTransactions)
+              .where(
+                and(
+                  eq(schema.bankTransactions.bankAccountId, account.id),
+                  sql`${openAmountSql} <> 0`,
+                  sql`${schema.bankTransactions.bookingDate} < ${today()}::date - 14`,
+                ),
+              )
+          : [];
+      return {
+        ...account,
+        lastImport: last ?? null,
+        openCount,
+        privateCount,
+        hasTransactions: (gesamt?.n ?? 0) > 0,
+        /**
+         * Zeilen der Liste ohne Filter, für den Zähler der Filterleiste: Eine Gebühr in der Zeile ihrer Zahlung zählt nicht.
+         * Gruppiert über alle Umsätze, wie die Liste „Alle“: Eine Dublette mit derselben Referenz trennt Zahlung und Gebühr
+         */
+        transactionCount: dienstleister ? gruppiereGebuehren(await zeilen(eq(schema.bankTransactions.bankAccountId, account.id))).length : (gesamt?.n ?? 0),
+        /** Alle Umsätze ohne Zusammenfassen von Zahlung und Gebühr: der Zähler an der Grenze der Liste, wie der Satz darunter (#1974) */
+        transactionTotal: gesamt?.n ?? 0,
+        providerBalance: sum ? Number(sum.total) : null,
+        staleOpenCount: stale?.n ?? 0,
+      };
+    }),
+  );
+}
+
+export async function createAccount(actor: string, input: z.input<typeof accountSchema>) {
+  const data = accountSchema.parse(input);
+  return withActor(actor, async (tx) => {
+    const [existing] = await tx.select().from(schema.bankAccounts).where(eq(schema.bankAccounts.iban, data.iban));
+    if (existing?.excludedAt)
+      throw new BankError(`Das Konto ${existing.name} mit dieser IBAN ist ausgeschlossen. Bitte erst unter „Ausgeschlossene Konten“ wieder aufnehmen.`);
+    if (existing) throw new BankError("Ein Konto mit dieser IBAN gibt es schon.");
+    const [created] = await tx.insert(schema.bankAccounts).values(data).returning();
+    return created!;
+  });
+}
+
+/** Zweck nur bei Bankkonten; ein Zahlungsdienstleister bleibt einer. Der Marktplatz lässt sich nur ändern, solange das Konto leer ist (§ Marktplatzprüfung). */
+export const accountSettingsSchema = z.object({
+  id: z.uuid(),
+  name: accountSchema.shape.name,
+  purpose: purposeSchema.optional(),
+  marketplace: z.string().trim().min(1).max(40).optional(),
+});
+
+/**
+ * Name und Zweck eines Kontos ändern. Beides ist nur Anzeige bzw. Vorschlag: Umsätze hängen an der ID,
+ * der Import findet das Konto über die IBAN, Buchungen gehen weiter auf das eine Bankkonto. Den Marktplatz
+ * eines Amazon-Kontos nimmt nur ein noch leeres Konto an — danach bleibt er fest, damit kein Report in das
+ * falsche Konto läuft.
+ */
+export async function updateAccount(actor: string, input: z.infer<typeof accountSettingsSchema>) {
+  await withActor(actor, async (tx) => {
+    const [account] = await tx.select().from(schema.bankAccounts).where(eq(schema.bankAccounts.id, input.id)).for("update");
+    if (!account) throw new BankError("Konto nicht gefunden.");
+    // Ein Zahlungsdienstleister bleibt einer (eigenes Verrechnungskonto, keine IBAN); dort ändert sich nur der Name
+    const purpose = account.purpose === "zahlungsdienstleister" ? account.purpose : (input.purpose ?? account.purpose);
+    let marketplace = account.marketplace;
+    // Nur eine echte Änderung prüfen: das Formular sendet den Marktplatz auch unverändert mit, das Umbenennen bleibt möglich
+    if (account.provider === "amazon" && input.marketplace !== undefined && input.marketplace !== account.marketplace) {
+      if (!AMAZON_MARKETPLACES.includes(input.marketplace)) throw new BankError("Unbekannter Marktplatz.");
+      const [belegt] = await tx
+        .select({ id: schema.bankTransactions.id })
+        .from(schema.bankTransactions)
+        .where(eq(schema.bankTransactions.bankAccountId, input.id))
+        .limit(1);
+      if (belegt) throw new BankError("Der Marktplatz lässt sich nur ändern, solange das Konto keine Umsätze hat.");
+      marketplace = input.marketplace;
+    }
+    await tx.update(schema.bankAccounts).set({ name: input.name, purpose, marketplace }).where(eq(schema.bankAccounts.id, input.id));
+  });
+}
+
+export const providerAccountSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name fehlt").max(100),
+    provider: z.enum(PAYMENT_PROVIDER_KEYS),
+    marketplace: z.string().trim().max(40).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.provider === "amazon") {
+      if (!value.marketplace) ctx.addIssue({ code: "custom", path: ["marketplace"], message: "Bitte den Marktplatz wählen." });
+      else if (!AMAZON_MARKETPLACES.includes(value.marketplace)) ctx.addIssue({ code: "custom", path: ["marketplace"], message: "Unbekannter Marktplatz." });
+    } else if (value.marketplace) {
+      ctx.addIssue({ code: "custom", path: ["marketplace"], message: "Ein Marktplatz gehört nur zu Amazon." });
+    }
+  });
+
+export async function createProviderAccount(actor: string, input: z.input<typeof providerAccountSchema>) {
+  const data = providerAccountSchema.parse(input);
+  return withActor(actor, (tx) => providerKontoAnlegen(tx, data));
+}
+
+/** Legt das Konto in einer laufenden Transaktion an, etwa zusammen mit der Verbindung des Abrufs (zahlungsdienstleister/, #1729) */
+export async function providerKontoAnlegen(tx: Tx, data: z.output<typeof providerAccountSchema>) {
+  // Sperre gegen zwei gleichzeitige Anlagen mit derselben Nummer; die Spalte ist zusätzlich eindeutig
+  await tx.execute(sql`lock table bank_accounts in share row exclusive mode`);
+  const used = new Set((await tx.select({ i: schema.bankAccounts.ledgerIndex }).from(schema.bankAccounts)).map((r) => r.i));
+  const ledgerIndex = [1, 2, 3, 4, 5, 6, 7, 8, 9].find((i) => !used.has(i));
+  if (!ledgerIndex) throw new BankError("Es gibt schon neun Zahlungsdienstleister; mehr Verrechnungskonten sieht Haben nicht vor.");
+  const [created] = await tx
+    .insert(schema.bankAccounts)
+    .values({
+      name: data.name,
+      iban: null,
+      purpose: "zahlungsdienstleister",
+      provider: data.provider,
+      marketplace: data.provider === "amazon" ? (data.marketplace ?? null) : null,
+      ledgerIndex,
+    })
+    .returning();
+  return created!;
+}
+
+/** Konto zur IBAN; fehlt es, wird es angelegt */
+export async function accountForIban(tx: Tx, iban: string, name?: string) {
+  const normalized = normalizeIban(iban);
+  const [existing] = await tx.select().from(schema.bankAccounts).where(eq(schema.bankAccounts.iban, normalized));
+  if (existing) return existing;
+  const [created] = await tx
+    .insert(schema.bankAccounts)
+    .values({ iban: normalized, name: name || `Konto …${normalized.slice(-4)}` })
+    .returning();
+  return created!;
+}
+
+/** Alle eigenen Konten mit Zweck, für Vorschläge ohne Rechnung */
+export async function ownAccounts(): Promise<OwnAccount[]> {
+  return db
+    .select({
+      id: schema.bankAccounts.id,
+      name: schema.bankAccounts.name,
+      iban: schema.bankAccounts.iban,
+      purpose: schema.bankAccounts.purpose,
+      provider: schema.bankAccounts.provider,
+    })
+    .from(schema.bankAccounts)
+    .where(isNull(schema.bankAccounts.excludedAt));
+}

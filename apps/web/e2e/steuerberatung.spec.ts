@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { type Browser, expect, type Page, test } from "@playwright/test";
-import { ANONYMOUS, firstLink, SESSION, YEAR } from "./daten.ts";
+import { ANONYMOUS, firstLink, SESSION, USER, YEAR } from "./daten.ts";
 
 /*
  * Zugang für die Steuerberatung (Roadmap Platz 10, Stufe 1), mit den Daten aus app.spec.ts: Der Inhaber lädt ein, die
@@ -53,17 +53,42 @@ test("Einladung, lesen ja, ändern nein, sperren", async ({ page: owner, browser
   test.setTimeout(240_000);
   const url = await invite(owner, KANZLEI.name);
 
+  // Schon angemeldet: ein Weg zurück und einer zum Abmelden. Abgemeldet wird eine eigene Sitzung, nicht die der übrigen Tests
+  const eigene = await steuerberatung(browser);
+  await eigene.page.goto("/login", { waitUntil: "networkidle" });
+  await eigene.page.getByRole("button", { name: "Passwort verwenden" }).click();
+  await eigene.page.getByLabel("E-Mail").fill(USER.email);
+  await eigene.page.getByLabel("Passwort").fill(USER.password);
+  await eigene.page.getByRole("button", { name: "Mit Passwort anmelden" }).click();
+  await eigene.page.waitForURL((adresse) => !adresse.pathname.startsWith("/login"));
+  await eigene.page.goto(url);
+  await expect(eigene.page.getByRole("heading", { name: "Einladung", exact: true })).toBeVisible();
+  await expect(eigene.page.getByRole("link", { name: "Zu Haben" })).toHaveAttribute("href", "/");
+  await eigene.page.getByRole("button", { name: "Abmelden" }).click();
+  // Danach gilt die Einladung für diesen Browser, ihr Formular steht da
+  await expect(eigene.page.getByRole("heading", { name: "Zugang für die Steuerberatung" })).toBeVisible();
+  await eigene.context.close();
+
   // Ohne Konto: die Einladung einlösen
   const { context, page: stb } = await steuerberatung(browser);
   await stb.goto(url);
   await expect(stb.getByRole("heading", { name: "Zugang für die Steuerberatung" })).toBeVisible();
   expect(await axe(stb), "Einladung").toEqual([]);
+  // Leer abgeschickt: Fehler an jedem Feld statt der Blase des Browsers, Fokus auf dem ersten (#2105)
+  await stb.getByRole("button", { name: "Zugang anlegen" }).click();
+  await expect(stb.getByLabel("Name")).toBeFocused();
+  for (const feld of ["Name", "E-Mail", "Passwort"]) await expect(stb.getByLabel(feld), feld).toHaveAttribute("aria-invalid", "true");
+  await expect(stb.getByLabel("Passwort")).toHaveAccessibleDescription("Mindestens 12 Zeichen Gib ein Passwort ein.");
+  expect(await axe(stb), "Einladung mit Fehlern").toEqual([]);
   await stb.getByLabel("Name").fill(KANZLEI.name);
   await stb.getByLabel("E-Mail").fill(KANZLEI.email);
-  await stb.getByLabel("Passwort (mindestens 12 Zeichen)").fill(KANZLEI.password);
+  await stb.getByLabel("Passwort").fill(KANZLEI.password);
   await stb.getByRole("button", { name: "Zugang anlegen" }).click();
   await expect(stb.getByRole("button", { name: "Passkey hinzufügen" })).toBeVisible();
-  await stb.getByRole("button", { name: "Später" }).click();
+  // „Später“ steht vor der Hauptaktion (DESIGN.md, Reihenfolge der Knöpfe)
+  await expect(stb.locator(".actions > .btn")).toHaveText(["Später", "Passkey hinzufügen"]);
+  await expect(stb.getByText(/Mit einem Passkey meldest du dich künftig mit Fingerabdruck, Gesicht oder PIN deines Geräts an/)).toBeVisible();
+  await stb.getByRole("link", { name: "Später" }).click();
   await stb.waitForURL(/\/steuerberatung$/);
   await expect(stb.getByRole("heading", { name: "Steuerberatung", level: 1 })).toBeVisible();
   await expect(stb.getByText("Erster Besuch")).toBeVisible();
@@ -74,10 +99,14 @@ test("Einladung, lesen ja, ändern nein, sperren", async ({ page: owner, browser
   await again.page.goto(url);
   await expect(again.page.getByRole("heading", { name: "Einladung ungültig" })).toBeVisible();
   expect(await axe(again.page), "Einladung ungültig").toEqual([]);
+  await again.page.getByRole("link", { name: "Zur Anmeldung" }).click();
+  await again.page.waitForURL(/\/login$/);
   await again.context.close();
 
   // Lesen: Auswertungen, Journal, Konten, Belege, Rechnungen, Exporte
   const nav = stb.getByRole("navigation", { name: "Hauptnavigation" });
+  // Mehrere Firmen (#504): Auch die Steuerberatung sieht, in welcher Firma sie gerade ist
+  await expect(nav.getByRole("link", { name: "Haben Mustermann IT · Max Mustermann" })).toBeVisible();
   await expect(nav.getByRole("link", { name: "Einstellungen" })).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Bank" })).toHaveCount(0);
   for (const [path, heading] of [
@@ -90,14 +119,33 @@ test("Einladung, lesen ja, ändern nein, sperren", async ({ page: owner, browser
     await stb.goto(path);
     await expect(stb.getByRole("heading", { level: 1 }), path).toHaveText(heading);
   }
+  // Zahlungen ohne Beleg führen auch für die Steuerberatung aus der BWA ins Kontenblatt (#1635)
+  await stb.goto(`/auswertungen/bwa?jahr=${YEAR}&zeitraum=jahr&vergleich=keiner&zeile=ustZahlung`);
+  // Den Hinweis auf den offenen Zahlungseingang sieht sie ohne Link: Die Bank sieht sie nicht
+  const offen = stb.getByRole("status").filter({ hasText: "Zahlungseingang im Zeitraum noch nicht zugeordnet" });
+  await expect(offen).toBeVisible();
+  await expect(offen.getByRole("link")).toHaveCount(0);
+  await stb
+    .getByRole("region", { name: `Umsatzsteuer-Zahlungen · ${YEAR}` })
+    .getByRole("link", { name: /^Bank · Konto \d{4}$/ })
+    .click();
+  await expect(stb).toHaveURL(/\/konten\/\d{4}\?.*#buchung-[0-9a-f-]{36}$/);
+  await expect(stb.locator("tr[aria-current]")).toHaveCount(1);
+  // Die Herkunft „Bank“ dieser Zahlung ist für die Steuerberatung nur Text: Die Bank sieht sie nicht (#1855)
+  await expect(stb.locator('tr[aria-current] td[data-label="Herkunft"]')).toHaveText("Bank");
+  await expect(stb.locator("tr[aria-current]").getByRole("link", { name: "Bank", exact: true })).toHaveCount(0);
   const beleg = await firstLink(stb, "/belege", /^\/belege\/[0-9a-f-]{36}$/);
   expect(beleg, "app.spec.ts hat einen Beleg gebucht").not.toBeNull();
   await stb.goto(beleg!);
-  await expect(stb.getByRole("link", { name: "Original herunterladen" })).toBeVisible();
+  // Im Menü `⋯` des Kopfs nur, was nichts ändert: herunterladen, kein Löschen und kein neu Auslesen (#1975)
+  await stb.locator(".page-head").getByRole("button", { name: "Weitere Aktionen" }).click();
+  await expect(stb.getByRole("menuitem")).toHaveText(["Original herunterladen"]);
+  await stb.keyboard.press("Escape");
   await expect(stb.getByRole("button", { name: /buchen|Speichern|Löschen|Stornieren/ })).toHaveCount(0);
   const rechnung = await firstLink(stb, "/rechnungen", /^\/rechnungen\/[0-9a-f-]{36}$/);
   await stb.goto(rechnung!);
-  await expect(stb.getByRole("link", { name: "PDF herunterladen" })).toBeVisible();
+  // Herunterladen steht im Seitenkopf, die PDF-Vorschau bietet nur „PDF öffnen“ (#2113)
+  await expect(stb.locator(".page-head").getByRole("link", { name: "PDF herunterladen" })).toBeVisible();
   await expect(stb.getByRole("button", { name: /Stornieren|senden/ })).toHaveCount(0);
   await expect(stb.getByRole("link", { name: "Neue Rechnung" })).toHaveCount(0);
   expect((await stb.request.get(`/api/export/${YEAR}`)).status()).toBe(200);
@@ -131,11 +179,16 @@ test("Einladung, lesen ja, ändern nein, sperren", async ({ page: owner, browser
   // Die Zeile des Kontos, nicht die der eingelösten Einladung darunter
   const row = owner.locator(".history-row", { hasText: KANZLEI.email }).filter({ hasText: "Steuerberatung" });
   await expect(row).toContainText("zuletzt angemeldet");
-  await row.getByRole("button", { name: "Sperren" }).click();
-  await expect(row).toContainText("gesperrt");
+  const aktionen = row.getByRole("button", { name: `Aktionen für ${KANZLEI.name}` });
+  await aktionen.click();
+  await row.getByRole("menuitem", { name: "Sperren" }).click();
+  await expect(row).toContainText("Gesperrt");
   await stb.goto("/steuerberatung");
   await stb.waitForURL(/\/login$/);
-  await row.getByRole("button", { name: "Freigeben" }).click();
-  await expect(row.getByRole("button", { name: "Sperren" })).toBeVisible();
+  await aktionen.click();
+  await row.getByRole("menuitem", { name: "Freigeben" }).click();
+  await expect(row).not.toContainText("Gesperrt");
+  await aktionen.click();
+  await expect(row.getByRole("menuitem", { name: "Sperren" })).toBeVisible();
   await context.close();
 });

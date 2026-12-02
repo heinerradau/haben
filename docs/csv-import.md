@@ -7,16 +7,18 @@ description: >-
 
 # CSV-Import
 
-Kontakte, Artikel und Anlagen übernimmst du aus einer CSV-Datei, etwa aus einem Export von Lexware Office, einer anderen Buchhaltung oder einer Excel-Liste. Den Import öffnest du unter **Kontakte**, **Artikel** oder **Anlagen** mit **CSV importieren**; oben auf der Seite wechselst du zwischen den drei Arten.
+Kontakte, Artikel und Anlagen übernimmst du aus einer CSV-Datei, etwa aus einem Export von Lexware Office, einer anderen Buchhaltung oder einer Excel-Liste. Den Import öffnest du unter **Kontakte**, **Artikel** oder **Anlagen** mit **CSV importieren**; die Reiter oben auf der Seite wechseln zwischen den drei Arten.
 
-Rechnungen, Belege und Buchungen gehen nicht per CSV: Dafür gibt es den [Umzug aus Lexoffice](lexoffice.md), aus [sevDesk](sevdesk.md), aus [BuchhaltungsButler](buchhaltungsbutler.md) und aus [Accountable](accountable.md) sowie den [vorbereiteten Betreiberimport](belegimport.md). Kontoauszüge kommen über den [Bankimport](bank.md).
+Rechnungen, Belege und Buchungen gehen nicht per CSV: Dafür gibt es den [Umzug aus Lexoffice](lexoffice.md), aus [sevDesk](sevdesk.md), aus [FastBill](fastbill.md), aus [MOCO](moco.md), aus [BuchhaltungsButler](buchhaltungsbutler.md), aus [Accountable](accountable.md) und aus [WISO](wiso.md) sowie den [vorbereiteten Betreiberimport](belegimport.md). Kontoauszüge kommen über den [Bankimport](bank.md).
+
+Für selbst vorbereitete Listen aus WISO EÜR & Kasse beachtest du die [Hinweise zum Jahreswechsel, zu Ländern und Anlagen](wiso.md).
 
 ## So gehst du vor
 
 1. **Datei wählen.** Bis 5 MB und 5.000 Zeilen; die erste nicht leere Zeile enthält die Spaltennamen. Trennzeichen und Kodierung erkennt Haben selbst, du kannst sie aber festlegen.
 2. **Vorschau.** Haben ordnet die Spalten nach ihren Namen den Feldern zu und prüft jede Zeile. Änderst du danach Trennzeichen, Kodierung oder Stichtag, verschwindet die Vorschau; übernommen wird nur, was eine Vorschau gezeigt hat.
 3. **Spalten zuordnen.** Passt eine Zuordnung nicht, wählst du je Feld die richtige Spalte oder „nicht übernehmen“. Die Vorschau rechnet nach jeder Änderung neu.
-4. **Übernehmen.** Der Knopf nennt, wie viele Datensätze neu angelegt werden. Danach steht da, wie viele übernommen und wie viele übersprungen wurden.
+4. **Übernehmen.** Der Knopf nennt, wie viele Datensätze neu angelegt werden, bei [Kontakten aus DATEV](#kontakte-aus-datev) samt den bestätigten Vorschlägen. Danach steht da, wie viele übernommen und wie viele übersprungen wurden.
 
 ## Datei
 
@@ -30,7 +32,7 @@ Rechnungen, Belege und Buchungen gehen nicht per CSV: Dafür gibt es den [Umzug 
 
 | Art | Format |
 | --- | --- |
-| Beträge | Deutsch, `1.234,56`, auch `12,5` oder `100 €`. Ein Punkt gilt nur als Dezimalpunkt, wenn er eindeutig ist (`12.50`). `1.234` lehnt Haben als mehrdeutig ab: deutsch sind das 1.234 €, englisch 1,234 €; schreibe `1.234,00` oder `1234`. `1.234.567` ist eindeutig. Englische Tausendertrenner wie `1,234.56` lehnt Haben ab. Gerechnet wird in ganzen Cent. |
+| Beträge | Deutsch, `1.234,56`, auch `12,5`, `100 €` oder `EUR 100`, wie in den Betragsfeldern von Haben. „€“ und „EUR“ stehen am Anfang oder Ende, ein Minus vorn; `12€50` und `12,50-` lehnt Haben ab. Ein Punkt gilt nur als Dezimalpunkt, wenn er eindeutig ist (`12.50`). `1.234` lehnt Haben als mehrdeutig ab: deutsch sind das 1.234 €, englisch 1,234 €; schreibe `1.234,00` oder `1234`. `1.234.567` ist eindeutig. Englische Tausendertrenner wie `1,234.56` lehnt Haben ab. Gerechnet wird in ganzen Cent. |
 | Datum | `TT.MM.JJJJ` oder `JJJJ-MM-TT`. Zweistellige Jahre lehnt Haben ab, weil eine Anschaffung von `99` 1999 oder 2099 sein könnte. |
 | Steuersatz | `19`, `19 %`, `19,00`, `7`, `0`, auch `USt 19%` wie in der Artikelvorlage von Lexware Office. Andere Sätze (16 %, 5 %) kennt der Artikelkatalog nicht. |
 | Land | Ländercode nach ISO 3166-1 (`DE`), die Ziffern daraus wie in Lexware Office (`276`) oder der deutsche Name (`Deutschland`, `Österreich`, `Schweiz` …). Leer ist Deutschland. |
@@ -41,17 +43,18 @@ Ein Text, der mit `=` oder `@` beginnt, oder mit `+` oder `-` und danach nicht n
 
 ## Dubletten und Fehler
 
-Haben legt nichts doppelt an und überschreibt nichts:
+Haben legt nichts doppelt an. Bei Artikeln kannst du zusätzlich wählen, ob vorhandene Artikel aktualisiert werden sollen:
 
 - **Dublette:** Gibt es den Datensatz schon in Haben (auch archiviert) oder steht er weiter oben in derselben Datei, überspringt Haben die Zeile. Die Vorschau nennt das Merkmal, etwa „Gibt es schon (Kundennummer 10001)“ oder „Wie Zeile 3 (E-Mail …)“.
 - **Fehler:** Zeilen mit Fehlern übernimmt Haben nicht; die Vorschau nennt jeden Fehler mit dem Feld. Korrigiere die Datei und lade sie noch einmal: Was schon übernommen ist, zählt dann als Dublette.
 - **Alles oder nichts:** Alle neuen Zeilen entstehen in einer Transaktion. Scheitert eine beim Speichern, wird keine angelegt.
-- Die Vorschau zeigt bis zu 200 Zeilen, Fehler und Dubletten zuerst.
+- Die Vorschau zeigt bis zu 200 Zeilen, Fehler und Dubletten zuerst; Vorschläge aus [DATEV-Stammdaten](#kontakte-aus-datev) stehen immer alle darin, damit du jeden bestätigen kannst.
 - Jede angelegte Zeile steht wie beim Anlegen von Hand im Änderungsprotokoll.
 
 | Art | Wiedererkannt an |
 | --- | --- |
 | Kontakte | Kundennummer, Lieferantennummer, Debitor, Kreditor, jeder E-Mail-Adresse, USt-IdNr. oder Name (Groß- und Kleinschreibung egal) |
+| Kontakte aus DATEV | Debitor oder Kreditor; am Namen nur als Vorschlag ([Kontakte aus DATEV](#kontakte-aus-datev)) |
 | Artikel | Artikelnummer; eine Zeile ohne Nummer an der Bezeichnung, auch gegen einen Artikel mit Nummer |
 | Anlagen | Bezeichnung, Anschaffungsdatum und Anschaffungskosten zusammen |
 
@@ -63,40 +66,75 @@ Bei Kontakten zählt auch der Name, wie beim [Abruf aus Lexware Office](lexoffic
 
 | Feld | Spaltennamen, die Haben vorschlägt | Prüfung |
 | --- | --- | --- |
-| Kundennummer | Kundennummer, Kundennr | Leer: Bei Kunden vergibt Haben die nächste, wenn unter Einstellungen ein Format steht ([Kontakte](rechnungen.md#kontakte)) |
+| Kundennummer | Kundennummer, Kundennr | Leer: Bei Kunden vergibt Haben die nächste, wenn unter Einstellungen ein Format steht ([Kontakte](kontakte.md)) |
 | Lieferantennummer | Lieferantennummer, Lieferantennr | |
-| Debitor | Debitorennummer, Debitor, Debitorenkonto | DATEV-Personenkonto, nur Ziffern, 10000 bis 69999 ([Kontakte](rechnungen.md#kontakte)); macht wie die Kundennummer zum Kunden |
+| Debitor | Debitorennummer, Debitor, Debitorenkonto | DATEV-Personenkonto, nur Ziffern, 10000 bis 69999 ([Kontakte](kontakte.md)); macht wie die Kundennummer zum Kunden |
 | Kreditor | Kreditorennummer, Kreditor, Kreditorenkonto | DATEV-Personenkonto, nur Ziffern, 70000 bis 99999; macht wie die Lieferantennummer zum Lieferanten |
 | Firma | Firmenname, Firma, Unternehmen, Name | Fehlt sie, gilt „Vorname Nachname“; ohne beides ist die Zeile fehlerhaft |
 | Vorname, Nachname | Vorname, Nachname | |
-| Straße, PLZ, Ort, Land | Straße, PLZ, Ort, Land, auch „Straße (Rechnungsadresse)“ … und „Straße 1“ … wie bei Lexware Office | Land siehe [Werte](#werte). Die Lieferadresse („… (Lieferadresse)“, „Straße 2“ …) übernimmt Haben nicht |
+| Adresszusatz, Straße, PLZ, Ort, Land | Adresszusatz, Zusatz, Straße, PLZ, Ort, Land, auch „Straße (Rechnungsadresse)“ … und „Straße 1“ … wie bei Lexware Office | In Deutschland, also auch bei leerem Land, hat die PLZ fünf Ziffern, wie im Formular; sonst ist die Zeile fehlerhaft. Land siehe [Werte](#werte). Die Lieferadresse („… (Lieferadresse)“, „Straße 2“ …) übernimmt Haben nicht |
 | E-Mail | E-Mail, Email, E-Mail-Adresse, Geschäftlich (E-Mail), E-Mail 1 | Mehrere Adressen mit Komma oder Semikolon, höchstens fünf, wie im Formular |
 | Telefon | Telefon, Telefonnummer, Rufnummer, Geschäftlich (Rufnummer), Telefon 1 | Ziffern, Leerzeichen und `+ ( ) / - .`, wie im Formular |
-| USt-IdNr. | USt-IdNr., USt-ID, Umsatzsteuer-ID, Umsatzsteuer ID, Umsatzsteuernummer | Form wie `DE123456789`; die deutsche auch mit Prüfziffer (ISO 7064). Ob sie erteilt ist, weiß nur das BZSt |
+| USt-IdNr. | USt-IdNr., USt-ID, Umsatzsteuer-ID, Umsatzsteuer ID, Umsatzsteuernummer | Form wie `DE123456789`; die deutsche auch mit Prüfziffer (ISO 7064). Ob sie erteilt ist, bestätigt das BZSt auf der [Detailseite des Kontakts](kontakte.md#ust-idnr-beim-bzst-bestätigen); der Import fragt nicht an |
 | IBAN | IBAN | Prüfziffer nach ISO 13616; Leerzeichen fallen weg |
 | Leitweg-ID | Leitweg-ID | |
 | Rolle | Rolle, Typ, Kontaktart | „Kunde“, „Lieferant“ oder beides. Ohne Spalte: Lieferant, wenn nur eine Lieferantennummer oder ein Kreditor dasteht, beides bei Nummern für beide Rollen, sonst Kunde. Hat die Datei eine Spalte Lieferantennummer, aber keine Kundennummer (Lieferanten-Vorlage von Lexware Office), ist auch eine Zeile ohne Nummer ein Lieferant |
 
 Rechnungsformat, Sprache und Skonto übernimmt Haben nicht; sie stehen wie bei einem neuen Kontakt auf „wie in den Einstellungen“, Deutsch und der Vorgabe aus den Firmendaten.
 
-Die Namen folgen der [Mustervorlage für den Kontaktimport](https://help.lexware.de/de-form/articles/548267-anleitung-zum-import-von-kontakten-kunden-und-lieferanten) und dem [Kontakt-Export](https://help.lexware.de/de-form/articles/548116-kontakte-beim-account-wechsel-ubertragen-export-und-import-in-lexware-office) von Lexware Office und den Feldern der Lexware-API (`companyName`, `firstName` …). Weichen die Spaltennamen deiner Datei ab, ordnest du sie in der Vorschau zu.
+Die Namen folgen der [Mustervorlage für den Kontaktimport](https://help.lexware.de/de-form/articles/548267-anleitung-zum-import-von-kontakten-kunden-und-lieferanten) und dem [Kontakt-Export](https://help.lexware.de/de-form/articles/548116-kontakte-beim-account-wechsel-ubertragen-export-und-import-in-lexware-office) von Lexware Office und den Feldern der Lexware-API (`companyName`, `firstName` …).
+
+## Kontakte aus DATEV
+
+Eine Datei „Debitoren/Kreditoren“ aus einem DATEV-Export (EXTF, Formatkategorie 16), etwa `EXTF_GP_Stamm_….csv` aus dem [Export von sevDesk](sevdesk.md#ohne-rest-api), wählst du wie jede andere Datei unter **Kontakte**. Haben erkennt sie an der Kopfzeile und liest die Spalten nach ihren Namen im DATEV-Format; zuzuordnen gibt es nichts. Auch der Stamm aus BuchhaltungsButler (`EXTF_DebKred_Stamm_….csv`) geht, obwohl er „Adressattyp“, „EU-Land“ und „EU-UStID“ schreibt. Kodierung wie oben, Windows-1252 oder UTF-8.
+
+| Spalte | In Haben |
+| --- | --- |
+| Konto | Debitor (10000 bis 69999, macht zum Kunden) oder Kreditor (70000 bis 99999, macht zum Lieferanten); ein anderes Konto ist ein Fehler |
+| Name (Adressatentyp Unternehmen), Vorname und Name (Adressatentyp natürl. Person), Name (Adressatentyp keine Angabe), Kurzbezeichnung | Name: die erste belegte Spalte in dieser Reihenfolge |
+| EU-Mitgliedstaat und EU-UStId. | USt-IdNr., zusammengesetzt (`DE` und `136695976` ergibt `DE136695976`) und geprüft wie in [Kontakte](#kontakte); trägt die Nummer das Kennzeichen schon, kommt keines davor (`GR` und `EL` gelten als gleich, nordirische `XI`-Nummern gehören zu `GB`). Steht in „EU-Mitgliedstaat“ etwas anderes als zwei Buchstaben, etwa die Zahl, die BuchhaltungsButler bei manchen Partnern schreibt, bleibt die Nummer nur, wenn sie mit eigenem Länderkennzeichen eine USt-IdNr. ist (eine deutsche mit richtiger Prüfziffer); sonst bleibt die USt-IdNr. ohne Hinweis leer |
+| Adresszusatz, Straße, Postleitzahl, Ort, E-Mail, IBAN-Nr. 1 | wie in [Kontakte](#kontakte), die PLZ aber ohne Prüfung |
+| Land | wie in [Kontakte](#kontakte); `UN`, das sevDesk bei Kontakten ohne Anschrift schreibt („UNKNOWN“), gilt wie leer. Ist das Land leer, nimmt Haben DE an und nennt das in der Vorschau, damit du es vor dem Import prüfen kannst. Passt das Land nicht zur USt-IdNr. (etwa leer, also DE, bei `ATU…`; Monaco mit `FR…` passt, es gilt als Gebiet Frankreichs nach [§ 1 Abs. 2a UStG](https://www.gesetze-im-internet.de/ustg_1980/__1.html)), übernimmt Haben es und nennt das in der Vorschau |
+| Telefon | wie in [Kontakte](#kontakte); ein `'` am Anfang, mit dem sevDesk Telefonnummern als Text kennzeichnet, lässt Haben weg |
+| Kundennummer | Kundennummer, nur beim Debitor; was die Spalte beim Kreditor meint, ist nicht belegt (im Export von sevDesk ist sie leer) |
+| Steuernummer | nur zum Zusammenführen, Haben speichert sie nicht |
+
+Haben führt Personenkonten fünfstellig ([Kontakte](kontakte.md)). Nennt die Kopfzeile eine andere Sachkontenlänge als 4, lehnt Haben die Datei ab, statt Nummern zu kürzen; exportiere sie dann mit Sachkontenlänge 4.
+
+Wiedererkannt wird ein Kontakt am Personenkonto, nicht am Namen:
+
+- **Zweiter Import:** Trägt ein Kontakt schon alle Personenkonten des Partners, ist die Zeile eine Dublette, auch wenn sich der Name geändert hat. Derselbe Import ein zweites Mal ändert nichts.
+- **Debitor und Kreditor eines Partners:** Haben sie dieselbe USt-IdNr. oder Steuernummer, wird daraus ein Kontakt mit beiden Rollen; die Vorschau zeigt beide Zeilen. Leere Felder des Debitors füllt der Kreditor, die Anschrift aber nur ganz: Adresszusatz, Straße, PLZ, Ort und Land kommen aus derselben Zeile.
+- **Gleicher Name allein** führt nie still zusammen, denn zwei Kunden dürfen gleich heißen. Heißt genau ein Kontakt in Haben so, fehlt ihm die Nummer für die Rolle und widerspricht seine USt-IdNr. nicht, zeigt die Vorschau einen Vorschlag mit drei Wegen: **Zuordnen** gibt ihm die Nummer, **Neu anlegen** legt die Zeile als eigenen Kontakt an, **Überspringen** (vorgewählt) übernimmt nichts. Hat der gleichnamige Kontakt für die Rolle schon eine andere Nummer oder eine andere USt-IdNr., ist er schon einer früheren Zeile vorgeschlagen, schlägt ihn eine andere Zeile über USt-IdNr., Kundennummer oder Personenkonto vor (das geht vor, auch aus einer späteren Zeile) oder heißen mehrere so, wird die Zeile ein eigener Kontakt mit Hinweis.
+- **Vorhandener Kontakt ohne Personenkonto für die Rolle,** mit gleicher USt-IdNr. oder Kundennummer oder mit dem anderen Personenkonto desselben Partners: Die Vorschau zeigt einen Vorschlag. Die Nummer bekommt der Kontakt nur, wenn du ihn mit **Bestätigen** annimmst; er wird dabei Kunde bzw. Lieferant, sonst ändert sich nichts an ihm. Ohne Bestätigung überspringt Haben die Zeile und legt keinen zweiten Kontakt an.
+- **Fehler:** Trägt ein Kontakt mit anderer USt-IdNr. die Nummer oder dieselbe Kundennummer schon, hat der passende Kontakt für diese Rolle eine andere Nummer oder passen mehrere Kontakte, übernimmt Haben die Zeile nicht. Eine Nummer, die schon in einem DATEV-Export stand, bleibt fest. Eine Nummer, die Haben für einen gelöschten Kontakt aus dem [sevDesk-Umzug](sevdesk.md#kontaktrollen-und-nummern-prüfen) freihält, übernimmt Haben ebenfalls nicht.
 
 ## Artikel
+
+Unter **Vorhandene Artikel** ist **Vorhandene überspringen** voreingestellt: Wie bei den anderen Importarten bleiben gefundene Artikel unverändert. Mit **Vorhandene aktualisieren** ordnet Haben eine Zeile mit Artikelnummer dem bestehenden Artikel mit derselben Nummer zu, auch wenn dieser archiviert ist. Der Archivierungsstatus bleibt dabei unverändert. Die Vorschau zeigt dann **Neu**, **Geändert**, **Unverändert**, **Dublette** oder **Fehler** und nennt bei Änderungen die abweichenden Importfelder.
+
+Ohne Artikelnummer bleibt die bisherige Dublettenregel über die Bezeichnung bestehen; Haben aktualisiert einen solchen Artikel nicht automatisch. Doppelte Artikelnummern in einer Datei und Nummern, die im Katalog nicht eindeutig sind, sind Fehler. Beim Aktualisieren schreibt Haben nur die Felder aus der Datei; Angaben wie **Kosten für § 35a EStG** bleiben erhalten. Bereits in Rechnungen übernommene Positionen ändert ein Artikelimport nicht.
 
 | Feld | Spaltennamen, die Haben vorschlägt | Prüfung |
 | --- | --- | --- |
 | Artikelnummer | Artikelnummer, Art.-Nr., Produktnummer | |
 | Bezeichnung | Bezeichnung, Titel, Artikelname, Name | Pflicht |
 | Beschreibung | Beschreibung, Langtext | Mehrzeilig, bis 2000 Zeichen; der Text zur Position |
-| Einheit | Einheit, Mengeneinheit | Std., Tag, Monat, Stk., Psch. oder km, auch ausgeschrieben („Stunde“, „Stück“, „pauschal“). Leer ist Stück |
+| Bezeichnung englisch | Bezeichnung englisch, Bezeichnung EN, Englische Bezeichnung | Für [Rechnungen auf Englisch](rechnungen.md#rechnungen-auf-englisch); leer ist die deutsche |
+| Beschreibung englisch | Beschreibung englisch, Beschreibung EN, Englische Beschreibung | Mehrzeilig, bis 2000 Zeichen; leer ist die deutsche |
+| Einheit | Einheit, Mengeneinheit | Std., Tag, Monat, Stk., Psch. oder km, auch ausgeschrieben („Stunde“, „Stück“, „pauschal“), oder eine [eigene Einheit](rechnungen.md#eigene-einheiten) mit ihrer Bezeichnung; eine neue legst du vor dem Import an. Leer ist Stück |
 | Nettopreis | Nettopreis, Preis netto, Einzelpreis, Preis | |
 | Bruttopreis | Bruttopreis, Preis brutto | Nur ohne Nettopreis: dann ein Artikel mit Endpreis |
 | Steuersatz | Umsatzsteuer, Steuersatz, Steuerart, USt, MwSt | Pflicht, ohne stille Vorgabe: Kleinunternehmer brauchen 0 %, alle anderen meist 19 % |
 | Notiz | Notiz, Bemerkung | |
 
+Die Vorgabe **Kosten für § 35a EStG** kennt der Import nicht; importierte Artikel kommen als „Material und Sonstiges“ an. Arbeit, Maschinen und Fahrt stellst du danach im Artikel um ([Arbeits-, Maschinen- und Fahrtkosten](rechnungen.md#arbeits--maschinen--und-fahrtkosten--35a-estg)).
+
 Die Namen folgen der [Mustervorlage für Produkte und Services](https://help.lexware.de/de-form/articles/548269-produkte-und-services-per-csv-datei-importieren) von Lexware Office. Deren Spalte „Verkaufspreis“ ist netto oder brutto, je nachdem, was in Lexware Office unter den Allgemeinen Einstellungen steht. Haben ordnet sie deshalb nicht selbst zu; du wählst sie in der Vorschau als Netto- oder Bruttopreis.
 
 Stehen Netto- und Bruttopreis da, wie im Export von Lexware Office, gilt der Nettopreis, und der Bruttopreis muss auf einen Cent genau dazu passen. Sonst wäre unklar, welcher stimmt, und Haben übernimmt die Zeile nicht.
+
+Artikel aus FastBill und sevDesk holt Haben ohne Datei über die API, siehe [Umzug aus FastBill](fastbill.md#artikel) und [Umzug aus sevDesk](sevdesk.md#artikel).
 
 ## Anlagen
 
@@ -108,12 +146,16 @@ Der Import ist eine [Übernahme aus der bisherigen Buchhaltung](anlagen.md#über
 | Art | Art, Anlagenart, Kategorie | Fahrzeug (auch Pkw, Lkw), Computer (auch Hardware, Software, Laptop), Büromöbel, Sonstige Transportmittel (auch Anhänger, Lastenrad; ein Transporter ist ein Fahrzeug), Sonstiges. Leer ist Sonstiges |
 | Abschreibung | Abschreibung, AfA-Art, AfA-Methode | linear, degressiv, Elektro (§ 7 Abs. 2a EStG, nur Fahrzeuge im Einzelunternehmen), GWG, Sammelposten oder digital (Computer mit einem Jahr). Leer: der Vorschlag zur Art ([Art und Abschreibung](anlagen.md#art-und-abschreibung)) |
 | Anschaffungsdatum | Anschaffungsdatum, Kaufdatum, Zugangsdatum | Pflicht, vor dem Stichtag |
-| Anschaffungskosten | Anschaffungskosten, AK, AHK | Pflicht, netto |
+| Anschaffungskosten | Anschaffungskosten, AK, AHK | Pflicht; Anschaffungskosten aus der bisherigen Buchhaltung ohne damals abziehbare und einschließlich damals nicht abziehbarer Vorsteuer ([§ 9b Abs. 1 EStG](https://www.gesetze-im-internet.de/estg/__9b.html)) |
 | Nutzungsdauer | Nutzungsdauer (Jahre), Nutzungsdauer (Monate) | Bei linearer und degressiver AfA Pflicht; in Jahren auch als Bruchteil, solange ganze Monate herauskommen (`2,5` = 30 Monate) |
 | Degressiver Satz | Degressiver Satz, AfA-Satz | In Prozent (`25`, `23,07`); leer: der Höchstsatz ([Degressive AfA](anlagen.md#degressive-afa)) |
 | Restbuchwert zum Stichtag | Restbuchwert, Buchwert | Buchwert am Tag vor dem Stichtag, also zum 31.12. des Vorjahres |
 | Bisherige AfA | bisherige AfA, kumulierte AfA | Statt des Restbuchwerts: Anschaffungskosten minus bisherige AfA. Stehen beide da, müssen sie zusammenpassen |
 | Notiz | Notiz, Bemerkung, Inventarnummer | |
+
+Bei der Dublettenprüfung vergleicht Haben Bezeichnung, Anschaffungsdatum und Anschaffungskosten. Ist die Notiz oder Inventarnummer in der Importzeile ausgefüllt, muss sie ebenfalls übereinstimmen. So kannst du baugleiche Anlagen mit unterschiedlichen Inventarnummern einzeln übernehmen.
+
+Steht dieselbe Anlage mit und ohne Inventarnummer oder Notiz in einer Datei, zählt die Zeile ohne diese Angabe als Dublette. Die Zeilen mit verschiedenen Inventarnummern bleiben einzeln sichtbar.
 
 Lexware Office liefert das Anlagenverzeichnis weder über die Schnittstelle noch als Datei; die Liste schreibst du aus dem Anlagenverzeichnis ab oder exportierst sie aus der bisherigen Buchhaltung.
 
@@ -123,7 +165,7 @@ Die Übernahme erzeugt keine Buchung. Wie bei einer von Hand übernommenen Anlag
 
 ### Was der Import ablehnt
 
-Haben übernimmt nur, was das Anlagenverzeichnis fachlich richtig abbilden kann. Diese Fälle lehnt der Import ab, weil Haben sonst im Jahr des Stichtags abschriebe, was in frühere Jahre gehört, oder ein schon gebuchtes Jahr änderte:
+Diese Fälle lehnt der Import ab, weil Haben sonst im Jahr des Stichtags abschriebe, was in frühere Jahre gehört, oder ein schon gebuchtes Jahr änderte:
 
 | Fall | Warum |
 | --- | --- |

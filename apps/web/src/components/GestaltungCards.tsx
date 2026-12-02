@@ -5,13 +5,14 @@ import type { BackgroundPages, LetterheadDesign } from "@haben/core";
 import { useAction } from "../lib/use-action.ts";
 import { deleteBackground, getBackground, saveLetterheadDesign, uploadBackground } from "../server/functions/logo.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
-import { DesignOptionFields, Segmented, useDesignDraft } from "./DesignPanel.tsx";
+import { DesignOptionFields, useDesignDraft } from "./DesignPanel.tsx";
+import { Segmented } from "./Segmented.tsx";
 import { ImageUpload } from "./ImageUpload.tsx";
 import { layoutHint, LayoutHintText, layoutHintId, type LayoutHints } from "./LayoutHint.tsx";
 import { LogoUpload } from "./LogoUpload.tsx";
 import { NoticeBanner } from "./NoticeBanner.tsx";
 
-/** Größe und Seite des Logos und die Schalter, auch ohne einen Beleg geöffnet zu haben */
+/** Größe und Stelle des Logos und die Schalter, auch ohne einen Beleg geöffnet zu haben */
 export function LetterheadOptionsCard({ design, logo, hints }: { design: LetterheadDesign; logo: string | null; hints?: LayoutHints | undefined }) {
   const draft = useDesignDraft(design);
   const router = useRouter();
@@ -64,6 +65,8 @@ const BACKGROUND_TEXTS = {
   replace: "Anderes Briefpapier wählen",
   saved: "Briefpapier gespeichert. Es gilt für alles, was ab jetzt erzeugt wird.",
   removed: "Briefpapier entfernt.",
+  removeConsequence:
+    "Was ab jetzt erzeugt wird, steht auf weißem Papier, und die Fußzeile ist wieder zu sehen; schon festgeschriebene Belege behalten ihr PDF. Zurück kommt es nur, indem du es neu hochlädst.",
   tooBig: "Das Briefpapier darf höchstens 2 MB groß sein.",
 };
 
@@ -130,14 +133,17 @@ export function LetterheadBackgroundCard({
         }}
       />
       <LayoutHintText option="background" hint={backgroundHint} />
-      <Segmented
-        label="Seiten mit Briefpapier"
-        options={BACKGROUND_PAGE_OPTIONS}
-        value={draft.design.backgroundPages}
-        onChange={(backgroundPages) => draft.set({ backgroundPages })}
-        disabled={pagesHint?.aus}
-        describedBy={layoutHintId("backgroundPages", pagesHint)}
-      />
+      <fieldset className="field">
+        <legend>Seiten mit Briefpapier</legend>
+        <Segmented
+          label="Seiten mit Briefpapier"
+          options={BACKGROUND_PAGE_OPTIONS}
+          value={draft.design.backgroundPages}
+          onChange={(backgroundPages) => draft.set({ backgroundPages })}
+          disabled={pagesHint?.aus}
+          describedBy={layoutHintId("backgroundPages", pagesHint)}
+        />
+      </fieldset>
       <LayoutHintText option="backgroundPages" hint={pagesHint} />
       <label className="checkbox">
         <input

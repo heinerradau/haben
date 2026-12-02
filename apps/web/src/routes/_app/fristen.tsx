@@ -1,14 +1,16 @@
-import { tageBis } from "@haben/core";
+import { fristUeberfaellig, tageBis } from "@haben/core";
 import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { formatDate } from "../../lib/format.ts";
+import { FristStatus } from "../../components/FristStatus.tsx";
 import { NoticeBanner } from "../../components/NoticeBanner.tsx";
 import { useAction } from "../../lib/use-action.ts";
 import { createFristenAbo, getFristen, reactivateFristenAbo, revokeFristenAbo } from "../../server/functions/fristen.ts";
 import styles from "../../styles/auswertungen.css?url";
 import { Field } from "../../components/Field.tsx";
+import { menueGruppe } from "../../lib/menue-gruppe.ts";
 
 export const Route = createFileRoute("/_app/fristen")({
   loader: () => getFristen(),
@@ -32,24 +34,24 @@ const ART_LABEL: Record<Frist["art"], string> = {
   sv: "Sozialversicherung",
 };
 
-function wann(datum: string, today: string): string {
-  const tage = tageBis(datum, today);
-  if (tage === 0) return "heute";
-  if (tage === 1) return "morgen";
-  if (tage < 0) return `seit ${-tage} Tag${tage === -1 ? "" : "en"}`;
-  return `in ${tage} Tagen`;
-}
+const ART_KLARTEXT: Record<Frist["art"], string> = {
+  ustva: "Umsatzsteuer melden und zahlen",
+  zm: "Leistungen und Lieferungen an Firmen im EU-Ausland melden",
+  kapest: "Steuer auf Gewinnausschüttungen anmelden und zahlen",
+  lsta: "Lohnsteuer deiner Mitarbeiter anmelden und zahlen",
+  lstb: "Jahresbescheinigung über den Lohn je Mitarbeiter",
+  erklaerung: "Steuererklärung für das ganze Jahr",
+  vorauszahlung: "Einkommensteuer im Voraus, wenn das Finanzamt sie festsetzt",
+  einspruch: "Einspruch gegen einen Bescheid einlegen",
+  zertifikat: "Zertifikat für das Senden an ELSTER erneuern",
+  sv: "Beiträge und Meldungen für Mitarbeiter an die Sozialversicherung",
+};
 
 function FristRow({ frist, today }: { frist: Frist; today: string }) {
-  const tage = tageBis(frist.datum, today);
-  const dringend = frist.status === "offen" && tage <= 7;
   return (
     <tr>
       <td data-label="Datum" style={{ whiteSpace: "nowrap" }}>
         {formatDate(frist.datum)}
-        <div className="small" style={{ color: dringend ? "var(--danger-ink)" : "var(--muted)", fontWeight: dringend ? 600 : 400 }}>
-          {frist.status === "erledigt" ? "erledigt" : wann(frist.datum, today)}
-        </div>
       </td>
       <td data-label="Frist">
         <a href={frist.link} style={{ fontWeight: 500 }}>
@@ -57,8 +59,12 @@ function FristRow({ frist, today }: { frist: Frist; today: string }) {
         </a>
         <div className="small muted">{frist.detail}</div>
       </td>
-      <td data-label="Art">
-        <span className={`pill${frist.status === "erledigt" ? " pill-ok" : frist.status === "hinweis" ? " pill-info" : ""}`}>{ART_LABEL[frist.art]}</span>
+      <td data-label="Art" className="small">
+        {ART_LABEL[frist.art]}
+        <div className="muted">{ART_KLARTEXT[frist.art]}</div>
+      </td>
+      <td data-label="Status">
+        <FristStatus frist={frist} today={today} />
       </td>
     </tr>
   );
@@ -89,8 +95,11 @@ function Gruppe({ titel, fristen, today, leer, kurz }: { titel: string; fristen:
                 Datum
               </th>
               <th scope="col">Frist</th>
-              <th scope="col" style={{ width: 130 }}>
+              <th scope="col" style={{ width: 220 }}>
                 Art
+              </th>
+              <th scope="col" style={{ width: 150 }}>
+                Status
               </th>
             </tr>
           </thead>
@@ -113,7 +122,7 @@ function Gruppe({ titel, fristen, today, leer, kurz }: { titel: string; fristen:
 function FristenPage() {
   const { today, fristen } = Route.useLoaderData();
   const bald = (f: Frist) => tageBis(f.datum, today) <= 30;
-  const ueberfaellig = fristen.filter((f) => f.status === "offen" && f.datum < today);
+  const ueberfaellig = fristen.filter((f) => fristUeberfaellig(f, today));
   const naechste = fristen.filter((f) => f.status !== "erledigt" && f.datum >= today && bald(f));
   const spaeter = fristen.filter((f) => f.status !== "erledigt" && !bald(f));
   const erledigt = fristen.filter((f) => f.status === "erledigt").reverse();
@@ -122,14 +131,14 @@ function FristenPage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Steuertermine</div>
+          <div className="eyebrow">{menueGruppe("/fristen")}</div>
           <h1>Fristen</h1>
         </div>
       </div>
       <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
-        Voranmeldungen, Jahreserklärungen, Vorauszahlungen, Einspruchsfristen aus dem <Link to="/finanzamt">ELSTER-Postfach</Link> und der Ablauf des
-        Zertifikats, dazu Beitragsnachweise und Meldungen im <Link to="/sv-meldeportal">SV-Meldeportal</Link>. Fällt eine Steuerfrist auf ein Wochenende oder
-        einen Feiertag, gilt der nächste Werktag. Erledigt ist, was echt übermittelt oder als im Portal abgegeben vermerkt ist.
+        Steuertermine: Voranmeldungen, Jahreserklärungen, Vorauszahlungen, Einspruchsfristen aus dem <Link to="/finanzamt">ELSTER-Postfach</Link> und der Ablauf
+        des Zertifikats, dazu Beitragsnachweise und Meldungen im <Link to="/sv-meldeportal">SV-Meldeportal</Link>. Fällt eine Steuerfrist auf ein Wochenende
+        oder einen Feiertag, gilt der nächste Werktag. Erledigt ist, was echt übermittelt oder als im Portal abgegeben vermerkt ist.
       </p>
       <div className="stack" style={{ gap: 16 }}>
         {ueberfaellig.length > 0 && <Gruppe titel="Überfällig" fristen={ueberfaellig} today={today} />}
@@ -238,12 +247,12 @@ function KalenderAbo() {
             {(control) => <input {...control} readOnly value={url} onFocus={(e) => e.currentTarget.select()} />}
           </Field>
           <div className="actions" style={{ flexWrap: "wrap" }}>
-            <button type="button" className="btn btn-primary" onClick={() => void navigator.clipboard?.writeText(url).then(() => setCopied(true))}>
-              {copied ? "Kopiert" : "Link kopieren"}
-            </button>
             <a className="btn" href={url.replace(/^https?:/, "webcal:")}>
               Im Kalender öffnen
             </a>
+            <button type="button" className="btn btn-primary" onClick={() => void navigator.clipboard?.writeText(url).then(() => setCopied(true))}>
+              {copied ? "Kopiert" : "Link kopieren"}
+            </button>
           </div>
           <p className="small muted" style={{ margin: 0 }}>
             Wer den Link hat, sieht deine Fristen. Gib ihn nicht weiter; ein neuer Link macht den alten ungültig.

@@ -2,13 +2,22 @@ import nodemailer from "nodemailer";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
-type Sent = { to: string; bcc?: string; subject: string; text: string; html: string; attachments?: { filename: string; contentType: string }[] };
+type Sent = {
+  to: string;
+  bcc?: string;
+  replyTo?: string;
+  subject: string;
+  text: string;
+  html: string;
+  attachments?: { filename: string; contentType: string }[];
+};
 
 describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres)", () => {
   let invoiceMail: typeof import("./invoice-mail.ts");
   let mail: typeof import("../mail/mail.ts");
-  let invoices: typeof import("./invoices.ts");
+  let invoices: typeof import("./index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let dunning: typeof import("./dunning.ts");
   let recurring: typeof import("./recurring.ts");
@@ -23,7 +32,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     sql = await setupTestDb();
     invoiceMail = await import("./invoice-mail.ts");
     mail = await import("../mail/mail.ts");
-    invoices = await import("./invoices.ts");
+    invoices = await import("./index.ts");
     contacts = await import("../stammdaten/contacts.ts");
     dunning = await import("./dunning.ts");
     recurring = await import("./recurring.ts");
@@ -35,7 +44,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
           sent.push(message);
           return transport.sendMail(message);
         },
-      } as unknown as ReturnType<typeof nodemailer.createTransport>;
+      };
     });
   }, 30_000);
 
@@ -66,7 +75,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
       note: "",
       lines: [{ description: "Beratung", quantity: 1000, unit: "Psch.", unitPrice: 100_000, taxRate: 1900 }],
     });
-    return (await invoices.finalizeInvoice(actor, draft.id)).id;
+    return (await invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand)).id;
   }
 
   beforeEach(async () => {
@@ -99,7 +108,8 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     expect(before.configured).toBe(false);
     await expect(invoiceMail.sendInvoiceMail(actor, invoiceId, { to: "a@example.com", subject: "x", body: "y" })).rejects.toThrow(/kein E-Mail-Zugang/);
 
-    await mail.saveMailSettings(actor, settings);
+    // Antworten der Kunden gehen an die eingestellte Adresse statt an den Absender (#2045)
+    await mail.saveMailSettings(actor, { ...settings, replyTo: "antworten@testfirma.example" });
     const draft = await invoiceMail.invoiceMailDraft(invoiceId);
     expect(draft).toMatchObject({
       to: "buchhaltung@nordwerk.example",
@@ -115,10 +125,11 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
       body: draft.body,
       copyToMe: true,
     });
-    expect(result).toEqual({ ok: true, error: null });
+    expect(result).toEqual({ ok: true, error: null, sentFolderError: null });
     expect(sent[0]).toMatchObject({
       to: "buchhaltung@nordwerk.example, chef@nordwerk.example",
       bcc: "rechnung@testfirma.example",
+      replyTo: "antworten@testfirma.example",
       subject: "Rechnung 2026-001 von Testfirma",
     });
     expect(sent[0]!.attachments!.map((a) => [a.filename, a.contentType])).toEqual([["Rechnung-2026-001.pdf", "application/pdf"]]);
@@ -192,7 +203,11 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
 
     // Fehler des Servers landen im Protokoll, nicht als Ausnahme
     fail = true;
-    expect(await invoiceMail.sendInvoiceMail(actor, xr, { to: "a@example.com", subject: "s", body: "b" })).toEqual({ ok: false, error: "Postfach voll" });
+    expect(await invoiceMail.sendInvoiceMail(actor, xr, { to: "a@example.com", subject: "s", body: "b" })).toEqual({
+      ok: false,
+      error: "Postfach voll",
+      sentFolderError: null,
+    });
     expect((await invoiceMail.mailsForInvoice(xr))[0]).toMatchObject({ ok: false, error: "Postfach voll" });
     expect(await invoiceMail.invoicesSentByMail()).toEqual(new Set());
 
@@ -215,7 +230,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     });
     await expect(invoiceMail.quoteMailDraft(draft.id)).rejects.toThrow(/Nur festgeschriebene Angebote/);
     const quote = await quotes.finalizeQuote(actor, draft.id);
-    await mail.saveMailSettings(actor, settings);
+    await mail.saveMailSettings(actor, { ...settings, replyTo: "antworten@testfirma.example" });
     const prepared = await invoiceMail.quoteMailDraft(quote.id);
     expect(prepared).toMatchObject({
       to: "buchhaltung@nordwerk.example",
@@ -226,8 +241,10 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     expect(await invoiceMail.sendQuoteMail(actor, quote.id, { to: prepared.to, subject: prepared.subject, body: prepared.body })).toEqual({
       ok: true,
       error: null,
+      sentFolderError: null,
     });
     expect(sent[0]!.attachments!.map((a) => a.filename)).toEqual(["Angebot-AN-2026-001.pdf"]);
+    expect(sent[0]!.replyTo).toBe("antworten@testfirma.example");
     expect(await invoiceMail.mailsForQuote(quote.id)).toEqual([expect.objectContaining({ recipient: "buchhaltung@nordwerk.example", ok: true })]);
     expect(await invoiceMail.quotesSentByMail()).toEqual(new Set([quote.id]));
     expect(await invoiceMail.mailsForInvoice(invoiceId)).toEqual([]);
@@ -282,7 +299,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
 
     const draft = await quotes.quoteToInvoice(actor, quote.id, "2026-09-10");
     expect(draft).toMatchObject({ language: "en", note: "As per our quote AN-2026-001 of 1 Sept 2026." });
-    const invoice = await invoices.finalizeInvoice(actor, draft.id);
+    const invoice = await invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
     const invoiceDraft = await invoiceMail.invoiceMailDraft(invoice.id);
     // Die deutsche Vorlage gilt nicht für englische Rechnungen; ohne englische Rechnungsvorlage der Standardtext
     expect(invoiceDraft.subject).toBe("Invoice 2026-002 from Testfirma");
@@ -325,7 +342,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
       variant: "abschlag",
       lines: [{ description: "1. Abschlag", quantity: 1000, unit: "Psch.", unitPrice: 30_000, taxRate: 1900 }],
     });
-    const final = await invoices.finalizeInvoice(actor, abschlag.id);
+    const final = await invoices.finalizeInvoice(actor, abschlag.id, kleinunternehmerStand);
     // Betreff aus der Abschlagsvorlage, Text aus der allgemeinen Rechnungsvorlage
     expect(await invoiceMail.invoiceMailDraft(final.id)).toMatchObject({ subject: `Abschlag ${final.number}`, body: "Allgemein Abschlagsrechnung" });
     expect((await invoiceMail.invoiceMailDraft(invoiceId)).subject).toBe("Rechnung 2026-001");
@@ -346,8 +363,31 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     await expect(mail.saveMailSettings(actor, { ...settings, templates: { "mahnung:en": { subject: "x", body: "" } } })).rejects.toThrow(/Unbekannte Vorlage/);
   });
 
+  it("Mahnung: {kunde} nennt den heutigen Namen des Kontakts wie das PDF der Mahnung", async () => {
+    await mail.saveMailSettings(actor, { ...settings, templates: { "mahnung:de": { subject: "Mahnung für {kunde}", body: "" } } });
+    await contacts.updateContact(actor, contactId, {
+      kundennummer: "10001",
+      name: "Nordwerk Software AG",
+      strasse: "Hafenstraße 5",
+      plz: "20457",
+      ort: "Hamburg",
+      land: "DE",
+      email: "buchhaltung@nordwerk.example",
+      ustId: "",
+      iban: "",
+      leitwegId: "",
+      defaultFormat: null,
+    });
+    const created = await dunning.createDunning(
+      actor,
+      { invoiceId, level: 1, dueDate: "2026-10-25", fee: 0, flatFee: false, interest: null, intro: "Bitte zahlen.", closing: "" },
+      "2026-10-15",
+    );
+    expect((await invoiceMail.dunningMailDraft(created.id)).subject).toBe("Mahnung für Nordwerk Software AG");
+  });
+
   it("schickt Mahnungen mit eigenem PDF", async () => {
-    await mail.saveMailSettings(actor, settings);
+    await mail.saveMailSettings(actor, { ...settings, replyTo: "antworten@testfirma.example" });
     const created = await dunning.createDunning(
       actor,
       { invoiceId, level: 1, dueDate: "2026-10-25", fee: 0, flatFee: false, interest: null, intro: "Bitte zahlen.", closing: "" },
@@ -360,6 +400,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     expect(draft.attachments).toEqual(["Zahlungserinnerung-2026-001.pdf"]);
     expect((await invoiceMail.sendDunningMail(actor, created.id, { to: draft.to, subject: draft.subject, body: draft.body })).ok).toBe(true);
     expect(sent[0]!.attachments![0]!.filename).toBe("Zahlungserinnerung-2026-001.pdf");
+    expect(sent[0]!.replyTo).toBe("antworten@testfirma.example");
     expect((await invoiceMail.mailsForInvoice(invoiceId))[0]).toMatchObject({ kind: "mahnung", dunningId: created.id });
   });
 
@@ -374,7 +415,7 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
       taxTreatment: "regulaer" as const,
       exemptionReason: "",
       lines: [{ description: "Wartung", quantity: 1000, unit: "Psch." as const, unitPrice: 10_000, taxRate: 1900 as const }],
-      intervalMonths: 1 as const,
+      recurrence: "P1M" as const,
       nextDate: "2026-10-01",
       endDate: null,
       servicePeriod: "laufend" as const,
@@ -383,12 +424,12 @@ describe.skipIf(!testDatabaseUrl)("Rechnungen und Mahnungen per E-Mail (Postgres
     };
     const vorlage = await recurring.createRecurring(actor, base);
     // Ohne E-Mail-Zugang: festgeschrieben, aber Fehler vermerkt
-    let run = await recurring.runDueRecurring("2026-10-01");
+    let run = await recurring.runDueRecurring("2026-10-01", kleinunternehmerStand);
     expect(run).toMatchObject({ created: 1, finalized: 1, mailed: 0 });
     expect(run.errors[0]).toMatch(/festgeschrieben, E-Mail nicht gesendet: Es ist kein E-Mail-Zugang/);
 
     await mail.saveMailSettings(actor, settings);
-    run = await recurring.runDueRecurring("2026-11-01");
+    run = await recurring.runDueRecurring("2026-11-01", kleinunternehmerStand);
     expect(run).toMatchObject({ created: 1, finalized: 1, mailed: 1, errors: [] });
     expect(sent[0]).toMatchObject({ to: "buchhaltung@nordwerk.example", subject: "Rechnung 2026-003 von Testfirma" });
     const [row] = await sql`select last_error from recurring_invoices where id = ${vorlage.id}`;

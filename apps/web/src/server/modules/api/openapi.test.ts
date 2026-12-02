@@ -50,6 +50,125 @@ describe("OpenAPI-Beschreibung der REST-API", () => {
     expect(collect(doc.components, "$id")).toEqual([]);
   });
 
+  it("beschreibt Artikelabruf, Anlage und Teiländerung mit den passenden Rechten", () => {
+    expect(doc.paths["/artikel"]).toMatchObject({
+      get: {
+        security: [{ token: ["artikel:lesen"] }],
+        responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/ArticleList" } } } } },
+      },
+      post: {
+        security: [{ token: ["artikel:schreiben"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/ArticleCreate" } } } },
+        responses: { 422: { description: "Die Einheit ist in Haben nicht bekannt" } },
+      },
+    });
+    expect(doc.paths["/artikel/{id}"]).toMatchObject({
+      get: { security: [{ token: ["artikel:lesen"] }] },
+      patch: {
+        security: [{ token: ["artikel:schreiben"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/ArticlePatch" } } } },
+        responses: { 422: { description: "Die Einheit ist in Haben nicht bekannt" } },
+      },
+    });
+    expect(doc.components.schemas.ArticleCreate).toMatchObject({
+      additionalProperties: false,
+      required: ["description", "unit", "unitPrice", "taxRate"],
+      properties: { unitPrice: { type: "integer", maximum: 2_147_483_647 } },
+    });
+    expect(doc.components.schemas.ArticlePatch).toMatchObject({ additionalProperties: false });
+    expect(doc.components.schemas.ArticlePatch).not.toHaveProperty("required");
+  });
+
+  it("beschreibt Ändern und Löschen wiederkehrender Vorlagen mit eigenem Recht und Konfliktantwort", () => {
+    expect(doc.paths["/rechnungen/wiederkehrend/{id}"]).toMatchObject({
+      patch: {
+        security: [{ token: ["rechnungen:vorlagen-bearbeiten"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/RecurringInvoicePatch" } } } },
+        responses: { 200: { description: expect.any(String) }, 409: { description: "Die Vorlage ist aktiv" } },
+      },
+      delete: {
+        security: [{ token: ["rechnungen:vorlagen-bearbeiten"] }],
+        responses: { 204: { description: "Gelöscht" }, 409: { description: "Eine aus der Vorlage erzeugte Rechnung oder ein Entwurf ist vorhanden" } },
+      },
+    });
+    expect(doc.components.schemas.RecurringInvoicePatch).toMatchObject({ additionalProperties: false });
+    expect(doc.components.schemas.RecurringInvoicePatch).not.toHaveProperty("required");
+    expect(doc.components.schemas.RecurringInvoicePatch).not.toHaveProperty("properties.active");
+  });
+
+  it("beschreibt den REST-Import von Bankumsätzen mit eigenem Recht, Vertrag als Eingabe und den Fehlern (#306)", () => {
+    expect(doc.paths["/bankimporte"]).toMatchObject({
+      post: {
+        security: [{ token: ["bank:importieren"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/BankImport" } } } },
+        responses: {
+          201: { content: { "application/json": { schema: { $ref: "#/components/schemas/BankImportResult" } } } },
+          200: { content: { "application/json": { schema: { $ref: "#/components/schemas/BankImportResult" } } } },
+        },
+      },
+    });
+    expect(Object.keys((doc.paths["/bankimporte"] as { post: { responses: object } }).post.responses)).toEqual(
+      expect.arrayContaining(["404", "409", "413", "422"]),
+    );
+    expect(doc.paths["/bankquellen"]).toMatchObject({ get: { security: [{ token: ["bank:importieren"] }] } });
+    const lieferung = doc.components.schemas.BankImport as { required: string[]; properties: Record<string, unknown> };
+    expect(lieferung.required).toEqual(
+      expect.arrayContaining(["contractVersion", "provider", "externalAccountId", "idempotencyKey", "coverage", "part", "movements"]),
+    );
+  });
+
+  it("beschreibt Angebote mit eigenen Rechten zum Lesen und für Entwürfe, mit der Art jeder Position", () => {
+    expect(Object.keys(doc.paths["/angebote"]!)).toEqual(["get", "post"]);
+    expect(Object.keys(doc.paths["/angebote/{id}"]!)).toEqual(["get", "patch", "delete"]);
+    expect(doc.paths["/angebote"]).toMatchObject({
+      get: {
+        security: [{ token: ["angebote:lesen"] }],
+        responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/QuoteList" } } } } },
+      },
+      post: {
+        security: [{ token: ["angebote:entwuerfe"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/QuoteDraftCreate" } } } },
+        responses: {
+          200: { content: { "application/json": { schema: { $ref: "#/components/schemas/Quote" } } } },
+          201: { content: { "application/json": { schema: { $ref: "#/components/schemas/Quote" } } } },
+        },
+      },
+    });
+    expect(doc.paths["/angebote/{id}"]).toMatchObject({
+      get: { responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/Quote" } } } } } },
+      patch: {
+        security: [{ token: ["angebote:entwuerfe"] }],
+        requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/QuoteDraftPatch" } } } },
+        responses: { 409: { description: expect.stringMatching(/^Das Angebot ist festgeschrieben, oder Gesamtrabatt bzw\. Zahlungsplan/) } },
+      },
+      delete: { security: [{ token: ["angebote:entwuerfe"] }], responses: { 204: { description: "Gelöscht" } } },
+    });
+    const lines = (doc.components.schemas.Quote as { properties: { lines: unknown } }).properties.lines;
+    expect(JSON.stringify(lines)).toContain('"alternative"');
+    // Rabatte, Zahlungsplan und Ansprechpartner bleiben der Oberfläche vorbehalten
+    const create = doc.components.schemas.QuoteDraftCreate as { additionalProperties: boolean; required: string[]; properties: Record<string, unknown> };
+    expect(create).toMatchObject({ additionalProperties: false, required: ["lines"] });
+    expect(create.properties).toHaveProperty("validUntil");
+    for (const field of ["externalSource", "externalId"]) {
+      expect(create.properties).toHaveProperty(field);
+      expect((doc.components.schemas.QuoteDraftPatch as { properties: object }).properties).not.toHaveProperty(field);
+    }
+    for (const field of ["discount", "paymentPlan", "contactPersonId"]) expect(create.properties).not.toHaveProperty(field);
+    expect(doc.components.schemas.QuoteDraftPatch).not.toHaveProperty("required");
+    const line = doc.components.schemas.QuoteLineInput as { additionalProperties: boolean; properties: Record<string, unknown> };
+    expect(line.additionalProperties).toBe(false);
+    expect(JSON.stringify(line.properties.kind)).toContain('"alternative"');
+    expect(line.properties).not.toHaveProperty("discount");
+  });
+
+  it("nennt für Angebotsentwürfe keine Vorgabe, die der Server nicht nimmt; ein Client, der sie mitschickt, überschriebe den Entwurf", () => {
+    // Anlegen: Kopftext aus den Textbausteinen, Steuer aus den Firmendaten, Sprache des Kontakts, nicht "", regulaer, de
+    const create = doc.components.schemas.QuoteDraftCreate as { properties: Record<string, object> };
+    for (const field of ["intro", "taxTreatment", "language"]) expect(create.properties[field], field).not.toHaveProperty("default");
+    // Ändern: ein ungenanntes Feld bleibt, wie es ist
+    expect(collect(doc.components.schemas.QuoteDraftPatch, "default")).toEqual([]);
+  });
+
   it("beschreibt Einheiten: Cent, Basispunkte, Tausendstel", () => {
     const line = doc.components.schemas.InvoiceLineInput as { properties: Record<string, { description?: string; type?: string }>; required: string[] };
     expect(line.properties.quantity!.description).toMatch(/Tausendsteln/);
@@ -57,6 +176,8 @@ describe("OpenAPI-Beschreibung der REST-API", () => {
     expect(line.properties.unitPrice!.description).toMatch(/Cent/);
     expect(line.properties.taxRate!.description).toMatch(/Basispunkten/);
     expect(line.required).toEqual(expect.arrayContaining(["description", "quantity", "unit", "unitPrice", "taxRate"]));
+    // Seit den eigenen Einheiten (#748) ist die Einheit Text statt Aufzählung; die Beschreibung nennt, was geht
+    expect(line.properties.unit!.description).toMatch(/Std\., Tag, Monat, Stk\., Psch\., km.*eigenen Einheit/);
     const invoice = doc.components.schemas.Invoice as { properties: Record<string, { description?: string }> };
     expect(invoice.properties.gross!.description).toMatch(/Cent/);
     expect(doc.info.description).toMatch(/Basispunkten/);
@@ -114,10 +235,50 @@ describe("OpenAPI-Beschreibung der REST-API", () => {
     expect(form.encoding.datei!.contentType).toBe("text/csv, application/xml, text/xml");
     expect(post).toMatchObject({ security: [{ token: ["bank:einlesen"] }] });
     expect(Object.keys(post.responses)).toEqual(expect.arrayContaining(["200", "404", "413", "415", "422"]));
-    expect((post.responses as Record<string, { description: string }>)["415"]!.description).toMatch(/keine CSV- oder CAMT-Datei/);
+    expect((post.responses as Record<string, { description: string }>)["415"]!.description).toMatch(/kein Kontoauszug \(CSV, CAMT\)/);
     const upload = doc.components.schemas.BankStatementUpload as { required?: string[]; properties: Record<string, unknown> };
     expect(upload.required).toEqual(["konto"]);
     expect(Object.keys(upload.properties).sort()).toEqual(["datei", "file", "konto"]);
+  });
+
+  it("beschreibt Anhänge am Rechnungsentwurf: nur PDF im Feld datei, Lesen und Ändern mit den Rechten der Rechnungen (#272)", () => {
+    type Op = {
+      security: unknown;
+      requestBody?: { content: Record<string, { schema: { $ref: string }; encoding: Record<string, { contentType: string }> }> };
+      responses: Record<string, { description: string }>;
+    };
+    const paths = doc.paths as Record<string, Record<string, Op>>;
+    const collection = paths["/rechnungen/{id}/anhaenge"]!;
+    expect(collection.get!.security).toEqual([{ token: ["rechnungen:lesen"] }]);
+    const post = collection.post!;
+    expect(post.security).toEqual([{ token: ["rechnungen:entwuerfe"] }]);
+    const multipart = post.requestBody!.content["multipart/form-data"]!;
+    expect(multipart.schema.$ref).toBe("#/components/schemas/InvoiceAttachmentUpload");
+    expect(multipart.encoding).toEqual({ datei: { contentType: "application/pdf" } });
+    expect(Object.keys(post.responses)).toEqual(expect.arrayContaining(["200", "201", "409", "413", "415", "422"]));
+    expect(post.responses["415"]!.description).toMatch(/kein PDF/);
+    expect(post.responses["415"]!.description).not.toMatch(/Bild/);
+    const upload = doc.components.schemas.InvoiceAttachmentUpload as { additionalProperties: boolean; required?: string[]; properties: object };
+    expect(upload.additionalProperties).toBe(false);
+    expect(upload.required).toEqual(["datei"]);
+    expect(Object.keys(upload.properties)).toEqual(["datei"]);
+    const remove = paths["/rechnungen/{id}/anhaenge/{anhangId}"]!.delete!;
+    expect(remove.security).toEqual([{ token: ["rechnungen:entwuerfe"] }]);
+    expect(Object.keys(remove.responses)).toEqual(expect.arrayContaining(["204", "404", "409"]));
+    // Der Beleg-Upload behält seine Formate
+    const belege = paths["/belege"]!.post!.requestBody!.content["multipart/form-data"]!;
+    expect(belege.encoding.datei!.contentType).toMatch(/image\/jpeg/);
+  });
+
+  it("jede Vorlage im Pfad ist als Pfadparameter beschrieben, auch {anhangId}", () => {
+    const paths = doc.paths as Record<string, Record<string, { parameters?: { name: string; in: string }[] }>>;
+    for (const [path, operations] of Object.entries(paths)) {
+      const expected = [...path.matchAll(/\{(\w+)\}/g)].map(([, name]) => name);
+      for (const [method, op] of Object.entries(operations)) {
+        const declared = (op.parameters ?? []).filter((p) => p.in === "path").map((p) => p.name);
+        expect(declared, `${method.toUpperCase()} ${path}`).toEqual(expected);
+      }
+    }
   });
 
   it("Listen haben Query-Parameter mit Grenzen", () => {

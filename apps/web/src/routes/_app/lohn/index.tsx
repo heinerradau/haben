@@ -10,6 +10,10 @@ import { useAction } from "../../../lib/use-action.ts";
 import { abrechnenFn, getLohn } from "../../../server/functions/lohn.ts";
 import styles from "../../../styles/auswertungen.css?url";
 import { Field } from "../../../components/Field.tsx";
+import { JahrAuswahl, MonatAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { naheJahre, zeitraumSchritt } from "../../../lib/jahre.ts";
+import { Icon } from "../../../components/Icon.tsx";
+import { menueGruppe } from "../../../lib/menue-gruppe.ts";
 
 /*
  * Personal › Lohn: Mitarbeiter und die Abrechnung eines Monats. Haben rechnet Lohnsteuer und Sozialversicherung, hält
@@ -28,37 +32,23 @@ export const Route = createFileRoute("/_app/lohn/")({
 type Data = Awaited<ReturnType<typeof getLohn>>;
 type Zeile = Data["monat"]["zeilen"][number];
 
-const MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"];
-
+/** Monat im Seitenkopf: Monat und Jahr zur Auswahl, die Pfeile blättern nach Monaten, auch über den Jahreswechsel */
 function MonatWahl({ data }: { data: Data }) {
   const navigate = useNavigate();
-  const dieses = currentYear();
-  const jahre = [...new Set([data.monat.year, dieses, dieses - 1])].sort((a, b) => b - a);
+  const zeitraum = { jahr: data.monat.year, code: data.monat.month };
+  const zurueck = zeitraumSchritt(zeitraum, -1);
+  const vor = zeitraumSchritt(zeitraum, 1);
   const gehe = (jahr: number, monat: number) => navigate({ to: "/lohn", search: { jahr, monat } });
   return (
     <div className="actions">
-      <Field label="Monat">
-        {(control) => (
-          <select {...control} value={data.monat.month} onChange={(e) => gehe(data.monat.year, Number(e.target.value))}>
-            {MONATE.map((m, i) => (
-              <option key={m} value={i + 1}>
-                {m}
-              </option>
-            ))}
-          </select>
-        )}
-      </Field>
-      <Field label="Jahr">
-        {(control) => (
-          <select {...control} value={data.monat.year} onChange={(e) => gehe(Number(e.target.value), data.monat.month)}>
-            {jahre.map((j) => (
-              <option key={j} value={j}>
-                {j}
-              </option>
-            ))}
-          </select>
-        )}
-      </Field>
+      <Zeitraumwahl
+        label="Monat wählen"
+        zurueck={zurueck ? { label: zurueck.label, link: { to: "/lohn", search: { jahr: zurueck.ziel.jahr, monat: zurueck.ziel.code } } } : null}
+        vor={vor ? { label: vor.label, link: { to: "/lohn", search: { jahr: vor.ziel.jahr, monat: vor.ziel.code } } } : null}
+      >
+        <MonatAuswahl monat={data.monat.month} onWahl={(monat) => void gehe(data.monat.year, monat)} />
+        <JahrAuswahl jahr={data.monat.year} jahre={naheJahre(data.monat.year)} onWahl={(jahr) => void gehe(jahr, data.monat.month)} />
+      </Zeitraumwahl>
     </div>
   );
 }
@@ -90,6 +80,19 @@ function Abrechnen({ data }: { data: Data }) {
       <h2 id="abrechnen-heading" style={{ margin: 0 }}>
         {data.monat.name} abrechnen
       </h2>
+      {/* Was fehlt, ist eine Warnung mit Symbol, über der Knopfzeile (DESIGN.md, Status und Gesperrte Knöpfe) */}
+      {!data.monat.bundesland && (
+        <div className="banner" role="note">
+          <Icon name="alert" />
+          <span>
+            In den{" "}
+            <Link to="/einstellungen" search={{ bereich: "firma" }}>
+              Firmendaten
+            </Link>{" "}
+            fehlt das Bundesland; davon hängen Kirchensteuer und Pflegeversicherung ab.
+          </span>
+        </div>
+      )}
       <form className="actions" style={{ alignItems: "end" }} onSubmit={absenden} aria-label={`${data.monat.name} abrechnen`}>
         <Field label="Zahltag">{(control) => <input {...control} type="date" value={zahltag} onChange={(e) => setZahltag(e.target.value)} required />}</Field>
         <button type="submit" className="btn btn-primary" disabled={busy || data.employees.length === 0}>
@@ -100,11 +103,6 @@ function Abrechnen({ data }: { data: Data }) {
         {offen > 0 ? `${offen} von ${data.monat.zeilen.length} ohne Abrechnung. ` : ""}
         Legt für jeden Mitarbeiter ohne Abrechnung in diesem Monat einen Entwurf an. Prüfe ihn, sieh dir das PDF an und schreib ihn fest.
       </p>
-      {!data.monat.bundesland && (
-        <div className="banner banner-danger" role="note">
-          In den <Link to="/einstellungen">Firmendaten</Link> fehlt das Bundesland; davon hängen Kirchensteuer und Pflegeversicherung ab.
-        </div>
-      )}
       <NoticeBanner notice={notice} />
     </section>
   );
@@ -161,8 +159,9 @@ function MitarbeiterListe({ data }: { data: Data }) {
       </div>
       {data.employees.length === 0 ? (
         <p className="muted" style={{ margin: 0 }}>
-          Noch keine Mitarbeiter. Haben rechnet {gesellschaft && "Gesellschafter-Geschäftsführer ohne Sozialversicherung, "}Minijobs mit Pauschsteuer und, als
-          Entwurf zum Gegenprüfen, versicherungspflichtig Beschäftigte mit festem Monatsgehalt.
+          Noch keine Mitarbeiter. Den ersten legst du mit „Mitarbeiter anlegen“ an, danach rechnest du jeden Monat mit „Monat abrechnen“ ab. Haben rechnet{" "}
+          {gesellschaft && "Gesellschafter-Geschäftsführer ohne Sozialversicherung, "}Minijobs mit Pauschsteuer und, als Entwurf zum Gegenprüfen, Angestellte
+          mit festem Monatsgehalt und Sozialversicherung. Beispiel: eine Aushilfe im Minijob oder eine Angestellte mit 3.000 € brutto im Monat.
         </p>
       ) : (
         <table className="report-table stack-table">
@@ -216,7 +215,7 @@ function LohnPage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Personal</div>
+          <div className="eyebrow">{menueGruppe("/lohn")}</div>
           <h1>Lohn {data.monat.name}</h1>
         </div>
         <MonatWahl data={data} />

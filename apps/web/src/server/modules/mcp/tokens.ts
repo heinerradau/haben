@@ -1,10 +1,11 @@
 import { currentTokenOwners, requireTokenOwner, takeoverProblem, tokenEvent } from "../../token-responsibility.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, gt, isNull, lt } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
+import { externalInvoiceSources } from "../rechnungen/index.ts";
 import { loadCompany } from "../stammdaten/index.ts";
 
 /*
@@ -14,18 +15,21 @@ import { loadCompany } from "../stammdaten/index.ts";
  * allein seine Rechte (scopes), ein Schalter in den Firmendaten sperrt alle auf einmal.
  *
  * Alles hinter /api/mcp und /api/v1 kennt nur das Ergebnis von authenticateMcp (Zugang mit Rechten), nicht die Art der
- * Anmeldung. Kommt später OAuth für die Connectors aus claude.ai dazu, wird nur diese Funktion erweitert.
+ * Anmeldung: API-Token (hb_) oder Access-Token einer OAuth-Verbindung (hba_, oauth.ts).
  */
 
 export class McpError extends UserError {}
 
 /**
  * Rechte eines Tokens. haben:lesen gilt für die Werkzeuge über MCP und für die Auswertung „Mein Geschäft“ der REST-API
- * (GET /geschaeft), die übrigen für die REST-API. Kein Recht versendet
- * oder meldet ans Finanzamt, und nur belege:buchen schreibt fest: Es bucht einen fertig geprüften Eingangsbeleg genau so,
- * wie der Knopf „Bestätigen und buchen“ es täte, und storniert ihn wie der Knopf „Stornieren“ (Gegenbuchung, nichts
- * wird gelöscht). belege:aendern ändert nur Belege, die noch „Zu prüfen“ sind. Beide Rechte sind nie vorbelegt; wer sie
- * vergibt, überträgt die Prüfung dem Werkzeug und bleibt nach GoBD selbst verantwortlich.
+ * (GET /geschaeft), die übrigen für die REST-API. Festgeschrieben wird über ein Token nur mit diesen Rechten:
+ * - rechnungen:festschreiben schreibt Entwürfe der einen externen Quelle fest, die beim Anlegen in Haben gewählt wird,
+ *   samt Buchung, und versendet sie (#1918); Storno, Korrektur und ELSTER bleiben ein Klick in Haben.
+ * - belege:buchen bucht einen fertig geprüften Eingangsbeleg genau so, wie der Knopf „Bestätigen und buchen“ es täte, und
+ *   storniert ihn wie der Knopf „Stornieren“ (Gegenbuchung, nichts wird gelöscht).
+ * - bank:zuordnen ordnet Bankumsätze zu und bucht dabei fest.
+ * belege:aendern ändert nur Belege, die noch „Zu prüfen“ sind. Keines dieser Rechte ist vorbelegt; wer sie vergibt,
+ * überträgt die Prüfung dem Werkzeug und bleibt nach GoBD selbst verantwortlich.
  */
 export const TOKEN_SCOPES = [
   "haben:lesen",
@@ -33,8 +37,18 @@ export const TOKEN_SCOPES = [
   "kontakte:schreiben",
   "rechnungen:lesen",
   "rechnungen:entwuerfe",
+  "rechnungen:festschreiben",
+  "rechnungen:vorlagen-anlegen",
+  "rechnungen:vorlagen-bearbeiten",
+  "angebote:lesen",
+  "angebote:entwuerfe",
   "belege:lesen",
   "belege:anlegen",
+  "artikel:lesen",
+  "artikel:schreiben",
+  "leistungen:lesen",
+  "leistungen:schreiben",
+  "bank:importieren",
   "belege:auslesen",
   "belege:aendern",
   "belege:buchen",
@@ -51,8 +65,18 @@ export const TOKEN_SCOPE_LABELS: Record<TokenScope, string> = {
   "kontakte:schreiben": "API: Kontakte lesen, anlegen und ändern",
   "rechnungen:lesen": "API: Rechnungen und Entwürfe lesen",
   "rechnungen:entwuerfe": "API: Rechnungen lesen, Entwürfe anlegen, ändern und löschen",
+  "rechnungen:festschreiben": "API: Entwürfe einer externen Quelle festschreiben und auf Wunsch per E-Mail versenden; Storno und Korrektur bleiben in Haben",
+  "rechnungen:vorlagen-anlegen": "API: Vorlagen für wiederkehrende Rechnungen anlegen",
+  "rechnungen:vorlagen-bearbeiten": "API: Pausierte Vorlagen ändern und Vorlagen ohne erzeugte Rechnungen löschen",
+  "angebote:lesen": "API: Angebote und Entwürfe lesen",
+  "angebote:entwuerfe": "API: Angebote lesen, Entwürfe anlegen, ändern und löschen",
   "belege:lesen": "API: Belege lesen",
   "belege:anlegen": "API: Belege lesen und hochladen (landen als „Zu prüfen“)",
+  "artikel:lesen": "API: Katalogartikel lesen",
+  "artikel:schreiben": "API: Katalogartikel lesen, anlegen und ändern",
+  "leistungen:lesen": "API: Leistungseinträge lesen",
+  "leistungen:schreiben": "API: Leistungseinträge lesen, anlegen und löschen (Zeiterfassung)",
+  "bank:importieren": "API: Bankumsätze in freigegebene Quellen liefern; liest keine Umsätze und bucht nichts",
   "belege:auslesen": "API: Belege lesen und selbst ausgelesene Werte liefern (bleiben „Zu prüfen“)",
   "belege:aendern": "API: Belege lesen und Belege ändern, die noch „Zu prüfen“ sind (Kategorie, Beträge, § 13b)",
   "belege:buchen": "API: Belege lesen, fertig geprüfte Belege buchen und gebuchte stornieren (schreibt fest, ohne Klick in Haben)",
@@ -66,7 +90,11 @@ export const TOKEN_SCOPE_LABELS: Record<TokenScope, string> = {
 const IMPLIED: Partial<Record<TokenScope, TokenScope>> = {
   "kontakte:schreiben": "kontakte:lesen",
   "rechnungen:entwuerfe": "rechnungen:lesen",
+  "rechnungen:festschreiben": "rechnungen:lesen",
+  "angebote:entwuerfe": "angebote:lesen",
   "belege:anlegen": "belege:lesen",
+  "artikel:schreiben": "artikel:lesen",
+  "leistungen:schreiben": "leistungen:lesen",
   "belege:auslesen": "belege:lesen",
   "belege:aendern": "belege:lesen",
   "belege:buchen": "belege:lesen",
@@ -78,29 +106,41 @@ export function hasScope(granted: readonly TokenScope[], needed: TokenScope): bo
   return granted.some((scope) => scope === needed || IMPLIED[scope] === needed);
 }
 
-/** Gültigkeit eines neuen Tokens in Tagen */
-export const MCP_TOKEN_DAYS = [30, 90, 365] as const;
-
 const TOKEN_PREFIX = "hb_";
+/** Access-Tokens einer OAuth-Verbindung (oauth.ts); gelten eine Stunde */
+export const OAUTH_ACCESS_PREFIX = "hba_";
 /** Protokoll der Aufrufe so lange aufheben */
 const CALL_RETENTION_DAYS = 90;
 
-export const mcpTokenInputSchema = z.object({
-  name: z.string().trim().min(1, "Bitte einen Namen angeben.").max(80),
-  days: z.union([z.literal(30), z.literal(90), z.literal(365)]),
-  /** Ohne Angabe wie vor der REST-API: nur der KI-Assistent liest */
-  scopes: z
-    .array(z.enum(TOKEN_SCOPES))
-    .min(1, "Bitte mindestens ein Recht wählen.")
-    .default(["haben:lesen"])
-    .transform((scopes) => TOKEN_SCOPES.filter((scope) => scopes.includes(scope))),
-});
+export const mcpTokenInputSchema = z
+  .object({
+    name: z.string().trim().min(1, "Bitte einen Namen angeben.").max(80),
+    days: z.union([z.literal(30), z.literal(90), z.literal(365)]),
+    /** Ohne Angabe wie vor der REST-API: nur der KI-Assistent liest */
+    scopes: z
+      .array(z.enum(TOKEN_SCOPES))
+      .min(1, "Bitte mindestens ein Recht wählen.")
+      .default(["haben:lesen"])
+      .transform((scopes) => TOKEN_SCOPES.filter((scope) => scopes.includes(scope))),
+    /** Nur mit rechnungen:festschreiben: die externe Quelle, deren Entwürfe das Token festschreiben darf */
+    finalizeSource: z.string().trim().max(50).nullish(),
+  })
+  .refine((input) => !input.scopes.includes("rechnungen:festschreiben") || !!input.finalizeSource, {
+    message: "Bitte die Quelle wählen, deren Entwürfe das Token festschreiben darf.",
+    path: ["finalizeSource"],
+  })
+  .transform(({ finalizeSource, ...input }) => ({
+    ...input,
+    finalizeSource: input.scopes.includes("rechnungen:festschreiben") ? finalizeSource! : null,
+  }));
 
 export interface McpAccess {
   tokenId: string;
   /** Name des Zugangs, für Protokoll und Anzeige */
   clientName: string;
   scopes: TokenScope[];
+  /** Externe Quelle für rechnungen:festschreiben, sonst null */
+  finalizeSource: string | null;
 }
 
 const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -116,8 +156,11 @@ export async function setMcpEnabled(actor: string, enabled: boolean): Promise<vo
 
 /** Legt ein Token an; den Klartext gibt es nur in dieser Antwort. */
 export async function createMcpToken(input: z.input<typeof mcpTokenInputSchema>, now = new Date(), actor?: string): Promise<{ id: string; token: string }> {
-  const { name, days, scopes } = mcpTokenInputSchema.parse(input);
+  const { name, days, scopes, finalizeSource } = mcpTokenInputSchema.parse(input);
   if (!(await mcpEnabled())) throw new McpError("Erst den Zugang für KI-Assistenten und API einschalten.");
+  if (finalizeSource && !(await externalInvoiceSources()).includes(finalizeSource)) {
+    throw new McpError(`Aus der Quelle „${finalizeSource}“ gibt es noch keine Rechnungen.`);
+  }
   const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
   if (!actor) throw new McpError("Der verantwortliche Inhaber fehlt.");
   const row = await withActor(actor, async (tx) => {
@@ -131,6 +174,7 @@ export async function createMcpToken(input: z.input<typeof mcpTokenInputSchema>,
         tokenHash: hashToken(token),
         prefix: token.slice(0, TOKEN_PREFIX.length + 4),
         scopes,
+        finalizeSource,
         createdAt: now,
         expiresAt: new Date(now.getTime() + days * 86_400_000),
       })
@@ -165,6 +209,7 @@ export async function listMcpTokens(now = new Date(), actor?: string) {
       name: schema.mcpTokens.name,
       prefix: schema.mcpTokens.prefix,
       scopes: schema.mcpTokens.scopes,
+      finalizeSource: schema.mcpTokens.finalizeSource,
       createdAt: schema.mcpTokens.createdAt,
       expiresAt: schema.mcpTokens.expiresAt,
       lastUsedAt: schema.mcpTokens.lastUsedAt,
@@ -174,6 +219,8 @@ export async function listMcpTokens(now = new Date(), actor?: string) {
       responsibleName: schema.user.name,
       disabledAt: schema.mcpTokens.disabledAt,
       disabledReason: schema.mcpTokens.disabledReason,
+      /** Verbindung per OAuth (Connector in claude.ai) statt selbst angelegtem Token */
+      oauth: sql<boolean>`${schema.mcpTokens.oauthClientId} is not null`,
     })
     .from(schema.mcpTokens)
     .leftJoin(schema.user, eq(schema.user.id, schema.mcpTokens.responsibleId))
@@ -209,23 +256,37 @@ export async function listMcpTokens(now = new Date(), actor?: string) {
 export async function authenticateMcp(request: Request, now = new Date()): Promise<McpAccess | null> {
   const header = request.headers.get("authorization") ?? "";
   const match = /^Bearer\s+(\S+)$/i.exec(header);
-  if (!match || !match[1]!.startsWith(TOKEN_PREFIX)) return null;
+  const token = match?.[1] ?? "";
+  if (!token.startsWith(TOKEN_PREFIX) && !token.startsWith(OAUTH_ACCESS_PREFIX)) return null;
   if (!(await mcpEnabled())) return null;
-  // Gesucht wird über den Hash; ein Vergleich in konstanter Zeit ist damit nicht nötig
+  // Gesucht wird über den Hash; ein Vergleich in konstanter Zeit ist damit nicht nötig. Ein OAuth-Access-Token gilt
+  // zusätzlich nur bis access_expires_at, ein selbst angelegtes Token hat dort nichts stehen.
   const [row] = await db
-    .select({ id: schema.mcpTokens.id, name: schema.mcpTokens.name, scopes: schema.mcpTokens.scopes, responsibleId: schema.mcpTokens.responsibleId })
+    .select({
+      id: schema.mcpTokens.id,
+      name: schema.mcpTokens.name,
+      scopes: schema.mcpTokens.scopes,
+      finalizeSource: schema.mcpTokens.finalizeSource,
+      responsibleId: schema.mcpTokens.responsibleId,
+    })
     .from(schema.mcpTokens)
     .where(
       and(
-        eq(schema.mcpTokens.tokenHash, hashToken(match[1]!)),
+        eq(schema.mcpTokens.tokenHash, hashToken(token)),
         isNull(schema.mcpTokens.revokedAt),
         isNull(schema.mcpTokens.disabledAt),
         gt(schema.mcpTokens.expiresAt, now),
+        or(isNull(schema.mcpTokens.accessExpiresAt), gt(schema.mcpTokens.accessExpiresAt, now)),
       ),
     );
   if (!row?.responsibleId || !(await currentTokenOwners(db, now)).has(row.responsibleId)) return null;
   await db.update(schema.mcpTokens).set({ lastUsedAt: now }).where(eq(schema.mcpTokens.id, row.id));
-  return { tokenId: row.id, clientName: row.name, scopes: row.scopes.filter((s): s is TokenScope => (TOKEN_SCOPES as readonly string[]).includes(s)) };
+  return {
+    tokenId: row.id,
+    clientName: row.name,
+    scopes: row.scopes.filter((s): s is TokenScope => (TOKEN_SCOPES as readonly string[]).includes(s)),
+    finalizeSource: row.finalizeSource,
+  };
 }
 
 /** Ein Werkzeug- oder API-Aufruf ins Protokoll, ohne Eingaben und Ergebnis; Älteres als 90 Tage fällt dabei weg */

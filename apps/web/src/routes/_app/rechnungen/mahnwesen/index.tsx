@@ -2,7 +2,9 @@ import { DUNNING_LEVELS, daysOverdue, formatEuro, type DunningLevel } from "@hab
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { InvoiceTabs } from "../../../../components/InvoiceTabs.tsx";
 import { formatDate } from "../../../../lib/format.ts";
+import { useBereichAktiv } from "../../../../lib/use-bereich.ts";
 import { getOverdue } from "../../../../server/functions/dunning.ts";
+import { fremdeStufe, fristText, tageText } from "./-mahnung-texte.ts";
 
 export const Route = createFileRoute("/_app/rechnungen/mahnwesen/")({
   loader: () => getOverdue(),
@@ -12,12 +14,15 @@ export const Route = createFileRoute("/_app/rechnungen/mahnwesen/")({
 
 function DunningPage() {
   const { items, today } = Route.useLoaderData();
+  const mahnwesen = useBereichAktiv("mahnwesen");
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Verkauf</div>
-          <h1>Rechnungen</h1>
+          <div className="eyebrow">
+            <Link to="/rechnungen">Rechnungen</Link> › Mahnwesen
+          </div>
+          <h1>Mahnwesen</h1>
         </div>
       </div>
       <InvoiceTabs />
@@ -45,7 +50,8 @@ function DunningPage() {
                 </div>
                 <div>{invoice.customer}</div>
                 <div className="small">
-                  {daysOverdue(invoice.dueDate, today)} Tage
+                  {tageText(daysOverdue(invoice.dueDate, today))}
+                  <span className="overdue-word"> überfällig</span>
                   <div className="muted">fällig {formatDate(invoice.dueDate)}</div>
                 </div>
                 <div className="num">{formatEuro(invoice.open)}</div>
@@ -56,16 +62,30 @@ function DunningPage() {
                         {DUNNING_LEVELS[invoice.lastDunning.level as DunningLevel].label}
                       </a>{" "}
                       vom {formatDate(invoice.lastDunning.date)}
-                      <div className="muted">Frist bis {formatDate(invoice.lastDunning.dueDate)}</div>
+                      <div className="muted">{fristText(invoice.waiting, invoice.lastDunning.dueDate)}</div>
+                    </>
+                  ) : invoice.importedDunning ? (
+                    <>
+                      {invoice.importedDunning.fileId ? (
+                        <a href={`/api/archiv/mahnungsdatei/${invoice.importedDunning.fileId}`} target="_blank" rel="noreferrer">
+                          {fremdeStufe(invoice.importedDunning.source, invoice.importedDunning.sourceLevel)}
+                        </a>
+                      ) : (
+                        fremdeStufe(invoice.importedDunning.source, invoice.importedDunning.sourceLevel)
+                      )}{" "}
+                      vom {formatDate(invoice.importedDunning.date)}
+                      {invoice.importedDunning.dueDate && <div className="muted">{fristText(invoice.waiting, invoice.importedDunning.dueDate)}</div>}
                     </>
                   ) : (
                     <span className="muted">noch nicht gemahnt</span>
                   )}
                 </div>
                 <div style={{ textAlign: "right" }}>
-                  <Link to="/rechnungen/mahnwesen/$id" params={{ id: invoice.id }} className={invoice.waiting ? "btn" : "btn btn-primary"}>
-                    {DUNNING_LEVELS[invoice.nextLevel].label}
-                  </Link>
+                  {mahnwesen && (
+                    <Link to="/rechnungen/mahnwesen/$id" params={{ id: invoice.id }} className="btn btn-sm">
+                      {DUNNING_LEVELS[invoice.nextLevel].label}
+                    </Link>
+                  )}
                 </div>
               </div>
             ))}
@@ -73,8 +93,11 @@ function DunningPage() {
         )}
       </section>
       <p className="small muted">
-        Läuft die Frist der letzten Mahnung noch, ist die nächste Stufe hell dargestellt. Mahngebühr, Frist und Basiszinssatz stellst du in den{" "}
-        <Link to="/einstellungen">Einstellungen</Link> ein.
+        Mahngebühr, Frist und Basiszinssatz stellst du in den{" "}
+        <Link to="/einstellungen" search={{ bereich: "firma" }} hash="company-dunning">
+          Einstellungen
+        </Link>{" "}
+        ein.
       </p>
     </>
   );

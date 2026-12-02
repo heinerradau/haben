@@ -1,15 +1,17 @@
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useId, useState, type DragEvent } from "react";
+import { useId, useState, type DragEvent, type Ref } from "react";
 import { belegfoto } from "../lib/belegfoto.ts";
 import { errorMessage } from "../lib/format.ts";
 import { uploadDocuments } from "../server/functions/documents.ts";
+import { Icon } from "./Icon.tsx";
 import { UploadButton } from "./UploadButton.tsx";
 
-const ACCEPT = "application/pdf,image/jpeg,image/png,image/webp,image/heic,.xml,application/xml,text/xml";
+/** Dateien, die Haben als Beleg annimmt (documentFileProblem); auch für „Beleg duplizieren“ */
+export const BELEG_DATEITYPEN = "application/pdf,image/jpeg,image/png,image/webp,image/heic,.xml,application/xml,text/xml";
 
-/** Ablagefläche für Belege: Ziehen und Ablegen, Dateiauswahl oder Kamera (Handy). */
-export function DocumentUpload({ aiAvailable }: { aiAvailable: boolean }) {
+/** Ablagefläche für Belege: Ziehen und Ablegen, Dateiauswahl oder Kamera (Handy). `knopfRef` zeigt auf „Dateien auswählen“. */
+export function DocumentUpload({ aiAvailable, knopfRef }: { aiAvailable: boolean; knopfRef?: Ref<HTMLButtonElement> }) {
   const router = useRouter();
   const upload = useServerFn(uploadDocuments);
   const hintId = useId();
@@ -60,19 +62,7 @@ export function DocumentUpload({ aiAvailable }: { aiAvailable: boolean }) {
         onDragLeave={() => setDragging(false)}
         onDrop={onDrop}
       >
-        <svg
-          width="28"
-          height="28"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" />
-        </svg>
+        <Icon name="upload" size={28} />
         <div style={{ fontWeight: 500 }}>
           {busy ? (
             "Wird abgelegt …"
@@ -88,10 +78,14 @@ export function DocumentUpload({ aiAvailable }: { aiAvailable: boolean }) {
           {aiAvailable ? ", andere Belege liest die KI vor; du bestätigst immer selbst." : "; andere Belege füllst du von Hand aus."}
         </p>
         <div className="actions" style={{ justifyContent: "center" }}>
+          <UploadButton className="btn camera-only" accept="image/*" capture="environment" disabled={busy} inputLabel="Foto aufnehmen" onFiles={send}>
+            Foto aufnehmen
+          </UploadButton>
           <UploadButton
+            knopfRef={knopfRef}
             className="btn btn-primary"
             multiple
-            accept={ACCEPT}
+            accept={BELEG_DATEITYPEN}
             disabled={busy}
             inputLabel="Dateien auswählen"
             aria-describedby={hintId}
@@ -99,19 +93,19 @@ export function DocumentUpload({ aiAvailable }: { aiAvailable: boolean }) {
           >
             Dateien auswählen
           </UploadButton>
-          <UploadButton className="btn camera-only" accept="image/*" capture="environment" disabled={busy} inputLabel="Foto aufnehmen" onFiles={send}>
-            Foto aufnehmen
-          </UploadButton>
         </div>
       </div>
+      {/* Die Rolle am Umschlag: An der Liste selbst nähme sie den Einträgen ihre Liste (axe: listitem) */}
       {messages.length > 0 && (
-        <ul className="upload-messages" role="status">
-          {messages.map((m, i) => (
-            <li key={i} className={`banner banner-${m.tone === "warn" ? "info" : m.tone}`}>
-              {m.text}
-            </li>
-          ))}
-        </ul>
+        <div role="status">
+          <ul className="upload-messages">
+            {messages.map((m, i) => (
+              <li key={i} className={`banner banner-${m.tone === "warn" ? "info" : m.tone}`}>
+                {m.text}
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   );

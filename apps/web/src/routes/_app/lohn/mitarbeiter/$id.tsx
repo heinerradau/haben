@@ -1,6 +1,7 @@
 import { Link, createFileRoute, notFound, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { currentYear, isKapitalgesellschaft } from "@haben/core";
+import { LohnVermerke } from "../../../../components/LohnVermerke.tsx";
 import { beschaeftigungsartenFor, MitarbeiterForm } from "../../../../components/MitarbeiterForm.tsx";
 import { NoticeBanner } from "../../../../components/NoticeBanner.tsx";
 import { useAction } from "../../../../lib/use-action.ts";
@@ -20,7 +21,7 @@ function MitarbeiterPage() {
   const m = Route.useLoaderData();
   const router = useRouter();
   const save = useServerFn(saveMitarbeiterFn);
-  const { busy, notice, setNotice, run } = useAction();
+  const { busy, notice, run } = useAction();
   const gesellschaft = isKapitalgesellschaft(Route.useRouteContext().rechtsform);
   const jahr = currentYear();
   return (
@@ -49,12 +50,10 @@ function MitarbeiterPage() {
           Änderung neu.
         </p>
         <MitarbeiterForm
-          key={m.id}
           initial={m}
           arten={beschaeftigungsartenFor(gesellschaft, m.art)}
           submitLabel="Speichern"
           busy={busy}
-          onError={(text) => setNotice({ tone: "danger", text })}
           onSubmit={(werte) =>
             void run(async () => {
               await save({ data: { id: m.id, data: werte } });
@@ -63,6 +62,7 @@ function MitarbeiterPage() {
           }
         />
         <NoticeBanner notice={notice} />
+        <LohnVermerke id={m.id} vermerke={m.lohnVermerke} />
       </div>
     </>
   );

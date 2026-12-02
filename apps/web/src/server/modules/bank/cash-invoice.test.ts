@@ -3,6 +3,7 @@ import { unzipSync } from "fflate";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 /**
  * Bareinnahme auf eine Ausgangsrechnung im Kassenbuch: gebucht wie die Zuordnung eines Bankumsatzes (Kasse statt Bank),
@@ -10,7 +11,7 @@ import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
  */
 describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", () => {
   let cash: typeof import("./index.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let vat: typeof import("../umsatzsteuer/index.ts");
   let auswertungen: typeof import("../auswertungen/index.ts");
@@ -23,7 +24,7 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
   beforeAll(async () => {
     sql = await setupTestDb();
     cash = await import("./index.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
     vat = await import("../umsatzsteuer/index.ts");
     auswertungen = await import("../auswertungen/index.ts");
@@ -65,7 +66,7 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
       contactId,
       lines: [{ description: "Leistungen September", quantity: 1000, unit: "Psch.", unitPrice: 400_000, taxRate: 1900 }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
   async function balances() {
@@ -125,7 +126,8 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
         );
 
         const rest = await cash.createCashInvoiceEntry(actor, { invoiceId: invoice.id, date: "2026-10-02", amount: 376_000, text: "Quittung 17" }, today);
-        expect(await listed(invoice.id)).toMatchObject({ listStatus: "bezahlt", open: 0 });
+        // Zuletzt bezahlt am Tag der zweiten Barzahlung
+        expect(await listed(invoice.id)).toMatchObject({ listStatus: "bezahlt", open: 0, settledOn: "2026-10-02" });
         expect((await cash.openItems()).some((i) => i.id === invoice.id)).toBe(false);
         expect((await auswertungen.openPositions(today)).receivables).toEqual([]);
         expect(await mahnwesen.overdueInvoices("2026-10-20")).toEqual([]);
@@ -145,14 +147,17 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
         }
         await noDeviations();
         // EÜR: Zufluss am Tag der Bareinnahme
-        const euer = (await reports.euerPayments(2026)).filter((p) => p.kind === "invoice");
-        expect(euer.map((p) => [p.date, p.kind === "invoice" ? p.paid : 0]).sort()).toEqual([
-          ["2026-09-28", 100_000],
-          ["2026-10-02", 376_000],
+        const euer = await reports.euerForYear(2026);
+        expect(euer.einnahmen.filter((l) => l.amount !== 0).map((l) => [l.key, l.amount])).toEqual([
+          ["einnahmenSteuerpflichtig", 400_000],
+          ["vereinnahmteUst", 76_000],
         ]);
-        expect((await cash.invoicePaymentList(invoice.id)).map((p) => [p.via, p.date, p.amount, p.cashNumber, p.reversed])).toEqual([
-          ["bar", "2026-09-28", 100_000, 1, false],
-          ["bar", "2026-10-02", 376_000, 2, false],
+        // Netto je Monat: 1.000,00 € brutto im September, 3.760,00 € im Oktober
+        expect(euer.monthly.einnahmen.slice(8, 10)).toEqual([84_034, 315_966]);
+        // Eine Barzahlung hat keinen Umsatz und bekommt an der Rechnung keinen Link auf die Bank (#1855)
+        expect((await cash.invoicePaymentList(invoice.id)).map((p) => [p.via, p.date, p.amount, p.cashNumber, p.reversed, p.transactionId])).toEqual([
+          ["bar", "2026-09-28", 100_000, 1, false, null],
+          ["bar", "2026-10-02", 376_000, 2, false, null],
         ]);
 
         // Storno der Restzahlung: Gegenzeile mit neuer Nummer und heutigem Datum, Rechnung wieder offen
@@ -211,8 +216,12 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
         }
         await noDeviations([8, 9, 10]);
         // EÜR: Zufluss am Tag der Bareinnahme (§ 11 Abs. 1 EStG)
-        const euer = (await reports.euerPayments(2026)).filter((p) => p.kind === "invoice");
-        expect(euer.map((p) => [p.date, p.kind === "invoice" ? p.paid : 0])).toEqual([["2026-08-20", 476_000]]);
+        const euer = await reports.euerForYear(2026);
+        expect(euer.einnahmen.filter((l) => l.amount !== 0).map((l) => [l.key, l.amount])).toEqual([
+          ["einnahmenSteuerpflichtig", 400_000],
+          ["vereinnahmteUst", 76_000],
+        ]);
+        expect(euer.monthly.einnahmen.slice(7, 9)).toEqual([400_000, 0]);
         expect((await cash.invoicePaymentList(invoice.id)).map((p) => [p.via, p.date, p.amount])).toEqual([["bar", "2026-08-20", 476_000]]);
 
         // Storno wie sonst: Gegenzeile mit heutigem Datum, die Rechnung ist wieder offen
@@ -351,5 +360,16 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme auf eine Rechnung (Postgres)", ()
     await expect(sql`insert into cash_entries (number, date, amount, kind, text) values (99, '2026-10-02', 100, 'rechnung', 'x')`).rejects.toThrow(
       /cash_entries_invoice_kind/,
     );
+  }, 60_000);
+
+  it("„Bezahlt am …“ ohne stornierte Bareinnahme (#2187): Bareinnahme storniert, Rest erneut bar kassiert: „Bezahlt am …“ ist der Tag der gültigen Barzahlung", async () => {
+    await company("SKR03", "ist");
+    const invoice = await finalInvoice();
+    await cash.createCashInvoiceEntry(actor, { invoiceId: invoice.id, date: "2026-09-28", amount: 100_000 }, today);
+    // Rest mit falschem Datum erfasst (02.10.) und am 06.10. storniert; richtig kassiert wurde er am 01.10.
+    const falsch = await cash.createCashInvoiceEntry(actor, { invoiceId: invoice.id, date: "2026-10-02", amount: 376_000 }, today);
+    await cash.reverseCashEntry(actor, falsch.id, today);
+    await cash.createCashInvoiceEntry(actor, { invoiceId: invoice.id, date: "2026-10-01", amount: 376_000 }, today);
+    expect(await listed(invoice.id)).toMatchObject({ listStatus: "bezahlt", open: 0, settledOn: "2026-10-01" });
   }, 60_000);
 });

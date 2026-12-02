@@ -1,6 +1,6 @@
 /*
- * Regeln für das Project „Roadmap“ (https://github.com/users/firsttris/projects/2) und das Schließen von Issues
- * beim Release, ohne Zugriff auf GitHub. Der Ablauf steht in docs/entwicklung.md unter „Issues in der Beschreibung“:
+ * Regeln für das Project „Roadmap Haben“ (https://github.com/orgs/Speicherstadt/projects/3) und das Schließen von Issues
+ * beim Release, ohne Zugriff auf GitHub. Der Ablauf steht in docs/mitwirken.md unter „Issues in der Beschreibung“:
  * `Refs #…` verweist auf einen Teil, `Umgesetzt #…` heißt fertig. Geschlossen wird erst mit einer fertigen Version.
  */
 
@@ -8,9 +8,10 @@
 export const STATUS = ["Später", "Geplant", "In Arbeit", "Im nächsten Release", "Erledigt"] as const;
 export type Status = (typeof STATUS)[number];
 
-/** Code-Blöcke und Inline-Code entfernen: Beispiele wie `Umgesetzt #123` in einer Beschreibung zählen nicht */
+/** Code-Blöcke, Inline-Code und HTML-Kommentare entfernen: Beispiele wie `Umgesetzt #123` zählen nicht */
 export function ohneCode(text: string): string {
   return text
+    .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/```[\s\S]*?```/g, "")
     .replace(/~~~[\s\S]*?~~~/g, "")
     .replace(/`[^`\n]*`/g, "");
@@ -18,10 +19,11 @@ export function ohneCode(text: string): string {
 
 /**
  * Nummern hinter einem Stichwort, auch als Liste: „Umgesetzt #12, #13 und #14“. Verneint („noch nicht
- * umgesetzt #14“) zählt es nicht, sonst schlösse das Release ein offenes Issue.
+ * umgesetzt #14“, auch „nicht vollständig umgesetzt #14“ mit bis zu zwei Wörtern dazwischen) zählt es nicht, sonst
+ * schlösse das Release ein offenes Issue.
  */
 function nummernNach(text: string, stichwort: string): number[] {
-  const muster = new RegExp(`(?<!\\bnicht\\s+)\\b${stichwort}:?\\s+(#\\d+(?:\\s*(?:,|und|&)\\s*#\\d+)*)`, "giu");
+  const muster = new RegExp(`(?<!\\bnicht(?:\\s+[\\p{L}-]+){0,2}\\s+)\\b${stichwort}:?\\s+(#\\d+(?:\\s*(?:,|und|&)\\s*#\\d+)*)`, "giu");
   const nummern = [...text.matchAll(muster)].flatMap((treffer) => [...treffer[1].matchAll(/#(\d+)/g)].map((nummer) => Number(nummer[1])));
   return [...new Set(nummern)];
 }
@@ -98,17 +100,29 @@ export function vorigeFertigeVersion(tags: string[], tag: string): string | null
   return vorher.at(-1) ?? null;
 }
 
+/** Nummer des Pull Requests aus der ersten Zeile eines Squash-Commits („… (#1441)“), sonst null */
+export function prNummer(nachricht: string): number | null {
+  const pr = /\(#(\d+)\)\s*$/.exec(nachricht.split("\n")[0])?.[1];
+  return pr ? Number(pr) : null;
+}
+
 /**
  * Issues, die ein Release schließt, mit den Pull Requests, die sie umgesetzt haben. Die Nachricht eines
  * Squash-Commits auf main ist die PR-Beschreibung, ihre erste Zeile endet mit „(#PR)“.
+ *
+ * `beschreibungen` sind die heutigen Beschreibungen dieser Pull Requests. Wer `Refs #…` erst nach dem Merge zu
+ * `Umgesetzt #…` macht, ändert den Commit nicht mehr; mit der heutigen Beschreibung zählt es trotzdem. Nur ein
+ * Issue, das der Commit schon mit `Refs` nennt, kann so umgesetzt werden: Ein später ergänztes Issue schließt nichts.
  */
-export function zuSchliessen(commits: string[]): Map<number, number[]> {
+export function zuSchliessen(commits: string[], beschreibungen: ReadonlyMap<number, string> = new Map()): Map<number, number[]> {
   const ergebnis = new Map<number, number[]>();
   for (const nachricht of commits) {
-    const pr = /\(#(\d+)\)\s*$/.exec(nachricht.split("\n")[0])?.[1];
-    for (const issue of verweise(nachricht).umgesetzt) {
+    const pr = prNummer(nachricht);
+    const imCommit = verweise(nachricht);
+    const heute = pr === null ? [] : verweise(beschreibungen.get(pr) ?? "").umgesetzt.filter((issue) => imCommit.refs.includes(issue));
+    for (const issue of new Set([...imCommit.umgesetzt, ...heute])) {
       const prs = ergebnis.get(issue) ?? [];
-      if (pr && !prs.includes(Number(pr))) prs.push(Number(pr));
+      if (pr !== null && !prs.includes(pr)) prs.push(pr);
       ergebnis.set(issue, prs);
     }
   }

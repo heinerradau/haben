@@ -1,13 +1,14 @@
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 /** Kleinste Datei, die Haben am Inhalt als PDF erkennt; der Text macht jede Datei eindeutig */
 const pdf = (text: string) => new TextEncoder().encode(`%PDF-1.4\n% ${text}\n%%EOF\n`);
 
 describe.skipIf(!testDatabaseUrl)("Review: Anhänge an Rechnungen (Postgres)", () => {
   let attachments: typeof import("./attachments.ts");
-  let invoices: typeof import("./invoices.ts");
+  let invoices: typeof import("./index.ts");
   let storage: typeof import("../../storage.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
@@ -16,7 +17,7 @@ describe.skipIf(!testDatabaseUrl)("Review: Anhänge an Rechnungen (Postgres)", (
   beforeAll(async () => {
     sql = await setupTestDb();
     attachments = await import("./attachments.ts");
-    invoices = await import("./invoices.ts");
+    invoices = await import("./index.ts");
     storage = await import("../../storage.ts");
   }, 30_000);
 
@@ -26,7 +27,7 @@ describe.skipIf(!testDatabaseUrl)("Review: Anhänge an Rechnungen (Postgres)", (
 
   beforeEach(async () => {
     await leeren(sql)`truncate journal_lines, journal_entries, invoice_attachments, invoice_lines, invoices, invoice_number_counters, documents,
-      contact_versions, contacts, company cascade`;
+      contact_versions, contacts, company, seals, audit_log cascade`;
     await sql`insert into company (id, name, strasse, plz, ort, email, telefon, steuernummer, ust_id, bundesland, iban, bic, bank)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '+49 941 123456',
               '198/113/10010', 'DE123456789', 'BY', 'DE89370400440532013000', 'COBADEFFXXX', 'Commerzbank')`;
@@ -121,7 +122,7 @@ describe.skipIf(!testDatabaseUrl)("Review: Anhänge an Rechnungen (Postgres)", (
   it("die Integritätsprüfung meldet einen nachträglich geänderten Anhang einer festgeschriebenen Rechnung", async () => {
     const { id } = await draft();
     const { id: attachmentId } = await attachments.addInvoiceAttachment(actor, id, { bytes: pdf("Original"), filename: "original.pdf" });
-    await invoices.finalizeInvoice(actor, id);
+    await invoices.finalizeInvoice(actor, id, kleinunternehmerStand);
     await sql.begin(async (tx) => {
       await tx`alter table invoice_attachments disable trigger invoice_attachments_locked`;
       await tx`update invoice_attachments set sha256 = ${storage.sha256Of(pdf("Fälschung"))} where id = ${attachmentId}`;

@@ -3,17 +3,17 @@
 ## Unterstützte Versionen
 
 Sicherheitsfixes gibt es nur für das neueste Release. Bitte vor einer Meldung auf die neueste Version aktualisieren,
-wie unter [Updates](https://haben.app/installation.html#updates) beschrieben.
+wie unter [Updates](https://haben.app/installation-backup.html#updates) beschrieben.
 
 | Version | Unterstützt |
 | --- | --- |
-| [neuestes Release](https://github.com/firsttris/haben/releases/latest) | ja |
+| [neuestes Release](https://github.com/Speicherstadt/haben/releases/latest) | ja |
 | ältere Releases | nein |
 
 ## Eine Lücke melden
 
 Bitte **kein öffentliches Issue** für ein Sicherheitsproblem. Melde es privat über GitHub:
-[Security › Report a vulnerability](https://github.com/firsttris/haben/security/advisories/new).
+[Security › Report a vulnerability](https://github.com/Speicherstadt/haben/security/advisories/new).
 
 Eine gute Meldung nennt die Version (steht unten in der Navigation), wie sich das Problem nachstellen lässt und was
 ein Angreifer damit erreicht. Keine echten Belegdaten, Steuernummern, IBANs oder Zugangsdaten mitschicken. Wir bestätigen
@@ -26,6 +26,12 @@ und bei der Übermittlung an ELSTER.
 
 Probleme in PostgreSQL, Caddy, ERiC oder anderen eingebundenen Programmen gehören zu diesen Projekten; macht erst die
 Konfiguration von Haben in `deploy/` sie ausnutzbar, bitte hier melden.
+
+## Getrennte Datenbankrollen
+
+Bei [getrennten Rollen](https://haben.app/installation-konfiguration.html#getrennte-datenbankrollen) verwendet die laufende App eine eigene Anmeldung ohne Eigentümer- oder Administrationsrechte. Nur der Migrationsschritt verwendet die Eigentümerverbindung und vergibt anschließend die benötigten Rechte neu. Die mitgelieferten Container-Startskripte geben deren private Verbindungsadresse nicht an den Server weiter. Bestehende Installationen mit einer Adresse bleiben nutzbar; **Einstellungen › Prüfung und Betrieb › Datenbankzugriff** zeigt die tatsächlich wirksamen Rechte.
+
+Die Trennung verhindert, dass die App Sperr-Trigger abschaltet oder Anwendungsobjekte per DDL verändert. Erlaubte Datenänderungen prüfen weiterhin die vorhandenen Trigger. Sie schützt nicht gegen den Betreiber mit Server- oder Eigentümerzugang; dafür bleiben Prüfwerte außerhalb des Servers und Backups erforderlich.
 
 ## Abhängigkeiten aktuell halten
 
@@ -49,4 +55,4 @@ E-Rechnungen mit dem KoSIT-Validator.
   ERiC-Versionen meldet der Workflow „Jahreswerte prüfen“ wöchentlich als Issue.
 
 Ein Fix erreicht eine Installation mit dem nächsten Release von Haben. Wie du aktualisierst, steht unter
-[Updates](https://haben.app/installation.html#updates).
+[Updates](https://haben.app/installation-backup.html#updates).

@@ -12,6 +12,7 @@ export function contactOut(contact: Contact, baseUrl: string): ContactOut {
     id: contact.id,
     kundennummer: contact.kundennummer,
     name: contact.name,
+    adresszusatz: contact.adresszusatz,
     strasse: contact.strasse,
     plz: contact.plz,
     ort: contact.ort,
@@ -21,6 +22,8 @@ export function contactOut(contact: Contact, baseUrl: string): ContactOut {
     ustId: contact.ustId,
     iban: contact.iban,
     leitwegId: contact.leitwegId,
+    unsereLieferantennummer: contact.unsereLieferantennummer,
+    hourlyRateCents: contact.hourlyRateCents,
     defaultFormat: contact.defaultFormat,
     language: contact.language,
     version: contact.version,
@@ -40,6 +43,7 @@ function inputOf(contact: Contact) {
   return {
     kundennummer: kundennummer ?? "",
     name,
+    adresszusatz: contact.adresszusatz,
     strasse,
     plz,
     ort,
@@ -54,6 +58,7 @@ function inputOf(contact: Contact) {
     isCustomer,
     isSupplier,
     lieferantennummer: contact.lieferantennummer ?? "",
+    unsereLieferantennummer: contact.unsereLieferantennummer,
   };
 }
 

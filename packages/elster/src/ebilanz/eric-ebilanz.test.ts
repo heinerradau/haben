@@ -14,6 +14,7 @@ import {
   type Kontenrahmen,
 } from "@haben/core";
 import { hatJahresPlugin } from "../eric-plugins.ts";
+import { parseWorkerCommand } from "../factory.ts";
 import type { EbilanzTaxonomie } from "./taxonomie.ts";
 import { buildEbilanzXml, ebilanzKontensalden, ebilanzWerte, type EbilanzInput } from "./xbrl.ts";
 
@@ -52,7 +53,8 @@ const TAXONOMIEN: [EbilanzTaxonomie, number][] = [
 describe.each(TAXONOMIEN)("E-Bilanz mit ERiC (Taxonomie %s, Wirtschaftsjahr %i)", (taxonomie, year) => {
   // Ohne ERiC oder ohne dessen Plugin für die Taxonomie (ERiC 44 kennt 6.10 nicht) übersprungen
   const fall = ericHome && hatJahresPlugin(ericHome, `Bilanz_${taxonomie}`) ? it : it.skip;
-  const client = ericHome ? new EricProcessClient({ ericHome }) : null;
+  // Mit ERIC_WORKER_COMMAND auch unter QEMU (docs/entwicklung.md, „Tests mit echtem ERiC“)
+  const client = ericHome ? new EricProcessClient({ ericHome, workerCommand: parseWorkerCommand(process.env.ERIC_WORKER_COMMAND) }) : null;
   const pruefe = async (input: Omit<EbilanzInput, "year" | "taxonomie" | "konten"> & { konten?: EbilanzInput["konten"] }) => {
     const xml = buildEbilanzXml({ year, taxonomie, konten: kontenAus(input.werte as Record<string, number>), ...input });
     const result = await client!.validate(xml);
@@ -279,7 +281,10 @@ describe.each(TAXONOMIEN)("E-Bilanz mit ERiC (Taxonomie %s, Wirtschaftsjahr %i)"
       const anlagen: AnlagenspiegelZeile[] = Object.entries(werte)
         .filter(([position]) => position.startsWith("bs.ass.fixAss."))
         .map(([position, wert]) => ({ position, akAnfang: wert, zugaenge: 0, abgaenge: 0, afaAnfang: 0, afaJahr: 0, afaAbgaenge: 0 }));
-      const eigenkapital = ["bs.eqLiab.equity.subscribed.corp", "bs.eqLiab.equity.retainedEarnings"].reduce((sum, p) => sum + (werte[p] ?? 0), 0);
+      const eigenkapital = ["bs.eqLiab.equity.subscribed.corp", "bs.eqLiab.equity.revenueRes.legal", "bs.eqLiab.equity.retainedEarnings"].reduce(
+        (sum, p) => sum + (werte[p] ?? 0),
+        0,
+      );
       const konten = ebilanzKontensalden(zuordnung, (a) => `Konto ${a}`, taxonomie);
       await pruefe({ ...basis, werte, konten, bvv: { eigenkapitalVorjahr: eigenkapital, ausschuettungen: 0, einlagen: 0 }, anlagen });
     },

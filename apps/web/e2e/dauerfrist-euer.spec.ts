@@ -1,0 +1,171 @@
+import { expect, test, type Page } from "@playwright/test";
+import { mkdir } from "node:fs/promises";
+import postgres from "postgres";
+import { databaseUrlFuer, portFuer } from "./durchlaeufe.ts";
+import { einrichten, fristenOeffnen } from "./einrichtung.ts";
+
+/** #652: Hinweis nach dem Speichern; echte Bankzuordnung und übermittelte Jahreserklärung in eigener Datenbank. */
+test.describe.configure({ mode: "serial" });
+let page: Page;
+let sql: ReturnType<typeof postgres>;
+let dauerfrist: typeof import("../src/server/modules/umsatzsteuer/index.ts");
+let closeDatabase: () => Promise<void>;
+let originalFiling: unknown;
+const errors: string[] = [];
+
+test.beforeAll(async ({ browser }) => {
+  page = await (await browser.newContext({ locale: "de-DE", timezoneId: "Europe/Berlin" })).newPage();
+  page.on("pageerror", (error) => errors.push(error.message));
+  await einrichten(page);
+  const url = databaseUrlFuer("dauerfrist-euer");
+  if (!new URL(url).pathname.endsWith("_e2e")) throw new Error("Eigene E2E-Datenbank fehlt.");
+  Object.assign(process.env, {
+    DATABASE_URL: url,
+    BETTER_AUTH_SECRET: "e2e-geheimnis-mindestens-zweiunddreissig-zeichen",
+    BETTER_AUTH_URL: `http://localhost:${portFuer("dauerfrist-euer")}`,
+    HABEN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+    DOCUMENTS_DIR: `${process.env.E2E_DOCUMENTS_DIR ?? "test-results/e2e-belege"}-dauerfrist-euer`,
+  });
+  sql = postgres(url, { max: 1, onnotice: () => {} });
+  dauerfrist = await import("../src/server/modules/umsatzsteuer/index.ts");
+  const bank = await import("../src/server/modules/bank/index.ts");
+  await sql`insert into vat_frequencies (year, from_month, frequency) values (2026, 1, 'monatlich')`;
+  const [vat] = await sql`insert into vat_returns (year, month, kz83, status, source, sent_at, locked_at)
+    values (2026, 12, 19000, 'sent', 'manuell', now(), now()) returning id`;
+  const csv =
+    `"Girokonto";"DE89370400440532013000"\n\n` +
+    `"Buchungsdatum";"Wertstellung";"Status";"Zahlungspflichtige*r";"Zahlungsempfänger*in";"Verwendungszweck";"Umsatztyp";"IBAN";"Betrag (€)";"Gläubiger-ID";"Mandatsreferenz";"Kundenreferenz"\n` +
+    `"08.01.27";"08.01.27";"Gebucht";"Testfirma";"Finanzamt";"Vorauszahlung Dezember";"Überweisung";"DE02100100100006820101";"-190,00";"";"";""\n`;
+  await bank.importStatement("e2e-dauerfrist", { bytes: new TextEncoder().encode(csv), filename: "konto.csv" }, null);
+  const [transaction] = await sql`select id from bank_transactions where purpose = 'Vorauszahlung Dezember'`;
+  await bank.allocate("e2e-dauerfrist", { kind: "ustva", transactionId: transaction!.id, vatReturnId: vat!.id, amount: -19_000 });
+  await sql`insert into annual_submissions (form, year, kind, ok, code, message, figures, request_xml, response_xml, server_response_xml)
+    values ('euer', 2026, 'send', true, 0, 'Testübermittlung', '{"unveraendert": true}'::jsonb, '<x/>', '<x/>', '<x/>')`;
+  originalFiling = await sql`select * from annual_submissions`;
+  closeDatabase = (await import("../src/server/db/index.ts")).closeDatabase;
+});
+
+test.afterAll(async () => {
+  await sql?.end();
+  await closeDatabase?.();
+  await page?.context().close();
+  expect(errors).toEqual([]);
+});
+
+test("nach Eintragen die betroffene übermittelte EÜR nennen, ohne Speichern zu sperren", async () => {
+  const messages: string[] = [];
+  for (const theme of ["light", "dark"])
+    for (const [device, viewport] of [
+      ["desktop", { width: 1440, height: 900 }],
+      ["handy", { width: 390, height: 844 }],
+    ] as const) {
+      await dauerfrist.saveDauerfrist("e2e-dauerfrist", { year: 2026, active: false, sondervorauszahlung: null });
+      await page.setViewportSize(viewport);
+      await page.goto("/umsatzsteuer/2026-12");
+      await fristenOeffnen(page);
+      await page.evaluate((t) => {
+        document.documentElement.dataset.mode = t;
+      }, theme);
+      const card = page.getByRole("region", { name: "Dauerfristverlängerung 2026", exact: true });
+      await card.getByLabel("Dauerfristverlängerung besteht für 2026").check();
+      await card.getByRole("button", { name: "Stand speichern", exact: true }).click();
+      await expect(card.getByRole("status")).toContainText("für 2026 eingetragen");
+      await card.getByRole("status").scrollIntoViewIfNeeded();
+      messages.push((await card.getByRole("status").textContent()) ?? "");
+      if (process.env.DAUERFRIST_SCREENSHOTS) {
+        await mkdir("test-results/dauerfrist-bilder", { recursive: true });
+        await card.getByRole("form", { name: "Außerhalb von Haben" }).screenshot({
+          path: `test-results/dauerfrist-bilder/dauerfrist-${theme}-${device}-${process.env.DAUERFRIST_SCREENSHOTS}.png`,
+        });
+      }
+      expect(await sql`select * from annual_submissions`).toEqual(originalFiling);
+      expect(await dauerfrist.dauerfristFor(2026)).toBe(true);
+    }
+  expect(messages.every((message) => message.includes("EÜR 2026") && message.includes("Steuerberatung"))).toBe(true);
+});
+
+test("unveränderter Stand speichert ohne Berichtigungshinweis", async () => {
+  await page.goto("/umsatzsteuer/2026-12");
+  await fristenOeffnen(page);
+  const card = page.getByRole("region", { name: "Dauerfristverlängerung 2026", exact: true });
+  await card.getByRole("button", { name: "Stand speichern", exact: true }).click();
+  await expect(card.getByRole("status")).toContainText("für 2026 eingetragen");
+  await expect(card.getByRole("status")).not.toContainText("EÜR");
+  expect(await sql`select * from annual_submissions`).toEqual(originalFiling);
+});
+
+test("Kennzahl und Sondervorauszahlung stehen zuerst in Klartext, der Paragraf danach", async () => {
+  await page.goto("/umsatzsteuer/2026-12");
+  await fristenOeffnen(page);
+  await expect(page.getByText("Kz = Kennzahl, die Nummer des Felds im ELSTER-Formular.")).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 }); // am Handy fehlt der Spaltenkopf, der Satz bleibt
+  await expect(page.getByText("Kz = Kennzahl, die Nummer des Felds im ELSTER-Formular.")).toBeVisible();
+  const card = page.getByRole("region", { name: "Dauerfristverlängerung 2026", exact: true });
+  const text = (await card.textContent()) ?? "";
+  expect(text.indexOf("Einen Monat mehr Zeit")).toBeGreaterThanOrEqual(0);
+  expect(text.indexOf("Einen Monat mehr Zeit")).toBeLessThan(text.indexOf("§ 47, 48 UStDV"));
+});
+
+test("Zeitraum per Tastatur wechseln: Die Auswahl behält über den Neuaufbau der Seite den Fokus", async () => {
+  await page.goto("/umsatzsteuer/2026-12");
+  await page.waitForLoadState("networkidle");
+  const zeitraum = page.getByRole("combobox", { name: "Zeitraum", exact: true });
+  // Die Auswahl reicht 13 Monate bis heute zurück, neueste oben; ein Zeitraum außerhalb steht unten angehängt. Aus der Mitte
+  // hat jeder Pfeil einen Nachbarn, gleich in welchem Monat der Test läuft (2026-12 stand bis November unten, ab Dezember oben).
+  const middle = await zeitraum.evaluate((auswahl: HTMLSelectElement) => auswahl.options[Math.floor(auswahl.options.length / 2)]?.value);
+  expect(middle).toMatch(/^\d{4}-/);
+  await page.goto(`/umsatzsteuer/${middle}`);
+  await page.waitForLoadState("networkidle");
+  const titel = page.getByRole("heading", { level: 1 });
+  await zeitraum.focus();
+  // Pfeil hoch in der geschlossenen Auswahl wählt den Zeitraum darüber; die Seite wechselt ohne neuen Aufruf und entsteht neu
+  for (const schritt of [1, 2]) {
+    const vorher = await titel.textContent();
+    // Gewählt ist, was der Browser beim change meldet; danach setzt React die Auswahl bis zum Wechsel auf den alten Wert zurück
+    await zeitraum.evaluate((auswahl: HTMLSelectElement) =>
+      auswahl.addEventListener("change", () => (auswahl.ownerDocument.body.dataset.gewaehlt = auswahl.selectedOptions[0]?.textContent ?? ""), { once: true }),
+    );
+    await page.keyboard.press("ArrowUp");
+    await expect(page.locator("body")).toHaveAttribute("data-gewaehlt", /./);
+    const gewaehlt = (await page.locator("body").getAttribute("data-gewaehlt")) ?? "";
+    await page.locator("body").evaluate((body) => delete body.dataset.gewaehlt);
+    expect(gewaehlt, `Schritt ${schritt}`).not.toBe(vorher);
+    await expect(titel).toHaveText(gewaehlt);
+    // Sonst rollte der nächste Druck die Seite, statt weiterzublättern
+    await expect(zeitraum, `Schritt ${schritt}`).toBeFocused();
+  }
+});
+
+test("Zeitraum mit den Pfeilen blättern: Der Pfeil behält über den Neuaufbau der Seite den Fokus (#2112)", async () => {
+  await page.goto("/umsatzsteuer/2026-12");
+  await page.waitForLoadState("networkidle");
+  const wahl = page.locator(".page-head").getByRole("navigation", { name: "Zeitraum wählen" });
+  const titel = page.getByRole("heading", { level: 1 });
+  // Über den Rand der Auswahl hinaus: Die Pfeile blättern um einen Monat, auch in Monate ohne Voranmeldung
+  await wahl.getByRole("link", { name: "Folgemonat Januar 2027" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(titel).toHaveText("Januar 2027");
+  await expect(wahl.getByRole("link", { name: "Folgemonat Februar 2027" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(titel).toHaveText("Februar 2027");
+  await wahl.getByRole("link", { name: "Vormonat Januar 2027" }).click();
+  await expect(titel).toHaveText("Januar 2027");
+  await expect(wahl.getByLabel("Zeitraum", { exact: true })).toHaveValue("2027-01");
+});
+
+test("Fristen und Zeitraum stehen offen, wenn der Wechsel auf einen Zeitraum führt, der nicht zur Einstellung passt", async () => {
+  // Ab Oktober vierteljährlich, der gesendete Dezember bleibt monatlich und passt nicht mehr dazu
+  await sql`insert into vat_frequencies (year, from_month, frequency) values (2026, 10, 'vierteljaehrlich')`;
+  try {
+    await page.goto("/umsatzsteuer/2026-Q4");
+    await page.waitForLoadState("networkidle");
+    const bereich = page.locator('section[aria-labelledby="ust-fristen"] > details');
+    await expect(bereich).toHaveJSProperty("open", false);
+    // Im Verlauf führt der Link ohne neuen Seitenaufruf zum Dezember: Der Zustand der Seite bleibt, der Bereich muss trotzdem aufgehen
+    await page.getByRole("link", { name: "Dezember 2026" }).click();
+    await expect(page.getByText("Für Dezember 2026 passt die Voranmeldung nicht zum eingestellten Zeitraum (vierteljährlich).")).toBeVisible();
+    await expect(bereich).toHaveJSProperty("open", true);
+  } finally {
+    await sql`delete from vat_frequencies where year = 2026 and from_month = 10`;
+  }
+});

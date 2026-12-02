@@ -1,70 +1,75 @@
-import { currentYear, MONTHS, formatEuro, isKapitalgesellschaft, type EuerLine } from "@haben/core";
-import { Link, createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
+import { currentYear, MONTHS, formatEuro, isKapitalgesellschaft, vorjahresStand } from "@haben/core";
+import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { z } from "zod/mini";
-import { euroAxis, niceTicks, useChartWidth } from "../../lib/chart.ts";
 import { formatDate } from "../../lib/format.ts";
-import type { OpenPosition } from "../../server/modules/auswertungen/index.ts";
 import { getReports } from "../../server/functions/reports.ts";
 import styles from "../../styles/auswertungen.css?url";
+import { JahrAuswahl, Zeitraumwahl } from "../../components/Zeitraumwahl.tsx";
 import { ScrollTable } from "../../components/ScrollTable.tsx";
+import { Gesamtumsatz } from "../../components/Gesamtumsatz.tsx";
 import { ERSTES_JAHR, LETZTES_JAHR } from "../../lib/jahre.ts";
+import { menueGruppe } from "../../lib/menue-gruppe.ts";
+import { StandHinweis, StandSchalter } from "../../components/StandSchalter.tsx";
+import { AdvanceOpenTables, OpenTable } from "./-auswertungen-offen.tsx";
+import { ergebnisSatz } from "./-auswertungen-satz.ts";
+import { EuerCard, MonthlyChart } from "./-auswertungen-teile.tsx";
 
 export const Route = createFileRoute("/_app/auswertungen")({
-  validateSearch: z.object({ jahr: z.optional(z.int().check(z.minimum(ERSTES_JAHR), z.maximum(LETZTES_JAHR))) }),
+  // `stichtag` ist der Schalter „Heute“ / „31.12.“ über den offenen Posten (#1110); er steht in der Adresse,
+  // damit ein Link auf den Abschlussstand weitergabefähig ist und die Ansicht ohne JavaScript bedienbar bleibt
+  validateSearch: z.object({
+    jahr: z.optional(z.int().check(z.minimum(ERSTES_JAHR), z.maximum(LETZTES_JAHR))),
+    stichtag: z.optional(z.literal("31.12.")),
+  }),
   loaderDeps: ({ search }) => search,
-  loader: ({ deps }) => getReports({ data: { year: deps.jahr ?? currentYear() } }),
+  loader: ({ deps }) => getReports({ data: { year: deps.jahr ?? currentYear(), ...(deps.stichtag ? { stichtag: deps.stichtag } : {}) } }),
   head: () => ({ meta: [{ title: "Auswertungen · Haben" }], links: [{ rel: "stylesheet", href: styles }] }),
   component: ReportsPage,
 });
 
-type Data = Awaited<ReturnType<typeof getReports>>;
-
-const MONTHS_SHORT = MONTHS.map((m) => m.slice(0, 3));
-
 function ReportsPage() {
-  const { euer, open, years, today, versteuerung } = Route.useLoaderData();
+  const { euer, open, years, stand, stichtag, versteuerung, gesamtumsatz } = Route.useLoaderData();
   // GmbH und UG bilanzieren (§ 238 HGB): Die Zahlen nach Zahlung sind dort keine EÜR, den Gewinn zeigt der Jahresabschluss
   const { rechtsform, user } = Route.useRouteContext();
+  const inhaber = user.role === "inhaber";
   const gesellschaft = isKapitalgesellschaft(rechtsform);
   const year = euer.year;
+  const heute = currentYear();
+  const navigate = useNavigate();
+  // Der Schalter gilt nur für ein vergangenes Jahr: Im laufenden Jahr sind „heute“ und „31.12.“ dasselbe
+  const stichtagMoeglich = year < heute;
+  // Ein Wechsel des Jahres nimmt den Stichtag mit, damit die Ansicht durchgehend denselben Tag zeigt (#1110)
+  const jahrLink = (y: number) => (stichtag && y < heute ? { jahr: y, stichtag } : { jahr: y });
   const netIn = euer.monthly.einnahmen.reduce((s, v) => s + v, 0);
   const netOut = euer.monthly.ausgaben.reduce((s, v) => s + v, 0);
-  const overdueCount = open.receivables.filter((r) => r.daysOverdue > 0).length;
+  const receivables = [...open.receivables, ...open.unbilledReceivables].sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.number.localeCompare(b.number));
+  const overdueCount = receivables.filter((r) => r.daysOverdue > 0).length;
   const yearOptions = [...new Set([...years, year, currentYear()])].sort((a, b) => b - a);
+  // Was vor dem gewählten Jahr entstanden und noch offen ist (#1110), für Forderungen und Verbindlichkeiten getrennt
+  const vorjahr = { forderungen: vorjahresStand(receivables, year), verbindlichkeiten: vorjahresStand(open.payables, year) };
 
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">{gesellschaft ? "Zufluss und Abfluss" : "Einnahmen-Überschuss-Rechnung · Zufluss und Abfluss"}</div>
+          <div className="eyebrow">{menueGruppe("/auswertungen", inhaber)}</div>
           <h1>Auswertungen {year}</h1>
         </div>
         <div className="actions">
-          {/* Die Pfeile tragen keine Zahl: Vor- und Folgejahr stehen oft schon in der Liste (aria-label nennt das Jahr) */}
-          <nav className="year-switch" aria-label="Jahr wählen">
-            {year > ERSTES_JAHR && (
-              <Link to="/auswertungen" search={{ jahr: year - 1 }} className="chip" aria-label={`Vorjahr ${year - 1}`} title={`Vorjahr ${year - 1}`}>
-                ‹
-              </Link>
-            )}
-            {yearOptions.map((y) => (
-              <Link
-                key={y}
-                to="/auswertungen"
-                search={{ jahr: y }}
-                className={y === year ? "chip active" : "chip"}
-                aria-current={y === year ? "page" : undefined}
-              >
-                {y}
-              </Link>
-            ))}
-            {year < LETZTES_JAHR && (
-              <Link to="/auswertungen" search={{ jahr: year + 1 }} className="chip" aria-label={`Folgejahr ${year + 1}`} title={`Folgejahr ${year + 1}`}>
-                ›
-              </Link>
-            )}
-          </nav>
+          <Zeitraumwahl
+            label="Jahr wählen"
+            zurueck={year > ERSTES_JAHR ? { label: `Vorjahr ${year - 1}`, link: { to: "/auswertungen", search: jahrLink(year - 1) } } : null}
+            vor={year < LETZTES_JAHR ? { label: `Folgejahr ${year + 1}`, link: { to: "/auswertungen", search: jahrLink(year + 1) } } : null}
+          >
+            <JahrAuswahl jahr={year} jahre={yearOptions} onWahl={(y) => void navigate({ to: "/auswertungen", search: jahrLink(y) })} />
+          </Zeitraumwahl>
+          {stichtagMoeglich && <StandSchalter year={year} stichtag={stichtag} />}
+          <Link className="btn" to="/auswertungen/bwa" search={{ jahr: year }}>
+            BWA
+          </Link>
+          <Link className="btn" to="/auswertungen/liquiditaet">
+            Liquidität
+          </Link>
           {!gesellschaft && (
             <a className="btn btn-primary" href={`/api/auswertungen/${year}`} download>
               EÜR als CSV
@@ -72,28 +77,52 @@ function ReportsPage() {
           )}
         </div>
       </div>
+      <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
+        {gesellschaft ? "Einnahmen und Ausgaben nach Zufluss und Abfluss." : "Einnahmen-Überschuss-Rechnung (EÜR) nach Zufluss und Abfluss."}
+      </p>
+
+      {stichtag && <StandHinweis year={year} />}
+
+      <p className="ergebnis-satz">
+        {ergebnisSatz({
+          jahr: year,
+          aktuellesJahr: heute,
+          gewinn: euer.gewinn,
+          totalEinnahmen: euer.totalEinnahmen,
+          totalAusgaben: euer.totalAusgaben,
+          gesellschaft,
+        })}
+      </p>
 
       <div className="grid-4">
         <div className="card">
           <div className="kpi-label">Einnahmen {year} (netto)</div>
           <div className="kpi-value">{formatEuro(netIn)}</div>
-          <div className="small muted">brutto mit USt {formatEuro(euer.totalEinnahmen)}</div>
+          <div className="small muted">ohne Umsatzsteuer</div>
         </div>
         <div className="card">
           <div className="kpi-label">Ausgaben {year} (netto)</div>
           <div className="kpi-value">{formatEuro(netOut)}</div>
-          <div className="small muted">brutto mit Vorsteuer und USt {formatEuro(euer.totalAusgaben)}</div>
+          <div className="small muted">ohne Vorsteuer und Umsatzsteuer</div>
         </div>
+        {/* Der Gewinn rechnet brutto, die Karten daneben zeigen netto: Die Zeile unter dem Gewinn nennt die Summen, aus denen er sich ergibt */}
         <div className="card">
           <div className="kpi-label">
-            {gesellschaft ? (euer.gewinn >= 0 ? "Überschuss nach Zahlung" : "Fehlbetrag nach Zahlung") : euer.gewinn >= 0 ? "Gewinn" : "Verlust"} {year}
+            {gesellschaft ? (euer.gewinn >= 0 ? "Überschuss" : "Fehlbetrag") : euer.gewinn >= 0 ? "Gewinn" : "Verlust"} {year}
           </div>
           <div className="kpi-value">{formatEuro(euer.gewinn)}</div>
           <div className="small muted">
             {gesellschaft ? (
-              <>Einnahmen minus Ausgaben; den Gewinn zeigt der {user.role === "inhaber" ? <Link to="/abschluss">Jahresabschluss</Link> : "Jahresabschluss"}</>
+              <>
+                Brutto: <span className="amount">{formatEuro(euer.totalEinnahmen)}</span> Einnahmen minus{" "}
+                <span className="amount">{formatEuro(euer.totalAusgaben)}</span> Ausgaben; den Gewinn zeigt der{" "}
+                {inhaber ? <Link to="/abschluss">Jahresabschluss</Link> : "Jahresabschluss"}
+              </>
             ) : (
-              "Einnahmen minus Ausgaben laut EÜR"
+              <>
+                Brutto: <span className="amount">{formatEuro(euer.totalEinnahmen)}</span> Einnahmen minus{" "}
+                <span className="amount">{formatEuro(euer.totalAusgaben)}</span> Ausgaben (EÜR)
+              </>
             )}
           </div>
         </div>
@@ -101,11 +130,13 @@ function ReportsPage() {
           <div className="kpi-label">Offene Forderungen</div>
           <div className="kpi-value">{formatEuro(open.receivablesTotal)}</div>
           <div className="small" style={{ color: overdueCount ? "var(--warn-ink)" : "var(--muted)" }}>
-            {open.receivables.length} Posten
-            {overdueCount ? ` · ${overdueCount} überfällig` : ""} · Stand {formatDate(today)}
+            {receivables.length} Posten
+            {overdueCount ? ` · ${overdueCount} überfällig` : ""} · Stand {formatDate(stand)}
           </div>
         </div>
       </div>
+
+      {gesamtumsatz && <Gesamtumsatz result={gesamtumsatz} />}
 
       <section className="card" aria-labelledby="monthly-heading">
         <div className="chart-head">
@@ -174,11 +205,15 @@ function ReportsPage() {
         title="Offene Forderungen"
         empty="Keine offenen Rechnungen."
         partyLabel="Kunde"
-        items={open.receivables}
+        items={receivables}
         total={open.receivablesTotal}
         overdue={open.receivablesOverdue}
         kind="invoice"
+        jahr={year}
+        vorjahr={vorjahr.forderungen}
+        hint={open.unbilledReceivables.length ? "„Ersatzrechnung offen“: Die Leistung ist erbracht; die Nummer öffnet den bisherigen Schlussbeleg." : undefined}
       />
+      <AdvanceOpenTables open={open} />
       <OpenTable
         id="payables"
         title="Offene Verbindlichkeiten"
@@ -188,6 +223,8 @@ function ReportsPage() {
         total={open.payablesTotal}
         overdue={open.payablesOverdue}
         kind="document"
+        jahr={year}
+        vorjahr={vorjahr.verbindlichkeiten}
       />
       <OpenTable
         id="umsatzsteuer"
@@ -200,270 +237,5 @@ function ReportsPage() {
         kind="ustva"
       />
     </>
-  );
-}
-
-/** Die EÜR des Jahres nach § 4 Abs. 3 EStG, nur im Einzelunternehmen */
-function EuerCard({ euer, versteuerung }: { euer: Data["euer"]; versteuerung: Data["versteuerung"] }) {
-  const year = euer.year;
-  return (
-    <section className="card" aria-labelledby="euer-heading">
-      <div>
-        <h2 id="euer-heading">Einnahmen-Überschuss-Rechnung {year}</h2>
-        <p className="small muted" style={{ margin: "4px 0 0" }}>
-          Bruttomethode wie in der Anlage EÜR: vereinnahmte Umsatzsteuer ist Einnahme, gezahlte Vorsteuer und die Umsatzsteuer an das Finanzamt sind Ausgaben (
-          {versteuerung === "ist" ? "Ist" : "Soll"}-Versteuerung ändert daran nichts).
-        </p>
-      </div>
-      <ScrollTable className="report-table euer-table">
-        <caption className="visually-hidden">Einnahmen-Überschuss-Rechnung {year}</caption>
-        <thead>
-          <tr>
-            <th scope="col">Position</th>
-            <th scope="col" className="num">
-              Betrag
-            </th>
-          </tr>
-        </thead>
-        <EuerSection title="Betriebseinnahmen" lines={euer.einnahmen} total={euer.totalEinnahmen} />
-        <EuerSection title="Betriebsausgaben" lines={euer.ausgaben} total={euer.totalAusgaben} />
-        <tbody>
-          <tr className="euer-result">
-            <th scope="row">{euer.gewinn >= 0 ? "Gewinn" : "Verlust"}</th>
-            <td className="num">{formatEuro(euer.gewinn)}</td>
-          </tr>
-          {euer.gewerbesteuerNichtAbziehbar !== 0 && (
-            <tr>
-              <th scope="row" className="muted">
-                Nachrichtlich: Gewerbesteuer und Nebenleistungen darauf, Hinterziehungszinsen; keine Betriebsausgaben (§ 4 Abs. 5b, Abs. 5 Satz 1 Nr. 8a EStG)
-              </th>
-              <td className="num muted">{formatEuro(euer.gewerbesteuerNichtAbziehbar)}</td>
-            </tr>
-          )}
-        </tbody>
-      </ScrollTable>
-    </section>
-  );
-}
-
-function EuerSection({ title, lines, total }: { title: string; lines: EuerLine[]; total: number }) {
-  return (
-    <tbody>
-      <tr className="euer-section">
-        <th scope="rowgroup" colSpan={2}>
-          {title}
-        </th>
-      </tr>
-      {lines.map((line) => (
-        <tr key={line.key} className={line.amount === 0 ? "euer-zero" : undefined}>
-          <th scope="row" className="euer-label">
-            {line.label}
-            {line.note && <span className="small muted"> · {line.note}</span>}
-          </th>
-          <td className="num">{formatEuro(line.amount)}</td>
-        </tr>
-      ))}
-      <tr className="euer-total">
-        <th scope="row">Summe {title}</th>
-        <td className="num">{formatEuro(total)}</td>
-      </tr>
-    </tbody>
-  );
-}
-
-function OpenTable(props: {
-  id: string;
-  title: string;
-  empty: string;
-  partyLabel: string;
-  items: OpenPosition[];
-  total: number;
-  overdue: number;
-  kind: "invoice" | "document" | "ustva";
-}) {
-  const { id, title, items, kind } = props;
-  return (
-    <section id={id} className="card" aria-labelledby={`${id}-heading`}>
-      <div className="chart-head">
-        <h2 id={`${id}-heading`}>{title}</h2>
-        <div className="small muted">
-          Summe <span className="mono">{formatEuro(props.total)}</span>
-          {props.overdue !== 0 && (
-            <>
-              {" "}
-              · davon überfällig <span className="mono">{formatEuro(props.overdue)}</span>
-            </>
-          )}
-        </div>
-      </div>
-      {items.length === 0 ? (
-        <p className="muted" style={{ margin: 0 }}>
-          {props.empty}
-        </p>
-      ) : (
-        <div className="table-scroll">
-          <ScrollTable className="report-table open-table">
-            <caption className="visually-hidden">{title}, nach Fälligkeit sortiert</caption>
-            <thead>
-              <tr>
-                <th scope="col">Nummer</th>
-                <th scope="col">{props.partyLabel}</th>
-                <th scope="col">Datum</th>
-                <th scope="col">Fällig</th>
-                <th scope="col" className="num">
-                  Betrag
-                </th>
-                <th scope="col" className="num">
-                  Offen
-                </th>
-                <th scope="col">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id}>
-                  <th scope="row" className="mono small">
-                    {kind === "invoice" ? (
-                      <Link to="/rechnungen/$id" params={{ id: item.id }}>
-                        {item.number}
-                      </Link>
-                    ) : kind === "ustva" ? (
-                      <Link to="/umsatzsteuer/$zeitraum" params={{ zeitraum: item.id }}>
-                        {item.number}
-                      </Link>
-                    ) : (
-                      <Link to="/belege/$id" params={{ id: item.id }}>
-                        {item.number}
-                      </Link>
-                    )}
-                  </th>
-                  <td className="ellipsis" title={item.party}>
-                    {item.party}
-                  </td>
-                  <td>{formatDate(item.date)}</td>
-                  <td>{formatDate(item.dueDate)}</td>
-                  <td className="num">{formatEuro(item.gross)}</td>
-                  <td className="num">{formatEuro(item.open)}</td>
-                  <td>{kind === "ustva" && item.open < 0 ? <span className="pill">Erstattung erwartet</span> : <DueStatus days={item.daysOverdue} />}</td>
-                </tr>
-              ))}
-            </tbody>
-          </ScrollTable>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function DueStatus({ days }: { days: number }) {
-  if (days > 0) return <span className="pill pill-warn">{days === 1 ? "1 Tag überfällig" : `${days} Tage überfällig`}</span>;
-  if (days === 0) return <span className="pill pill-info">heute fällig</span>;
-  return <span className="pill">{days === -1 ? "in 1 Tag fällig" : `in ${-days} Tagen fällig`}</span>;
-}
-
-/* Diagramm */
-
-const H = 260;
-const M = { top: 12, right: 8, bottom: 28, left: 72 };
-const GAP = 2;
-
-/** Balken mit 4px runder Datenkante, eckig an der Grundlinie */
-function barPath(x: number, y0: number, y1: number, w: number): string {
-  const h = Math.abs(y1 - y0);
-  if (h < 0.5) return "";
-  const r = Math.min(4, h, w / 2);
-  if (y1 < y0) {
-    // positiv: nach oben
-    return `M${x},${y0}V${y1 + r}Q${x},${y1} ${x + r},${y1}H${x + w - r}Q${x + w},${y1} ${x + w},${y1 + r}V${y0}Z`;
-  }
-  return `M${x},${y0}V${y1 - r}Q${x},${y1} ${x + r},${y1}H${x + w - r}Q${x + w},${y1} ${x + w},${y1 - r}V${y0}Z`;
-}
-
-function MonthlyChart({ year, einnahmen, ausgaben }: { year: number; einnahmen: number[]; ausgaben: number[] }) {
-  const [active, setActive] = useState<number | null>(null);
-  const [chartRef, W] = useChartWidth();
-  const values = [...einnahmen, ...ausgaben];
-  const ticks = niceTicks(Math.min(0, ...values), Math.max(0, ...values));
-  const lo = ticks[0]!;
-  const hi = ticks[ticks.length - 1]!;
-  const plotW = W - M.left - M.right;
-  const plotH = H - M.top - M.bottom;
-  const y = (v: number) => M.top + plotH - ((v - lo) / (hi - lo)) * plotH;
-  const slot = plotW / 12;
-  const BAR = Math.min(18, Math.floor(slot * 0.38));
-  // Schmale Diagramme: nur jeden zweiten Monat beschriften
-  const labelEvery = slot < 34 ? 2 : 1;
-  const base = y(0);
-  const empty = values.every((v) => v === 0);
-
-  return (
-    <div className="chart" ref={chartRef} onPointerLeave={() => setActive(null)}>
-      <svg viewBox={`0 0 ${W} ${H}`} role="group" aria-label={`Säulendiagramm: Einnahmen und Ausgaben je Monat ${year}, netto in Euro`}>
-        <g aria-hidden="true">
-          {ticks.map((t) => (
-            <g key={t}>
-              <line x1={M.left} x2={W - M.right} y1={y(t)} y2={y(t)} className={t === 0 ? "axis-base" : "grid"} />
-              <text x={M.left - 8} y={y(t)} dy="0.32em" style={{ textAnchor: "end" }} className="tick">
-                {euroAxis.format(t / 100)} €
-              </text>
-            </g>
-          ))}
-          {MONTHS_SHORT.map((m, i) =>
-            i % labelEvery === 0 ? (
-              <text key={m} x={M.left + slot * i + slot / 2} y={H - 8} style={{ textAnchor: "middle" }} className="tick">
-                {m}
-              </text>
-            ) : null,
-          )}
-        </g>
-        {MONTHS.map((m, i) => {
-          const cx = M.left + slot * i + slot / 2;
-          const inV = einnahmen[i]!;
-          const outV = ausgaben[i]!;
-          return (
-            <g
-              key={m}
-              className={active === i ? "month active" : "month"}
-              tabIndex={0}
-              role="img"
-              aria-label={`${m}: Einnahmen ${formatEuro(inV)}, Ausgaben ${formatEuro(outV)}`}
-              onPointerEnter={() => setActive(i)}
-              onFocus={() => setActive(i)}
-              onBlur={() => setActive(null)}
-            >
-              <rect x={M.left + slot * i} y={M.top} width={slot} height={plotH} className="hit" />
-              <path d={barPath(cx - BAR - GAP / 2, base, y(inV), BAR)} className="bar bar-in" />
-              <path d={barPath(cx + GAP / 2, base, y(outV), BAR)} className="bar bar-out" />
-            </g>
-          );
-        })}
-      </svg>
-      {empty && <p className="chart-empty small muted">Keine Zahlungen in {year}.</p>}
-      {active !== null && (
-        <div
-          className="chart-tooltip"
-          role="presentation"
-          style={{
-            left: `${((M.left + slot * active + slot / 2) / W) * 100}%`,
-            // am Rand nicht über die Karte hinausragen
-            transform: active < 2 ? "translateX(-20%)" : active > 9 ? "translateX(-80%)" : "translateX(-50%)",
-          }}
-        >
-          <div className="tt-title">
-            {MONTHS[active]} {year}
-          </div>
-          <div className="tt-row">
-            <span className="tt-key tt-in" />
-            <strong>{formatEuro(einnahmen[active]!)}</strong>
-            <span className="muted">Einnahmen</span>
-          </div>
-          <div className="tt-row">
-            <span className="tt-key tt-out" />
-            <strong>{formatEuro(ausgaben[active]!)}</strong>
-            <span className="muted">Ausgaben</span>
-          </div>
-        </div>
-      )}
-    </div>
   );
 }

@@ -69,7 +69,8 @@ describe.each(KONTENRAHMEN)("EÜR-Zeilen aus dem Journal wie computeEuer (%s)", 
   });
 
   describe("Belege, voll bezahlt", () => {
-    const KATEGORIEN = EXPENSE_CATEGORY_KEYS.filter((k) => k !== "anlage" && k !== "einfuhrumsatzsteuer");
+    // Die Privatentnahme bucht nur als Zeile einer Aufteilung und steht nie als Ausgabe in der EÜR (#1975)
+    const KATEGORIEN = EXPENSE_CATEGORY_KEYS.filter((k) => k !== "anlage" && k !== "einfuhrumsatzsteuer" && k !== "privatentnahme");
 
     it.each(KATEGORIEN)("%s mit Vorsteuer", (category) => {
       const t = totals({ rate: 1900, base: 10_000 }, { rate: 700, base: 2_000 });
@@ -166,15 +167,28 @@ describe.each(KONTENRAHMEN)("EÜR-Zeilen aus dem Journal wie computeEuer (%s)", 
       ["erloese", 0, 5_000],
       ["software", 0, -11_900],
       ["telefon", 0, -2_000],
+      ["nichtSteuerbar", 0, 1_250],
+      ["nichtSteuerbar", 0, -420],
     ] as const)("Direktbuchung %s %i (%i)", (kategorie, steuersatz, amount) => {
       expect(ausJournal(kr, kategoriePosting({ kategorie, steuersatz }, amount, kr))).toEqual(
         erwartet([{ kind: "kategorie", date: DATUM, amount, kategorie, steuersatz }]),
       );
     });
 
+    it("Konto der nicht steuerbaren Einnahme (#1131): Zeile 16, bei KU Zeile 12; SKR03-4970 bleibt Bankgebühr", () => {
+      expect(euerZuordnung(kr, ACCOUNTS[kr].schadenersatz)).toBe("einnahmenSteuerfrei");
+      expect(euerZuordnung(kr, ACCOUNTS[kr].schadenersatz, "sonst", true)).toBe("einnahmenKleinunternehmer");
+      if (kr === "SKR03") expect(euerZuordnung(kr, "4970")).toBe("ausgabe:geldverkehr");
+    });
+
     it.each([
       ["gebuehren", -1_234],
       ["mahnerloes", 500],
+      // An Lieferanten gezahlt (#610): Aufwand ohne Vorsteuer, eine Erstattung mindert ihn
+      ["mahngebuehrGezahlt", -300],
+      ["mahngebuehrGezahlt", 300],
+      ["verzugszinsGezahlt", -1_875],
+      ["verzugszinsGezahlt", 1_875],
       ["zinsertrag", 321],
       ["ustVorauszahlung", -123_456],
       ["ustVorauszahlung", 50_000],
@@ -246,9 +260,21 @@ describe.each(KONTENRAHMEN)("EÜR-Zeilen aus dem Journal wie computeEuer (%s)", 
       expect(ausJournal(kr, lines, "pauschale")).toEqual(erwartet([{ kind: "pauschale", date: DATUM, amount: 4_560, art }]));
     });
 
+    it("Homeoffice-Pauschale auf dem früheren Konto des Arbeitszimmers zählt weiter als Tagespauschale (#2015)", () => {
+      // Bis #2015 buchte Haben die Tagespauschale auf SKR03 4288 bzw. SKR04 6348; diese Buchungen bleiben festgeschrieben
+      const frueher = { SKR03: "4288", SKR04: "6348" }[kr];
+      const lines: PostingLine[] = [
+        { account: frueher, debit: 6_000, credit: 0, taxCode: null },
+        { account: ACCOUNTS[kr].privateinlagen, debit: 0, credit: 6_000, taxCode: null },
+      ];
+      expect(ausJournal(kr, lines, "pauschale")).toEqual(erwartet([{ kind: "pauschale", date: DATUM, amount: 6_000, art: "homeoffice" }]));
+      // Eine andere Buchung auf dem Konto, etwa eine manuelle für das Arbeitszimmer, bleibt, wie sie war
+      expect(euerZuordnung(kr, frueher)).toBeNull();
+    });
+
     it("Privatnutzung eines Firmenwagens mit Umsatzsteuer (Herkunft Anlage)", () => {
       const lines = privateUsePosting({ withdrawal: 50_000, vatBase: 40_000, vat: 7_600 }, kr);
-      expect(ausJournal(kr, lines, "asset")).toEqual(erwartet([], undefined, { privateKfz: 50_000, ustEntnahmen: 7_600 }));
+      expect(ausJournal(kr, lines, "asset")).toEqual(erwartet([], undefined, { privateKfz: 50_000, anlagenabgang: 0, ustEntnahmen: 7_600 }));
     });
 
     it("AfA, GWG, Sammelposten und Restbuchwert", () => {

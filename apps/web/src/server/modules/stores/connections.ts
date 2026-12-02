@@ -1,4 +1,6 @@
 import {
+  appleFiscalPeriod,
+  appleReportMonth,
   checkAppStoreCredentials,
   createAppStoreClient,
   createGooglePlayClient,
@@ -10,6 +12,7 @@ import {
   type GooglePlayClientOptions,
 } from "@haben/import";
 import { eq } from "drizzle-orm";
+import { vatTerritory } from "@haben/core";
 import { z } from "zod";
 import { decrypt, encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
@@ -18,6 +21,7 @@ import type { Store, StoreConfig } from "../../db/schema.ts";
 import { env } from "../../env.ts";
 import { UserError } from "../../errors.ts";
 import { today } from "../../today.ts";
+import { contactRoleProblem, listContacts } from "../stammdaten/index.ts";
 
 /*
  * Zugänge zu den Finanzberichten von Google Play und App Store Connect (Einstellungen › Bank). Das Geheimnis
@@ -125,7 +129,7 @@ export async function saveStoreConnection(actor: string, input: z.input<typeof s
   try {
     if (config.store === "googleplay") await googlePlayClientFor(config, secret).listEarnings();
     // Ein Monat ohne Bericht (404) ist kein Fehler; abgelehnt werden nur Anmeldung und Rechte
-    else await appStoreClientFor(config, secret).financeDetail(data.fetchFrom);
+    else await appStoreClientFor(config, secret).financeDetail(appleFiscalPeriod(data.fetchFrom));
   } catch (error) {
     throw new StoreError(`${STORE_LABELS[data.store]} lehnt den Zugang ab: ${message(error)}`);
   }
@@ -153,13 +157,30 @@ export async function setStoreContact(actor: string, input: z.input<typeof store
   const row = await loadRow(data.store);
   if (!row) throw new StoreError(`Der Abruf für ${STORE_LABELS[data.store]} ist nicht eingerichtet.`);
   if (data.contactId) {
-    const [contact] = await db.select({ land: schema.contacts.land }).from(schema.contacts).where(eq(schema.contacts.id, data.contactId));
+    const [contact] = await db
+      .select({ land: schema.contacts.land, plz: schema.contacts.plz })
+      .from(schema.contacts)
+      .where(eq(schema.contacts.id, data.contactId));
     if (!contact) throw new StoreError("Kontakt nicht gefunden.");
-    if (contact.land === "DE")
+    if (contact.land === "DE" && !vatTerritory(contact.land, contact.plz))
       throw new StoreError("Die Store-Gesellschaft sitzt im Ausland (Google Commerce Ltd und Apple Distribution International in Irland).");
+    // Nur ein neuer Kontakt wird geprüft: ein bisheriger, der inzwischen kein Kunde mehr ist, bleibt gewählt
+    const problem = data.contactId === row.config.contactId ? null : await contactRoleProblem(db, data.contactId, "kunde");
+    if (problem) throw new StoreError(problem);
   }
   const config = { ...row.config, contactId: data.contactId ?? undefined };
   await withActor(actor, (tx) => tx.update(schema.storeConnections).set({ config }).where(eq(schema.storeConnections.store, data.store)));
+}
+
+/**
+ * Kontakte zur Auswahl der Store-Gesellschaft: Kunden im Ausland, denn nur sie lässt setStoreContact zu. Ein schon gewählter
+ * Kontakt bleibt in der Liste, auch wenn er die Rolle Kunde inzwischen nicht mehr hat.
+ */
+export async function storeContactChoices(): Promise<{ id: string; name: string; land: string; ustId: string }[]> {
+  const chosen = new Set((await db.select({ config: schema.storeConnections.config }).from(schema.storeConnections)).map((r) => r.config.contactId));
+  return (await listContacts())
+    .filter((c) => (c.land !== "DE" || vatTerritory(c.land, c.plz)) && (c.isCustomer || chosen.has(c.id)))
+    .map((c) => ({ id: c.id, name: c.name, land: c.land, ustId: c.ustId }));
 }
 
 export async function deleteStoreConnection(actor: string, store: Store): Promise<void> {
@@ -189,9 +210,10 @@ export async function storeConnectionsSummary() {
       fetchFrom: row.fetchFrom.slice(0, 7),
       label: STORE_LABELS[row.store],
       reports: own.length,
+      // store_reports.period ist bei Apple die Fiskalperiode; angezeigt wird der Berichtsmonat
       latestPeriod:
         own
-          .map((r) => r.period)
+          .map((r) => (row.store === "appstore" ? appleReportMonth(r.period) : r.period))
           .sort()
           .at(-1) ?? null,
     };

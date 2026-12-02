@@ -6,6 +6,10 @@
 # Das Ergebnis steht danach in der App (Tabelle backup_status); alle RESTORE_CHECK_DAYS Tage (Standard 7, 0 aus)
 # folgt auf ein erfolgreiches Backup ein Test-Restore mit restore-check.sh.
 set -euo pipefail
+# Auch ohne Einstiegspunkt (etwa docker compose exec backup backup.sh) muss die rclone-Konfiguration
+# gesetzt und geprüft sein, bevor restic startet
+. "${BASH_SOURCE[0]%/*}/rclone-ziel.sh"
+configure_rclone
 . "${BASH_SOURCE[0]%/*}/backup-status.sh"
 state=/var/lib/haben-backup
 dump="$state/dump/haben.sql.gz"
@@ -22,10 +26,11 @@ fi
 # Update, während der Zeitplan sichert) wartet bis zu einer Stunde, statt den Dump des ersten zu überschreiben.
 exec 9> "$state/lock"
 flock -w 3600 9 || { echo "Ein anderes Backup läuft seit über einer Stunde, Backup abgebrochen." >&2; exit 1; }
-# Fehlerausgabe zusätzlich in eine Datei, damit die Meldung bei einem Fehlschlag in der App steht
+# Fehlerausgabe zusätzlich in eine Datei, damit die Meldung bei einem Fehlschlag in der App steht; beides ohne
+# Zugangsdaten, denn restic nennt das Repository in Fehlern, für sftp:, s3: und rclone: samt Zugangsdaten (restic-ziel.sh)
 errlog="$state/backup.err"
 : > "$errlog"
-exec 3>&2 2> >(tee -a "$errlog" >&3)
+exec 3>&2 2> >(stream_without_credentials | tee -a "$errlog" >&3)
 tee_pid=$!
 # Ergebnis des Laufs für den Healthcheck des Compose-Dienstes (ok oder fehler, dazu der Zeitpunkt) und,
 # bei einem Fehlschlag, für die App; ein erfolgreicher Lauf trägt sich schon vor dem Test-Restore ein
@@ -48,8 +53,7 @@ trap finish EXIT
 rc=0
 err="$(restic cat config 2>&1 > /dev/null)" || rc=$?
 if [ "$rc" = 10 ]; then
-  echo "Lege das restic-Repository $RESTIC_REPOSITORY an …"
-  restic init
+  init_repository
 elif [ "$rc" != 0 ]; then
   echo "$err" >&2
   exit 1
@@ -69,7 +73,7 @@ gunzip -c "$dump" | tail -n 20 | grep "PostgreSQL database dump complete" > /dev
 # Fester Host und feste Pfade: Aufbewahrt wird je Host und Tag. Mehrere Instanzen in einem Repository
 # brauchen deshalb je einen eigenen BACKUP_HOST. --retry-lock wartet auf restic-Sperren anderer Zugriffe
 # auf dasselbe Repository (etwa restic snapshots oder eine zweite Instanz).
-# 11 Jahresstände decken die zehnjährige Aufbewahrung nach GoBD ab.
+# 11 Jahresstände decken die längste Aufbewahrungsfrist ab, 10 Jahre für Bücher und Aufzeichnungen (§ 147 Abs. 3 AO).
 summary="$(restic backup --json --retry-lock 10m --host "$BACKUP_HOST" --tag haben "$dump" /belege | grep '"message_type":"summary"')"
 snapshot="$(sed -n 's/.*"snapshot_id":"\([0-9a-f]\{8\}\)[0-9a-f]*".*/\1/p' <<< "$summary")"
 bytes="$(sed -n 's/.*"total_bytes_processed":\([0-9]*\).*/\1/p' <<< "$summary")"

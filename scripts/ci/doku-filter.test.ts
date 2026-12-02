@@ -36,10 +36,24 @@ const schreibe = (cwd: string, pfad: string, inhalt: string) => {
   writeFileSync(join(cwd, pfad), inhalt);
 };
 
-const BESTAND = { "docs/seite.md": "alt\n", "README.md": "alt\n", LICENSE: "alt\n", "src/a.ts": "alt\n" };
+const BESTAND = {
+  "docs/seite.md": "alt\n",
+  "README.md": "alt\n",
+  LICENSE: "alt\n",
+  "src/a.ts": "alt\n",
+  "packages/dokumente/src/cii.ts": "alt\n",
+  "packages/core/src/geld.ts": "alt\n",
+  "packages/import/src/bank.ts": "alt\n",
+  "deploy/backup/backup.sh": "alt\n",
+  "apps/web/drizzle/0001_start.sql": "alt\n",
+  "apps/web/package.json": "alt\n",
+  "bun.lock": "alt\n",
+  ".github/workflows/ci.yml": "alt\n",
+};
 
-// Baut wie GitHub einen Merge-Commit, dessen erster Elternteil die Basis ist, und führt den Filter darauf aus
-const filterFuer = (aenderung: Aenderung): string => {
+// Baut wie GitHub einen Merge-Commit, dessen erster Elternteil die Basis ist, und führt den Filter darauf aus; gibt
+// die Ausgaben des Schritts zurück (code, erechnung, deploy)
+const filterFuer = (aenderung: Aenderung, umgebung: Record<string, string> = {}): Record<string, string> => {
   const cwd = mkdtempSync(join(tmpdir(), "doku-filter-"));
   ordner.push(cwd);
   git(cwd, "init", "-q", "-b", "main");
@@ -59,29 +73,73 @@ const filterFuer = (aenderung: Aenderung): string => {
   git(cwd, "merge", "-q", "--no-ff", "-m", "Merge", "pr");
 
   const ausgabe = join(cwd, ".git", "github-output");
-  execFileSync("bash", ["-c", filterSkript()], { cwd, env: { ...process.env, GITHUB_OUTPUT: ausgabe }, stdio: "pipe" });
-  return readFileSync(ausgabe, "utf8").trim();
+  execFileSync("bash", ["-c", filterSkript()], { cwd, env: { ...process.env, ...umgebung, GITHUB_OUTPUT: ausgabe }, stdio: "pipe" });
+  return Object.fromEntries(
+    readFileSync(ausgabe, "utf8")
+      .trim()
+      .split("\n")
+      .map((zeile) => zeile.split("=") as [string, string]),
+  );
 };
 
 describe("Filter des Jobs changes in ci.yml", () => {
   it("überspringt die Prüfungen bei geändertem oder neuem Markdown, docs/ und LICENSE", () => {
-    expect(filterFuer({ schreiben: { "docs/seite.md": "neu\n", "docs/neu.md": "neu\n", "README.md": "neu\n", LICENSE: "neu\n" } })).toBe("code=false");
+    expect(filterFuer({ schreiben: { "docs/seite.md": "neu\n", "docs/neu.md": "neu\n", "README.md": "neu\n", LICENSE: "neu\n" } }).code).toBe("false");
   });
 
   it("prüft bei geändertem Code", () => {
-    expect(filterFuer({ schreiben: { "src/a.ts": "neu\n", "docs/seite.md": "neu\n" } })).toBe("code=true");
+    expect(filterFuer({ schreiben: { "src/a.ts": "neu\n", "docs/seite.md": "neu\n" } }).code).toBe("true");
   });
 
   // scripts/jahreswerte/normen.json nennt Seiten unter docs/, und normen.test.ts verlangt, dass es sie gibt
   it("prüft, wenn eine Seite unter docs/ gelöscht wird", () => {
-    expect(filterFuer({ loeschen: ["docs/seite.md"] })).toBe("code=true");
+    expect(filterFuer({ loeschen: ["docs/seite.md"] }).code).toBe("true");
   });
 
   it("prüft, wenn eine Seite innerhalb von docs/ verschoben wird", () => {
-    expect(filterFuer({ verschieben: [["docs/seite.md", "docs/umzug/seite.md"]] })).toBe("code=true");
+    expect(filterFuer({ verschieben: [["docs/seite.md", "docs/umzug/seite.md"]] }).code).toBe("true");
   });
 
   it("prüft, wenn Code nach docs/ verschoben wird", () => {
-    expect(filterFuer({ verschieben: [["src/a.ts", "docs/a.md"]] })).toBe("code=true");
+    expect(filterFuer({ verschieben: [["src/a.ts", "docs/a.md"]] }).code).toBe("true");
+  });
+
+  // kosit und zugferd prüfen nur, was packages/dokumente mit packages/erechnung erzeugt; backup und db-upgrade nur Images und Migrationen
+  it.each([
+    ["Code in apps/web", { schreiben: { "src/a.ts": "neu\n" } }, "false", "false"],
+    ["Code in packages/import", { schreiben: { "packages/import/src/bank.ts": "neu\n" } }, "false", "false"],
+    ["Abhängigkeit nur in apps/web/package.json", { schreiben: { "apps/web/package.json": "neu\n" } }, "false", "false"],
+    ["Code in packages/dokumente", { schreiben: { "packages/dokumente/src/cii.ts": "neu\n" } }, "true", "false"],
+    ["Code in packages/erechnung", { schreiben: { "packages/erechnung/src/cii.ts": "neu\n" } }, "true", "false"],
+    ["neue Datei in packages/dokumente", { schreiben: { "packages/dokumente/templates/neu.typ": "neu\n" } }, "true", "false"],
+    ["Code in packages/core", { schreiben: { "packages/core/src/geld.ts": "neu\n" } }, "true", "false"],
+    ["gelöschte Datei in packages/dokumente", { loeschen: ["packages/dokumente/src/cii.ts"] }, "true", "false"],
+    ["aus packages/dokumente verschoben", { verschieben: [["packages/dokumente/src/cii.ts", "src/cii.ts"]] }, "true", "false"],
+    ["neue Migration", { schreiben: { "apps/web/drizzle/0002_neu.sql": "neu\n" } }, "false", "true"],
+    ["deploy/", { schreiben: { "deploy/backup/backup.sh": "neu\n" } }, "false", "true"],
+    ["bun.lock", { schreiben: { "bun.lock": "neu\n" } }, "true", "true"],
+    ["ci.yml", { schreiben: { ".github/workflows/ci.yml": "neu\n" } }, "true", "true"],
+    ["nur Doku", { schreiben: { "docs/seite.md": "neu\n" } }, "false", "false"],
+  ] as [string, Aenderung, string, string][])("%s: erechnung=%s, deploy=%s", (_name, aenderung, erechnung, deploy) => {
+    const ausgabe = filterFuer(aenderung);
+    expect(ausgabe.erechnung).toBe(erechnung);
+    expect(ausgabe.deploy).toBe(deploy);
+  });
+
+  // container und dev-compose im Pull Request nur bei Image, Compose-Datei oder Abhängigkeiten
+  it.each([
+    ["Code in apps/web", { schreiben: { "src/a.ts": "neu\n" } }, "false"],
+    ["Containerfile", { schreiben: { Containerfile: "neu\n" } }, "true"],
+    ["compose.yml", { schreiben: { "compose.yml": "neu\n" } }, "true"],
+    ["deploy/", { schreiben: { "deploy/backup/backup.sh": "neu\n" } }, "true"],
+    ["scripts/container/", { schreiben: { "scripts/container/laufzeit.ts": "neu\n" } }, "true"],
+    ["bun.lock", { schreiben: { "bun.lock": "neu\n" } }, "true"],
+  ] as [string, Aenderung, string][])("%s: bild=%s", (_name, aenderung, bild) => {
+    expect(filterFuer(aenderung, { EREIGNIS: "pull_request" }).bild).toBe(bild);
+  });
+
+  it("prüft auf main alles, wenn der Stand vor dem Push fehlt, und lässt bild leer", () => {
+    const ausgabe = filterFuer({ schreiben: { "src/a.ts": "neu\n" } }, { EREIGNIS: "push", VORHER: "0000000000000000000000000000000000000000" });
+    expect(ausgabe).toEqual({ code: "true", erechnung: "true", deploy: "true" });
   });
 });

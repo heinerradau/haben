@@ -2,9 +2,11 @@ import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useId, useRef, useState, type FormEvent } from "react";
 import { errorMessage } from "../../lib/format.ts";
-import { getImportStatus, uploadLexwareBackup } from "../../server/functions/archive.ts";
+import { uploadLexwareBackup } from "../../server/functions/archive.ts";
+import { getImportStatus } from "../../server/functions/umzug-status.ts";
 import { FilePicker } from "../FilePicker.tsx";
 import { Field } from "../Field.tsx";
+import { KonsolenWarnung } from "./KonsolenWarnung.tsx";
 
 const SCRIPT_URL = "/lexware-sicherung.js";
 
@@ -81,9 +83,9 @@ export function WebBackup() {
         Ohne Public API: Sicherung aus der Web-Oberfläche
       </h2>
       <p className="small muted" style={{ margin: 0 }}>
-        Kein Tarif XL? Ein Skript holt dieselben Daten über die Web-Oberfläche, mit deiner Anmeldung in Lexware Office: Kontakte, Rechnungen, Gutschriften und
-        Belege mit Original-PDF, E-Rechnungs-XML und Zahlungen. Es liest nur und lädt ZIP-Dateien herunter (je bis etwa 50 MB). Bei tausend Belegen dauert das
-        rund eine Viertelstunde.
+        Für den Umzug holt ein Skript deine Daten über die Web-Oberfläche, mit deiner Anmeldung in Lexware Office: Kontakte, Rechnungen, Gutschriften und Belege
+        mit Original-PDF, E-Rechnungs-XML und Zahlungen. Es liest nur und lädt ZIP-Dateien herunter (je bis etwa 50 MB). Bei tausend Belegen dauert das rund
+        eine Viertelstunde.
       </p>
       <ol className="small" style={{ margin: 0, paddingLeft: 20 }}>
         <li>In app.lexware.de anmelden und die Entwicklerwerkzeuge öffnen (F12), dort die Konsole.</li>
@@ -93,6 +95,7 @@ export function WebBackup() {
         </li>
         <li>Wenn die Konsole „Fertig“ meldet, alle heruntergeladenen Teile hier hochladen.</li>
       </ol>
+      <KonsolenWarnung />
       <div className="actions">
         <button type="button" className="btn" onClick={() => void copyScript()}>
           {copied ? "Kopiert" : "Skript kopieren"}
@@ -102,9 +105,7 @@ export function WebBackup() {
         </a>
       </div>
       <form className="stack" onSubmit={onSubmit} style={{ gap: 12 }}>
-        <Field label="Teile der Sicherung (ZIP)">
-          {(control) => <FilePicker {...control} inputRef={fileInput} multiple accept=".zip,application/zip" ariaLabel="Teile der Sicherung" />}
-        </Field>
+        <Field label="Teile der Sicherung (ZIP)">{(control) => <FilePicker {...control} inputRef={fileInput} multiple accept=".zip,application/zip" />}</Field>
         <div className="actions">
           <button type="submit" className="btn btn-primary" disabled={busy}>
             {busy ? "Übernehme …" : "Hochladen und übernehmen"}

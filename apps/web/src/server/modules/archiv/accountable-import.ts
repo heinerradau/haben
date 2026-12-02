@@ -4,7 +4,7 @@ import { db, schema, type Tx } from "../../db/index.ts";
 import type { LexofficeImportProgress } from "../../db/schema.ts";
 import { sha256Of, storeFile } from "../../storage.ts";
 import { assertNoDatevOverlap } from "./archive.ts";
-import { progressMessage } from "./lexoffice.ts";
+import { progressMessage } from "./umzug-gemeinsam.ts";
 import { categoryRow, documentBlocker, externalId, mimeTypeOf, paymentOf, receiptFilename } from "./accountable-mapping.ts";
 import { type AccountableAnalysis, AccountableError, cancelled, OPEN_ITEM_LIMIT, type StagedExport } from "./accountable-state.ts";
 
@@ -134,7 +134,7 @@ function noteFor(accountable: AccountableAnalysis, warnings: string[]): string {
  * ("Jede Buchung mit Belegnummer findet ihren Beleg"), Kontoauszug-Zuordnung und Jahresexport.
  * In Blöcken, damit große Stapel die Parametergrenze von Postgres nicht reißen.
  */
-async function storeDatevBookings(tx: Tx, fileId: string, bookings: AccountableExport["stack"]["bookings"]): Promise<void> {
+export async function storeDatevBookings(tx: Tx, fileId: string, bookings: AccountableExport["stack"]["bookings"]): Promise<void> {
   for (let i = 0; i < bookings.length; i += 1000) {
     await tx.insert(schema.datevBookings).values(
       bookings.slice(i, i + 1000).map((b) => ({

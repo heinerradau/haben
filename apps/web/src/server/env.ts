@@ -1,4 +1,20 @@
 import { z } from "zod";
+import { parseOrigin } from "@haben/core";
+import type { Betreiber } from "../lib/betreiber.ts";
+import { parseFirmen } from "../lib/firmen.ts";
+import { LOG_FORMATS, LOG_LEVELS } from "../lib/log-werte.ts";
+
+/** Adresse, die als Link auf der Seite steht (#949): nur https, ohne Zugangsdaten, da sie im Quelltext und in der Anmeldeseite jedem zu sehen ist */
+const httpsAdresse = z
+  .string()
+  .trim()
+  .max(2000)
+  .refine((adresse) => {
+    if (!URL.canParse(adresse)) return false;
+    const url = new URL(adresse);
+    return url.protocol === "https:" && !url.username && !url.password;
+  }, "nur https://-Adressen ohne Zugangsdaten")
+  .optional();
 
 const envSchema = z
   .object({
@@ -29,6 +45,14 @@ const envSchema = z
     HABEN_ENCRYPTION_KEY: z.string().refine((value) => Buffer.from(value, "base64").length === 32, "muss 32 Byte (base64) sein"),
     /** Verzeichnis des entpackten ERiC-Pakets; fehlt es, sendet Haben nur simuliert */
     ERIC_HOME: z.string().optional(),
+    /** Commit, aus dem das Image gebaut ist; setzt das Containerfile aus dem gleichnamigen Build-Argument */
+    HABEN_COMMIT: z.string().optional(),
+    /** Ab welcher Stufe der Serverprozess schreibt (#1860); debug meldet jeden Lauf der Hintergrundjobs mit Dauer */
+    HABEN_LOG_LEVEL: z.enum(LOG_LEVELS).default("info"),
+    /** text: lesbare Zeilen, wie bisher mit console.*; json: ein Objekt je Zeile mit time, level, component und msg (#1860) */
+    HABEN_LOG_FORMAT: z.enum(LOG_FORMATS).default("text"),
+    /** Bearer-Token für GET /api/metrics (#1858); ohne ihn gibt es den Endpunkt nicht. Getrimmt wie credentials_file in Prometheus, etwa für ein Secret mit Zeilenumbruch */
+    HABEN_METRICS_TOKEN: z.string().trim().min(32, "mindestens 32 Zeichen, z. B. openssl rand -hex 32").optional(),
     ERIC_LOG_DIR: z.string().optional(),
     ERIC_WORKER_PATH: z.string().optional(),
     /** Befehl für den ERiC-Worker statt der eigenen Laufzeit, z. B. ein Skript, das ihn unter QEMU als x86_64 startet (arm64) */
@@ -39,7 +63,7 @@ const envSchema = z
     ERIC_DOWNLOAD_URL: z.string().url().optional(),
     /** Erwartete SHA-256 des ERiC-Pakets; stimmt sie nicht, installiert Haben es nicht */
     ERIC_SHA256: z.union([z.literal(""), z.string().regex(/^[0-9a-fA-F]{64}$/)]).optional(),
-    /** Hersteller-ID für den Echtbetrieb; ohne sie geht nur die Testübermittlung */
+    /** Eigene Hersteller-ID; ohne sie nimmt ERiC nichts an, auch keine Prüfung, und nur der simulierte Client prüft und testet */
     ELSTER_HERSTELLER_ID: z
       .string()
       .regex(/^\d{5}$/)
@@ -84,15 +108,56 @@ const envSchema = z
     LEXOFFICE_API_URL: z.union([z.literal(""), z.string().url()]).optional(),
     /** Basis-URL der sevDesk-API, nur zum Testen oder falls sevDesk die Adresse ändert */
     SEVDESK_API_URL: z.union([z.literal(""), z.string().url()]).optional(),
+    /** Adresse der FastBill-API, nur zum Testen oder falls FastBill die Adresse ändert */
+    FASTBILL_API_URL: z.union([z.literal(""), z.string().url()]).optional(),
+    /** Adresse der MOCO-API statt https://<subdomain>.mocoapp.com/api/v1, nur zum Testen */
+    MOCO_API_URL: z.union([z.literal(""), z.string().url()]).optional(),
     /** Automatischer Kontoabruf: Application ID und privater Schlüssel (PEM oder Pfad zur PEM-Datei) der Enable-Banking-Anwendung */
     ENABLE_BANKING_APP_ID: z.string().optional(),
     ENABLE_BANKING_KEY: z.string().optional(),
     ENABLE_BANKING_KEY_FILE: z.string().optional(),
     ENABLE_BANKING_API_URL: z.string().url().optional(),
+    /**
+     * Kontoabruf über FinTS (#654): eigene Registrierungsnummer des Produkts bei der Deutschen Kreditwirtschaft
+     * (HKVVB Produktbezeichnung, an..25). Haben bringt keine mit; ohne sie bleibt FinTS aus.
+     */
+    FINTS_PRODUKT_ID: z
+      .string()
+      .regex(/^[0-9A-Za-z]{1,25}$/, "FINTS_PRODUKT_ID: die Registrierungsnummer der Deutschen Kreditwirtschaft, bis 25 Buchstaben und Ziffern")
+      .optional(),
     /** Nur zum Testen: nachgebaute APIs für den Abruf der Store-Finanzberichte */
     GOOGLE_PLAY_TOKEN_URL: z.string().url().optional(),
     GOOGLE_PLAY_STORAGE_URL: z.string().url().optional(),
     APP_STORE_CONNECT_URL: z.string().url().optional(),
+    /** Adresse der Bestätigungsabfrage des BZSt (eVatR), nur zum Testen gegen einen nachgebauten Dienst */
+    EVATR_API_URL: z.string().url().optional(),
+    /** Etsy Open API v3: nur im E2E-Durchlauf „etsy-abruf“ auf die nachgebaute API gesetzt, sonst gelten die echten Adressen */
+    ETSY_API_URL: z.string().url().optional(),
+    ETSY_TOKEN_URL: z.string().url().optional(),
+    ETSY_AUTH_URL: z.string().url().optional(),
+    /** Transaction Search von PayPal: nur im E2E-Durchlauf „paypal-abruf“ auf die nachgebaute API gesetzt, für Live und Sandbox */
+    PAYPAL_API_URL: z.string().url().optional(),
+    /** Stripe-API: nur im E2E-Durchlauf „stripe-abruf“ auf die nachgebaute API gesetzt, sonst gilt https://api.stripe.com */
+    STRIPE_API_URL: z.string().url().optional(),
+    /** Selling Partner API von Amazon (#1947): nur im E2E-Durchlauf „amazon-abruf“ auf die nachgebaute API gesetzt, sonst https://sellingpartnerapi-eu.amazon.com */
+    AMAZON_SP_API_URL: z.string().url().optional(),
+    /** Anmeldung bei Login with Amazon: nur im E2E-Durchlauf „amazon-abruf“ gesetzt, sonst https://api.amazon.com/auth/o2/token */
+    AMAZON_LWA_TOKEN_URL: z.string().url().optional(),
+    /** Instanzen der eigenen Firmen zum Wechseln in der Navigation (#504): „Name|https://adresse“, getrennt durch „;“ */
+    HABEN_FIRMEN: z.string().optional(),
+    /** Firmenportal über den Instanzen (#504, Stufe 2): die Zeile „Zum Firmenportal“ führt dorthin; nur mit SSO, nicht mit HABEN_FIRMEN */
+    HABEN_FIRMENPORTAL_URL: z
+      .string()
+      .optional()
+      .transform((value) => (value?.trim() ? (parseOrigin(value.trim()) ?? value) : undefined)),
+    /** Wer die Instanz für andere betreibt (#949): „Betrieben von <Name>“ unten in der Navigation und auf der Anmeldeseite; ohne die vier Variablen ändert sich nichts */
+    HABEN_BETREIBER_NAME: z.string().trim().min(1).max(80).optional(),
+    /** Wohin sich Nutzer bei Problemen wenden (Support nach § 7 ERiC-Lizenzvertrag); nur https */
+    HABEN_BETREIBER_SUPPORT_URL: httpsAdresse,
+    /** Impressum des Betreibers; nur https */
+    HABEN_BETREIBER_IMPRESSUM_URL: httpsAdresse,
+    /** Datenschutzerklärung des Betreibers; nur https */
+    HABEN_BETREIBER_DATENSCHUTZ_URL: httpsAdresse,
   })
   // Unvollständig eingerichteter Dienst: lieber nicht starten als stillschweigend einen anderen Anbieter nehmen
   .superRefine((value, ctx) => {
@@ -129,6 +194,29 @@ const envSchema = z
             message: "OIDC verlangt HTTPS ohne Zugangsdaten, Query oder Fragment (HTTP nur lokal außerhalb des Betriebs)",
           });
         }
+      }
+    }
+    if (value.HABEN_FIRMEN) {
+      const firmen = parseFirmen(value.HABEN_FIRMEN);
+      if ("fehler" in firmen) ctx.addIssue({ code: "custom", path: ["HABEN_FIRMEN"], message: firmen.fehler });
+    }
+    if (value.HABEN_FIRMENPORTAL_URL) {
+      // Ungültige Adressen lässt transform unverändert durch, damit sie hier mit der Variable gemeldet werden
+      if (parseOrigin(value.HABEN_FIRMENPORTAL_URL) !== value.HABEN_FIRMENPORTAL_URL) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["HABEN_FIRMENPORTAL_URL"],
+          message: "nur https://domain ohne Pfad, Query und Zugangsdaten (http nur für localhost)",
+        });
+      }
+      // Das Firmenportal meldet nur per SSO an; ohne SSO führte die Zeile in ein Firmenportal, das diese Instanz nicht kennt
+      if (!value.OIDC_ONLY) ctx.addIssue({ code: "custom", path: ["HABEN_FIRMENPORTAL_URL"], message: "nur mit SSO (OIDC_ONLY=true)" });
+      if (value.HABEN_FIRMEN?.trim()) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["HABEN_FIRMENPORTAL_URL"],
+          message: "nicht zusammen mit HABEN_FIRMEN; mit Firmenportal kommt die Liste aus dem Firmenportal",
+        });
       }
     }
     const local = value.EXTRACTION_PROVIDER === "openai-compatible" || (!value.EXTRACTION_PROVIDER && value.EXTRACTION_BASE_URL);
@@ -170,4 +258,19 @@ export function env(): Env {
     ),
   );
   return cached;
+}
+
+/**
+ * Die Betreiber-Angaben (#949) aus HABEN_BETREIBER_*, `null`, solange keine gesetzt ist. Sie gehen auch ohne Anmeldung an den
+ * Browser (Anmeldeseite): Deshalb nur diese vier Werte, nie das Objekt aus `env()`.
+ */
+export function betreiberAngaben(): Betreiber | null {
+  const e = env();
+  const angaben: Betreiber = {
+    name: e.HABEN_BETREIBER_NAME ?? null,
+    supportUrl: e.HABEN_BETREIBER_SUPPORT_URL ?? null,
+    impressumUrl: e.HABEN_BETREIBER_IMPRESSUM_URL ?? null,
+    datenschutzUrl: e.HABEN_BETREIBER_DATENSCHUTZ_URL ?? null,
+  };
+  return Object.values(angaben).some((wert) => wert !== null) ? angaben : null;
 }

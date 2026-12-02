@@ -2,8 +2,9 @@
 # Start des Entwicklungs-Containers (compose.yml im Hauptordner): Abhängigkeiten, Schlüssel, Migrationen, Dev-Server
 set -eu
 
-modules="/app/node_modules /app/apps/web/node_modules /app/apps/elster-helfer/node_modules /app/packages/core/node_modules
-  /app/packages/einvoice/node_modules /app/packages/elster/node_modules /app/packages/import/node_modules"
+modules="/app/node_modules /app/apps/web/node_modules /app/apps/elster-helfer/node_modules /app/apps/firmenportal/node_modules /app/packages/core/node_modules
+  /app/packages/dokumente/node_modules /app/packages/erechnung/node_modules /app/packages/elster/node_modules /app/packages/gobd-kern/node_modules
+  /app/packages/import/node_modules"
 
 # Als root nur die Volumes dem Benutzer bun geben und dann als bun weiter. Ein Volume übernimmt den Besitzer
 # nur beim ersten Anlegen; nach einem Neubau mit anderer HABEN_DEV_UID gehört es sonst noch der alten ID und
@@ -40,6 +41,11 @@ set -a
 set +a
 
 bun run db:migrate
-# --host: im Container auf allen Schnittstellen lauschen, sonst erreicht ihn die Portfreigabe nicht
+# Auch der Dev-Server erhält bei getrennten Rollen nur die App-Anmeldung.
+# Bun darf die private Adresse nicht aus apps/web/.env wieder laden; andere .env-Werte bleiben erhalten.
+export MIGRATION_DATABASE_URL=
 cd apps/web
+# Prüfung beim Update auf das Journal als einzige Quelle (#1116), im Verzeichnis der App wie in deploy/entrypoint.sh
+bun run db:umstellung
+# --host: im Container auf allen Schnittstellen lauschen, sonst erreicht ihn die Portfreigabe nicht
 exec bun --bun vite dev --host 0.0.0.0 --port "$HABEN_DEV_PORT"

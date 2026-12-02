@@ -1,54 +1,201 @@
-/** Farbschemata der Oberfläche; die Wahl liegt nur im Browser (localStorage), nicht auf dem Server */
+/**
+ * Farbe und Modus der Oberfläche, getrennt wählbar; die Wahl liegt nur im Browser (localStorage), nicht auf dem Server.
+ * Jede Farbe gibt es hell und dunkel; `<html>` trägt die Farbe in data-theme und den Modus in data-mode (light, dark).
+ */
 export const THEMES = [
-  { id: "auto", label: "Automatisch (Wald/Nacht)" },
   { id: "wald", label: "Wald" },
   { id: "ozean", label: "Ozean" },
   { id: "pflaume", label: "Pflaume" },
   { id: "graphit", label: "Graphit" },
-  { id: "nacht", label: "Nacht (dunkel)" },
-  { id: "tiefsee", label: "Tiefsee (dunkel)" },
+] as const;
+
+/** In der Reihenfolge der Auswahl: „System“ zuerst, weil es der Standard ist */
+export const MODES = [
+  { id: "system", label: "System" },
+  { id: "hell", label: "Hell" },
+  { id: "dunkel", label: "Dunkel" },
 ] as const;
 
 export type ThemeId = (typeof THEMES)[number]["id"];
+export type ModeId = (typeof MODES)[number]["id"];
 
 export const THEME_KEY = "haben-theme";
+export const MODE_KEY = "haben-modus";
 export const DEFAULT_THEME: ThemeId = "wald";
+/** Ohne gespeicherten Modus folgt Haben dem Gerät; ein gespeicherter Modus, auch „Hell“, bleibt */
+export const DEFAULT_MODE: ModeId = "system";
+
+/** Frühere Werte von THEME_KEY, als Farbe und Modus; gilt, solange kein Modus gespeichert ist */
+const LEGACY: Record<string, [ThemeId, ModeId]> = {
+  nacht: ["wald", "dunkel"],
+  tiefsee: ["ozean", "dunkel"],
+  auto: ["wald", "system"],
+};
 
 /**
  * Läuft als Inline-Skript im <head>, bevor die Seite gezeichnet wird, damit nichts aufblitzt.
- * „auto“ folgt der Systemeinstellung hell/dunkel, auch wenn sie sich später ändert.
+ * „System“ folgt der Einstellung des Geräts, auch wenn sie sich später ändert.
  */
-export const THEME_SCRIPT = `(function(){var k=${JSON.stringify(THEME_KEY)},d=${JSON.stringify(DEFAULT_THEME)},ids=${JSON.stringify(THEMES.map((t) => t.id))};
+export const THEME_SCRIPT = `(function(){var tk=${JSON.stringify(THEME_KEY)},mk=${JSON.stringify(MODE_KEY)},themes=${JSON.stringify(THEMES.map((t) => t.id))},modes=${JSON.stringify(MODES.map((m) => m.id))},legacy=${JSON.stringify(LEGACY)};
 var m=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)");
-function pick(){var t;try{t=localStorage.getItem(k)}catch(e){}return ids.indexOf(t)<0?d:t}
-function apply(){var t=pick();document.documentElement.dataset.theme=t==="auto"?(m&&m.matches?"nacht":"wald"):t}
+function get(k){try{return localStorage.getItem(k)}catch(e){return null}}
+function apply(){var t=get(tk),mo=get(mk),l=Object.prototype.hasOwnProperty.call(legacy,t)?legacy[t]:null;
+var theme=themes.indexOf(t)>=0?t:l?l[0]:${JSON.stringify(DEFAULT_THEME)};
+if(modes.indexOf(mo)<0)mo=l?l[1]:${JSON.stringify(DEFAULT_MODE)};
+var e=document.documentElement;e.dataset.theme=theme;e.dataset.mode=mo==="dunkel"||(mo==="system"&&m&&m.matches)?"dark":"light"}
 apply();if(m&&m.addEventListener)m.addEventListener("change",apply);window.__habenTheme=apply})();`;
 
-export function readTheme(): ThemeId {
+function stored(key: string): string | null {
   try {
-    const stored = localStorage.getItem(THEME_KEY);
-    return THEMES.some((t) => t.id === stored) ? (stored as ThemeId) : DEFAULT_THEME;
+    return localStorage.getItem(key);
   } catch {
-    return DEFAULT_THEME;
+    return null;
   }
+}
+
+function legacy(): [ThemeId, ModeId] | null {
+  const value = stored(THEME_KEY);
+  return value !== null && Object.hasOwn(LEGACY, value) ? LEGACY[value]! : null;
+}
+
+/** Eine Wahl, die sich nicht speichern ließ (Speicher gesperrt oder voll): Sie gilt bis zum Neuladen */
+let unsaved: { theme: ThemeId; mode: ModeId } | null = null;
+
+/** Was die Auswahl gerade zur Probe zeigt (previewTheme): nur die geprobte Spalte, die andere bleibt bei der Wahl */
+type Preview = { theme?: ThemeId | null; mode?: ModeId | null };
+let preview: Preview | null = null;
+
+export function readTheme(): ThemeId {
+  if (unsaved) return unsaved.theme;
+  const value = stored(THEME_KEY);
+  if (THEMES.some((t) => t.id === value)) return value as ThemeId;
+  return legacy()?.[0] ?? DEFAULT_THEME;
+}
+
+export function readMode(): ModeId {
+  if (unsaved) return unsaved.mode;
+  const value = stored(MODE_KEY);
+  if (MODES.some((m) => m.id === value)) return value as ModeId;
+  return legacy()?.[1] ?? DEFAULT_MODE;
 }
 
 const listeners = new Set<() => void>();
 
-/** Für useSyncExternalStore: meldet Änderungen aus saveTheme */
-export function subscribeTheme(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+/** Ein anderer Tab hat Farbe oder Modus gespeichert: einmal zeigen, dann alle Felder melden */
+function fromOtherTab(event: StorageEvent) {
+  if (event.key !== THEME_KEY && event.key !== MODE_KEY) return;
+  applyChoice();
+  for (const listener of listeners) listener();
 }
 
-export function saveTheme(id: ThemeId) {
-  try {
-    localStorage.setItem(THEME_KEY, id);
-  } catch {
-    // Privater Modus o. Ä.: gilt dann nur bis zum Neuladen
-  }
+/**
+ * Für useSyncExternalStore: meldet Änderungen aus saveTheme und saveMode und aus einem anderen Tab (Ereignis `storage`);
+ * dann zeigt auch dieser Tab die neue Wahl. Ein Listener auf `storage` für alle Felder, sonst zeigte jedes Feld die Wahl
+ * für sich und in wechselnder Reihenfolge mit der Probe
+ */
+export function subscribeTheme(listener: () => void) {
+  if (listeners.size === 0) window.addEventListener("storage", fromOtherTab);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) window.removeEventListener("storage", fromOtherTab);
+  };
+}
+
+const DARK_QUERY = "(prefers-color-scheme: dark)";
+
+/** Stellt das Gerät gerade dunkel dar? Ohne matchMedia (Server, Tests) hell */
+export function deviceIsDark(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(DARK_QUERY).matches;
+}
+
+/** Für useSyncExternalStore: meldet, wenn das Gerät zwischen hell und dunkel wechselt */
+export function subscribeDevice(listener: () => void) {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const media = window.matchMedia(DARK_QUERY);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
+/** Setzt data-theme und data-mode an <html>, ohne etwas zu speichern */
+function paint(theme: ThemeId, mode: ModeId) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.mode = mode === "dunkel" || (mode === "system" && deviceIsDark()) ? "dark" : "light";
+}
+
+/**
+ * Zeigt die Wahl: die gespeicherte über das Skript im <head>, damit „System“ dem Gerät weiter folgt, darüber eine
+ * flüchtige Wahl oder eine laufende Probe, die das Skript nicht kennt
+ */
+function applyChoice() {
   const apply = (window as { __habenTheme?: () => void }).__habenTheme;
-  if (apply) apply();
-  else document.documentElement.dataset.theme = id === "auto" ? "wald" : id;
+  // readTheme und readMode liefern die flüchtige Wahl schon selbst
+  if (apply && !preview && !unsaved) apply();
+  else paint(preview?.theme ?? readTheme(), preview?.mode ?? readMode());
+}
+
+let watchingDevice = false;
+
+/**
+ * Wechselt das Gerät zwischen hell und dunkel, zeigt das Skript im <head> die gespeicherte Wahl; danach kommen flüchtige
+ * Wahl und Probe wieder darüber. Angemeldet erst, wenn es eine von beiden gibt, also nach dem Skript
+ */
+function watchDevice() {
+  if (watchingDevice || typeof window.matchMedia !== "function") return;
+  const media = window.matchMedia(DARK_QUERY);
+  if (typeof media.addEventListener !== "function") return;
+  watchingDevice = true;
+  media.addEventListener("change", () => {
+    if (preview || unsaved) applyChoice();
+  });
+}
+
+function save(theme: ThemeId, mode: ModeId) {
+  try {
+    // Beide Schlüssel, damit ein früheres „nacht“ nicht mehr als Modus mitzählt
+    localStorage.setItem(THEME_KEY, theme);
+    localStorage.setItem(MODE_KEY, mode);
+    unsaved = null;
+  } catch {
+    // Speicher gesperrt oder voll: Die Wahl gilt bis zum Neuladen, auch im Feld, nach einer Probe und beim Gerätewechsel
+    unsaved = { theme, mode };
+    watchDevice();
+  }
+  applyChoice();
   for (const listener of listeners) listener();
+}
+
+/**
+ * Zeigt Farbe und Modus zur Probe, solange man in der Auswahl darüberfährt, ohne zu speichern; null zeigt wieder die
+ * gespeicherte Wahl
+ */
+export function previewTheme(next: Preview | null) {
+  preview = next && (next.theme || next.mode) ? next : null;
+  if (preview) watchDevice();
+  applyChoice();
+}
+
+export function saveTheme(theme: ThemeId) {
+  save(theme, readMode());
+}
+
+export function saveMode(mode: ModeId) {
+  save(readTheme(), mode);
+}
+
+/**
+ * Die Farbe der Browserleiste (meta theme-color) folgt der Navigation in Farbe und Modus. Der Server kennt die Wahl
+ * nicht und liefert die Navigation von Wald hell; danach setzt das jede Änderung an data-theme oder data-mode neu,
+ * auch „System“, wenn das Gerät umschaltet. Gibt das Ende der Beobachtung zurück.
+ */
+export function syncThemeColor(): () => void {
+  const root = document.documentElement;
+  const update = () => {
+    const nav = getComputedStyle(root).getPropertyValue("--nav").trim();
+    if (nav) document.querySelector('meta[name="theme-color"]')?.setAttribute("content", nav);
+  };
+  update();
+  const observer = new MutationObserver(update);
+  observer.observe(root, { attributes: true, attributeFilter: ["data-theme", "data-mode"] });
+  return () => observer.disconnect();
 }

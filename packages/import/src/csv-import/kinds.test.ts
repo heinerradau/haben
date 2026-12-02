@@ -29,6 +29,7 @@ describe("Kontakte", () => {
       kundennummer: "10001",
       lieferantennummer: "",
       name: "Müller & Söhne GmbH",
+      adresszusatz: "",
       strasse: "Hauptstraße 5",
       plz: "50667",
       ort: "Köln",
@@ -70,6 +71,7 @@ describe("Kontakte", () => {
       vorname: "Vorname",
       nachname: "Nachname",
       strasse: "Straße (Rechnungsadresse)",
+      adresszusatz: "Adresszusatz (Rechnungsadresse)",
       plz: "PLZ (Rechnungsadresse)",
       ort: "Ort (Rechnungsadresse)",
       land: "Land (Rechnungsadresse)",
@@ -124,15 +126,16 @@ describe("Kontakte", () => {
     ];
     const mapping = suggestMapping(header, CONTACT_FIELDS);
     const column = (key: string) => (mapping[key] === null || mapping[key] === undefined ? null : header[mapping[key]!]);
-    expect([column("strasse"), column("plz"), column("ort"), column("land"), column("email"), column("telefon"), column("ustId")]).toEqual([
-      "Straße 1",
-      "PLZ 1",
-      "Ort 1",
-      "Land 1",
-      "E-Mail 1",
-      "Telefon 1",
-      "Umsatzsteuernummer",
-    ]);
+    expect([
+      column("strasse"),
+      column("adresszusatz"),
+      column("plz"),
+      column("ort"),
+      column("land"),
+      column("email"),
+      column("telefon"),
+      column("ustId"),
+    ]).toEqual(["Straße 1", "Adresszusatz 1", "PLZ 1", "Ort 1", "Land 1", "E-Mail 1", "Telefon 1", "Umsatzsteuernummer"]);
   });
 
   it("meldet je Zeile falsche IBAN, falsche Prüfziffer der USt-IdNr., fehlenden Namen und Formeln", () => {
@@ -284,6 +287,9 @@ describe("Artikel", () => {
       number: "A-1",
       description: "Beratung",
       detail: "Vor Ort,\nmit Anfahrt",
+      // Ohne englische Spalten bleiben die englischen Texte leer (#2150)
+      descriptionEn: "",
+      detailEn: "",
       unit: "Std.",
       unitPrice: 9500,
       taxRate: 1900,
@@ -291,6 +297,19 @@ describe("Artikel", () => {
       note: "",
     });
     expect(rows[1]!.value).toMatchObject({ unit: "Stk.", unitPrice: 2990, taxRate: 700, priceIncludesTax: true });
+  });
+
+  it("übernimmt englische Bezeichnung und Beschreibung (#2150)", () => {
+    const { t, mapping } = mapped(
+      'Bezeichnung;Beschreibung;Bezeichnung englisch;Beschreibung (englisch);Nettopreis;Steuersatz\nBeratung;Vor Ort;Consulting;"On site,\nincl. travel";95,00;19\n',
+      ARTICLE_FIELDS,
+    );
+    expect(articleCandidates(t, mapping)[0]!.value).toMatchObject({
+      description: "Beratung",
+      detail: "Vor Ort",
+      descriptionEn: "Consulting",
+      detailEn: "On site,\nincl. travel",
+    });
   });
 
   it("liest die Steuerart der Mustervorlage von Lexware Office (USt 19%)", () => {
@@ -310,7 +329,7 @@ describe("Artikel", () => {
       ["Steuersatz fehlt"],
       ["Preis fehlt (Netto- oder Bruttopreis)"],
       ["Nettopreis 100,00 und Bruttopreis 100,00 passen nicht zum Steuersatz"],
-      ["Nettopreis: „1,234.00“ ist kein Betrag wie 1.234,56"],
+      ["Nettopreis: „1,234.00“ ist kein Betrag. Trag den Betrag ein, etwa 1.234,56."],
     ]);
   });
 
@@ -447,5 +466,20 @@ describe("Anlagen", () => {
       ["dublette", "Wie Zeile 2 (Bezeichnung, Anschaffung und Kosten pkw · 15.03.2024 · 36.000,00 €)"],
       ["neu", null],
     ]);
+  });
+});
+
+describe("Kontakte: Adresszusatz und PLZ je Land (#914)", () => {
+  it("übernimmt den Adresszusatz; eine deutsche PLZ braucht fünf Ziffern, eine ausländische ist frei", () => {
+    const { t, mapping } = mapped(
+      "Firma;Adresszusatz;Straße;PLZ;Ort;Land\nA GmbH;c/o Büro Nord;Hafenweg 3;20457;Hamburg;DE\nB GmbH;;Hafenweg 4;2045;Hamburg;DE\nC BV;;Keizersgracht 1;1015 CJ;Amsterdam;NL\n",
+      CONTACT_FIELDS,
+    );
+    const [a, b, c] = contactCandidates(t, mapping);
+    expect(a!.errors).toEqual([]);
+    expect(a!.value).toMatchObject({ adresszusatz: "c/o Büro Nord", plz: "20457" });
+    expect(b!.value).toBeNull();
+    expect(b!.errors).toEqual(["PLZ: Eine deutsche PLZ hat fünf Ziffern, etwa 93047."]);
+    expect(c!.errors).toEqual([]);
   });
 });

@@ -34,7 +34,7 @@ export const NO_RATE: RateFields = { exchangeRate: null, exchangeRateSource: nul
 
 /**
  * Kurs für einen Beleg oder eine Rechnung in Fremdwährung (§ 16 Abs. 6 UStG): ohne eigenen Kurs der USt-Umrechnungskurs
- * des Monats von `date` (Leistungs- bzw. Belegdatum), sobald er veröffentlicht ist. Ein von Hand eingetragener Kurs bleibt,
+ * des Monats von `date` (Leistungsdatum der Rechnung, bei Belegen kursdatumBeleg), sobald er veröffentlicht ist. Ein von Hand eingetragener Kurs bleibt,
  * als Tageskurs (wenn in den Firmendaten gestattet) oder als eigener Kurs. Ein unverändert übernommener USt-Kurs folgt
  * dem Datum, wenn es sich ändert. exchangeRate in der Form von parseExchangeRate.
  */
@@ -62,7 +62,7 @@ export async function resolveExchangeRate(
 }
 
 /** Gespeicherte Kurse, neueste Monate zuerst */
-export async function listExchangeRates(limit = 200): Promise<ExchangeRate[]> {
+export async function listExchangeRates(limit = 2000): Promise<ExchangeRate[]> {
   return db.select().from(schema.exchangeRates).orderBy(desc(schema.exchangeRates.month), schema.exchangeRates.currency).limit(limit);
 }
 

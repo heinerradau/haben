@@ -11,7 +11,7 @@ description: >-
 Entwurf stehen im Abschnitt „Entschieden und offen“. **Stand:** `main` bei `93124e3`, Microsoft-Doku am 10. November 2026
 gelesen.
 **Bezug:** [Roadmap S17](../roadmap.md) („E-Mail-Versand über Google oder Microsoft“, ohne Issue),
-[E-Mail einrichten](../einrichtung.md#e-mail).
+[E-Mail einrichten](../einrichtung-email.md).
 
 ## Ausgangslage
 
@@ -284,6 +284,8 @@ Offen:
 Umgesetzt wie vorgeschlagen: `replyTo` nur im Vertrag (`OutgoingMail`) und im Request, ohne Eingabefeld; `@azure/msal-node` läuft
 unter Bun (Test mit gemocktem Entra-ID-Endpunkt in `graph/token.test.ts`), die Alternative mit `fetch` und `node:crypto` wurde
 deshalb nicht gebraucht.
+
+> Überholt durch [#2045](https://github.com/Speicherstadt/haben/issues/2045): `send()` setzt `replyTo` aus der Einstellung „Antworten an“.
 
 ## Reihenfolge der Commits
 

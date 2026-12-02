@@ -42,15 +42,15 @@ describe("sozialversicherung, Jahressperre", () => {
     expect(sozialversicherung(2025, ANGESTELLT).ok).toBe(false);
   });
 
-  it("verlangt ab Dezember die Werte des Folgejahres", () => {
+  it("verlangt die Werte des laufenden Jahres, die des Folgejahres erst ab 1. Januar", () => {
     expect(fehlendeSozialversicherungJahre(new Date("2026-11-30T12:00:00Z"))).toEqual([]);
-    expect(fehlendeSozialversicherungJahre(new Date("2026-12-01T12:00:00Z"))).toEqual([2027]);
+    expect(fehlendeSozialversicherungJahre(new Date("2026-12-31T12:00:00Z"))).toEqual([]);
     expect(fehlendeSozialversicherungJahre(new Date("2027-01-02T12:00:00Z"))).toEqual([2027]);
   });
 
-  // Liest das echte Datum: Ab Dezember schlägt er fehl, bis die Werte des nächsten Jahres hinterlegt sind
-  // (docs/entwicklung.md, Abschnitt „Sozialversicherung: Werte jährlich aktualisieren“).
-  it("Jahreswechsel (echtes Datum): Werte für dieses und ab Dezember das nächste Jahr sind hinterlegt", () => {
+  // Liest das echte Datum: Ab 1. Januar schlägt er fehl, bis die Werte des Jahres hinterlegt sind (Skill jahreswerte,
+  // „Sozialversicherung“). Ab Dezember meldet der Workflow „Jahreswerte prüfen“ das fehlende Jahr als Issue.
+  it("Jahreswechsel (echtes Datum): Werte des laufenden Jahres sind hinterlegt", () => {
     expect(fehlendeSozialversicherungJahre(new Date())).toEqual([]);
   });
 });
@@ -233,6 +233,18 @@ describe("Minijob (gewerblich)", () => {
       arbeitnehmer: 21_71,
       arbeitgeber: 187_95,
     });
+  });
+
+  it("rundet über 175 € den vollen RV-Beitrag und den Anteil des Beschäftigten, der Arbeitgeber trägt die Differenz", () => {
+    // 542,10 € (#1619), Ausdruck des Minijob-Rechners der Minijob-Zentrale: RV 18,6 % = 100,83 € (Beitragsgruppe 0100),
+    // Anteil des Beschäftigten 3,6 % = 19,52 €, Arbeitgeber 100,83 € − 19,52 € = 81,31 € (nicht 15 % = 81,32 €);
+    // Abgaben an die Minijob-Zentrale zusammen 188,48 €
+    // https://www.minijob-zentrale.de/DE/fuer-gewerbetreibende/minijob-rechner
+    const r = rechne({ ...MINIJOB, entgelt: 542_10 });
+    expect(r.rv).toEqual({ an: 19_52, ag: 81_31 });
+    expect(r.rv.an + r.rv.ag).toBe(100_83);
+    expect(r.arbeitgeber).toBe(168_96);
+    expect(r.arbeitnehmer + r.arbeitgeber).toBe(188_48);
   });
 
   it("rechnet den RV-Anteil unter 175 € aus der Mindestbemessung", () => {

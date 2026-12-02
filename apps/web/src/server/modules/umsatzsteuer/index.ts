@@ -5,8 +5,20 @@
  * Öffentliche Schnittstelle des Moduls: Andere Module, Server Functions und Routen importieren nur von hier
  * (Modulgrenzen, scripts/modulgrenzen/regel.ts).
  */
-export { computeVatFigures, kennzahlenBeiderQuellen, preflight, type PreflightIssue } from "./vat-figures.ts";
-export { frequencyOverview, loadFrequencies, periodProblem, saveFrequency, type FrequencyOverview } from "./zeitraum.ts";
+export { searchUmsatzsteuer, type VatReturnHit, type ZmSubmissionHit } from "./search.ts";
+export { computeVatFigures, preflight, type PreflightIssue, type RevenueSource, type VatFigures } from "./vat-figures.ts";
+export {
+  abgegebeneZeitraeume,
+  aeltesterOffenerZeitraum,
+  ersterBuchungsmonat,
+  ersterBuchungszeitraum,
+  frequencyOverview,
+  loadFrequencies,
+  periodProblem,
+  saveFrequency,
+  saveFrequencyIn,
+  type FrequencyOverview,
+} from "./zeitraum.ts";
 export { computedValues, createCorrection, recentSentReturns, returnsForPeriod, saveDraft, submissionsFor, submitReturn } from "./vat.ts";
 export { meinElsterUpload, meinElsterUstvaWerte } from "./mein-elster.ts";
 export {
@@ -21,5 +33,18 @@ export {
 } from "./dauerfrist.ts";
 export { loadZmProtocol, submitZm, zmOverview, zmQuartale, zmSubmissions, type ZmOverview } from "./zm.ts";
 export { VatError } from "./vat.ts";
+export { uebernommeneJahre } from "./uebernommen.ts";
 export { filingsFor, loadFilingProtocol, vermerkeAbgabe, type VatReturnFiling, type VermerkInput } from "./vermerk.ts";
 export { assertUstvaOffen, ustvaLabels, ustvaOpenItems, ustvaPosten, ustvaPostenForPeriod, type UstvaPostenUebersicht } from "./zahlung.ts";
+export { gesendeteAbweichungen, gesendetText, type GesendetAbweichung } from "./gesendet-pruefen.ts";
+export { quartalVon, ZM_POSTEN, zmAbweichungen, zmAbweichungenImJahr, type ZmAbweichung } from "./zm-pruefen.ts";
+export { bestaetigeZmNummern, zuBestaetigendeNummern } from "./zm-bestaetigung.ts";
+export { runDueUstIdPruefung, ungueltigeUstIdNrn, type UngueltigeUstId } from "./ustid-pruefung.ts";
+export { anteilZumRechnungsdatum, ausfuehrungMitFreigabe, belegTotals, parkart, PARKKONTEN, vorsteuerAnteile, ZWISCHENKONTEN } from "./vorsteuer-anteile.ts";
+export { ausstehendeFreigaben, faelligeFreigabenNachholen, freigabenVorDerVoranmeldung, runDueFreigaben, wartendeVorsteuer } from "./freigabe-faellig.ts";
+export { steuer13bAnteil } from "./steuer13b-anteil.ts";
+export { freigabeAmAusfuehrung, freigabeNachziehen, freigabeStornieren } from "./vorsteuer-freigabe.ts";
+export { belegAusAlterVersion } from "./alte-version.ts";
+export { belegeWieHeute } from "./beleg-alte-version.ts";
+export { zahlungenWieHeute } from "./zahlung-alte-version.ts";
+export { documentsMitEntnahme } from "./entnahme-zeilen.ts";

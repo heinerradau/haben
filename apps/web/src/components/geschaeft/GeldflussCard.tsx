@@ -1,6 +1,7 @@
 import { BEREICH_ZWEIG_LABEL, geldfluss, type BereichZweig, type FlussPosten } from "@haben/core";
 import { Link } from "@tanstack/react-router";
 import type { GeschaeftUebersicht } from "../../server/modules/geschaeft/index.ts";
+import { ScrollBox } from "../ScrollTable.tsx";
 import { euro } from "./euro.ts";
 
 /*
@@ -168,7 +169,7 @@ export function GeldflussCard({ uebersicht, jahr }: { uebersicht: GeschaeftUeber
           In diesem Zeitraum gibt es keine Belege.
         </p>
       ) : (
-        <div className="table-scroll">
+        <ScrollBox label="Geldfluss">
           <svg
             viewBox={`0 0 ${BREITE} ${H}`}
             className="fluss-bild"
@@ -212,7 +213,7 @@ export function GeldflussCard({ uebersicht, jahr }: { uebersicht: GeschaeftUeber
               </>
             )}
           </svg>
-        </div>
+        </ScrollBox>
       )}
       {fluss.rest > 0 && (
         <p className="small muted" style={{ margin: 0 }}>

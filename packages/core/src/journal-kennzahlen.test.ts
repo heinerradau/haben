@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { InvoiceTotals } from "./invoice.ts";
-import { JOURNAL_KENNZAHLEN, kennzahlenAusJournal, kennzahlenDerZeile, type JournalKennzahlen } from "./journal-kennzahlen.ts";
+import { bemessungAnZahlungen, JOURNAL_KENNZAHLEN, kennzahlenAusJournal, kennzahlenDerZeile, type JournalKennzahlen } from "./journal-kennzahlen.ts";
 import { kategoriePosting } from "./direkt-kategorie.ts";
 import {
   ACCOUNTS,
@@ -10,9 +10,11 @@ import {
   invoicePaymentPosting,
   invoicePosting,
   invoiceWriteOffPosting,
+  settlementTaxShares,
   type Kontenrahmen,
   type PostingLine,
   type Versteuerung,
+  vorsteuerAusgleichPosting,
 } from "./posting.ts";
 
 /*
@@ -113,12 +115,45 @@ describe.each(KONTENRAHMEN)("Kennzahlen aus dem Journal (%s)", (kr) => {
     expect(kennzahlen(kr, invoiceWriteOffPosting("skonto", t, 2_380, kr, "soll"))).toEqual({ kz81: -2_000, tax81: -380 });
   });
 
+  // #1267: Anleitung zur UStVA 2026, Kz 50; § 17 Abs. 2 Nr. 1 Satz 1 UStG
+  it("Soll: Forderungsausfall mindert Kz 81 und 86 und meldet die Minderung zusätzlich in Kz 50", () => {
+    const t = totals({ rate: 1900, base: 100_000 }, { rate: 700, base: 50_000 });
+    expect(kennzahlen(kr, invoiceWriteOffPosting("forderungsausfall", t, t.gross, kr, "soll"))).toEqual({
+      kz81: -100_000,
+      tax81: -19_000,
+      kz86: -50_000,
+      tax86: -3_500,
+      kz50: 150_000,
+    });
+  });
+
+  it("Soll: aufgehobener Forderungsausfall (Gegenbuchung) nimmt Kz 50 wieder zurück", () => {
+    const t = totals({ rate: 1900, base: 100_000 });
+    const ausfall = invoiceWriteOffPosting("forderungsausfall", t, t.gross, kr, "soll");
+    const gegen = ausfall.map((z) => ({ ...z, debit: z.credit, credit: z.debit }));
+    expect(kennzahlen(kr, ausfall, "soll", gegen)).toEqual({});
+  });
+
+  it("Ist: Forderungsausfall meldet nichts, auch kein Kz 50; Skonto gewährt nie Kz 50", () => {
+    const t = totals({ rate: 1900, base: 100_000 });
+    expect(kennzahlen(kr, invoiceWriteOffPosting("forderungsausfall", t, t.gross, kr, "ist"), "ist")).toEqual({});
+    expect(kennzahlen(kr, invoiceWriteOffPosting("skonto", t, 2_380, kr, "soll"))).not.toHaveProperty("kz50");
+  });
+
+  it.each(["reverse_charge", "ig_lieferung", "drittland", "ausfuhr", "steuerfrei"] as const)(
+    "Soll: Forderungsausfall einer Rechnung ohne Steuer (%s) meldet kein Kz 50",
+    (treatment) => {
+      const t = totals({ rate: 0, base: 100_000 });
+      expect(kennzahlen(kr, invoiceWriteOffPosting("forderungsausfall", t, t.gross, kr, "soll", treatment))).not.toHaveProperty("kz50");
+    },
+  );
+
   it("Ist: Direkt auf eine Einnahmekategorie gebuchter Bankumsatz zählt sofort", () => {
     const lines = kategoriePosting({ kategorie: "erloese", steuersatz: 1900 }, 11_900, kr);
     expect(kennzahlen(kr, lines, "ist")).toEqual({ kz81: 10_000, tax81: 1_900 });
   });
 
-  it.each(["reverse_charge", "drittland", "ig_lieferung"] as const)("Ist: %s zählt mit der Rechnung", (treatment) => {
+  it.each(["reverse_charge", "bauleistung_13b", "drittland", "ig_lieferung"] as const)("Ist: %s zählt mit der Rechnung", (treatment) => {
     expect(Object.values(kennzahlen(kr, invoicePosting(totals({ rate: 0, base: 500_000 }), kr, "ist", treatment), "ist"))).toEqual([500_000]);
   });
 
@@ -128,6 +163,7 @@ describe.each(KONTENRAHMEN)("Kennzahlen aus dem Journal (%s)", (kr) => {
 
   it.each([
     ["reverse_charge", "kz21"],
+    ["bauleistung_13b", "kz60"],
     ["drittland", "kz45"],
     ["steuerfrei", "kz48"],
     ["ig_lieferung", "kz41"],
@@ -197,6 +233,30 @@ describe.each(KONTENRAHMEN)("Kennzahlen aus dem Journal (%s)", (kr) => {
     ])
       expect(kennzahlenDerZeile(kr, zeile)).toEqual([]);
   });
+
+  // #2181: Die geparkte Steuer nach § 13b („Umsatzsteuer in Folgeperiode fällig“) zählt erst mit der Umbuchung; die
+  // Umbuchung trägt die Bemessungsgrundlage an der Zeile der Umsatzsteuer § 13b
+  it("§ 13b geparkt: das Konto „in Folgeperiode fällig“ hat keine Kennzahl, auch mit Steuerschlüssel", () => {
+    expect(kennzahlenDerZeile(kr, { account: ACCOUNTS[kr].ustRcNochNichtEntstanden, debit: 0, credit: 1_900, taxCode: "RC13bEU" })).toEqual([]);
+  });
+
+  it("Umsatzsteuer § 13b mit Bemessungsgrundlage: zusätzlich Kz 46 bzw. 84, eine Gegenbuchung mindert beide", () => {
+    const a = ACCOUNTS[kr];
+    expect(kennzahlenDerZeile(kr, { account: a.ustRc, debit: 0, credit: 1_900, taxCode: "RC13bEU", basis: 10_000 })).toEqual([
+      { feld: "kz47", betrag: 1_900 },
+      { feld: "kz46", betrag: 10_000 },
+    ]);
+    expect(kennzahlenDerZeile(kr, { account: a.ustRc, debit: 0, credit: 1_900, taxCode: "RC13bDrittland", basis: 10_000 })).toEqual([
+      { feld: "kz85", betrag: 1_900 },
+      { feld: "kz84", betrag: 10_000 },
+    ]);
+    expect(kennzahlenDerZeile(kr, { account: a.ustRc, debit: 1_900, credit: 0, taxCode: "RC13bEU", basis: -10_000 })).toEqual([
+      { feld: "kz47", betrag: -1_900 },
+      { feld: "kz46", betrag: -10_000 },
+    ]);
+    // Ohne Bemessungsgrundlage wie bisher: Kz 46 kommt von der Aufwandszeile
+    expect(kennzahlenDerZeile(kr, { account: a.ustRc, debit: 0, credit: 1_900, taxCode: "RC13bEU" })).toEqual([{ feld: "kz47", betrag: 1_900 }]);
+  });
 });
 
 it("jede Kennzahl hat ein Feld in der leeren Summe", () => {
@@ -221,4 +281,68 @@ describe("Ist, Anteil mit Bemessungsgrundlage, aber ohne Steuer", () => {
       expect(kennzahlenAusJournal(kr, "ist", [lines]).kz81).toBe(-1);
     });
   }
+});
+
+// #1312: Bei Ist rechnet die Voranmeldung den Teil von Kz 43 und 48 heraus, den Zahlungen tragen
+describe.each(KONTENRAHMEN)("Kz 43 und 48 an Zahlungen (%s)", (kr) => {
+  const frei = totals({ rate: 0, base: 50_000 });
+  it("Zahlung, Bareinnahme und Rücklastschrift auf steuerfreie und Ausfuhr-Rechnungen, nicht die Rechnung selbst", () => {
+    const buchungen = [
+      invoicePosting(frei, kr, "ist", "steuerfrei"),
+      invoicePaymentPosting(frei, 50_000, kr, "ist", undefined, "steuerfrei"),
+      invoiceCashPaymentPosting(frei, 20_000, kr, "ist", undefined, "ausfuhr"),
+      invoicePaymentPosting(frei, -5_000, kr, "ist", undefined, "ausfuhr"),
+    ];
+    expect(bemessungAnZahlungen(kr, buchungen)).toEqual({ kz43: 15_000, kz48: 50_000 });
+    expect(kennzahlenAusJournal(kr, "ist", buchungen)).toMatchObject({ kz43: 15_000, kz48: 50_000 });
+  });
+  it("Kz 81 an der Zahlung zählt nicht mit", () => {
+    const t = totals({ rate: 1900, base: 10_000 });
+    expect(bemessungAnZahlungen(kr, [invoicePaymentPosting(t, t.gross, kr, "ist")])).toEqual({ kz43: 0, kz48: 0 });
+  });
+});
+
+/*
+ * Zwischenkonto einer Gutschrift „erstattet bereits Bezahltes“ (#786, Etappe 4): Solange die Vorsteuer geparkt ist, steht
+ * sie auf SKR03 1548 / SKR04 1434 und in keiner Kennzahl — auch nicht in Kz 66, obwohl die Zeile einen Steuerschlüssel
+ * trägt. Erst die Umbuchung beim Ausgleich legt sie auf 1576/1406, und dort trägt sie die Kennzahl. Der Test vergleicht
+ * beide Zustände, damit ein Konto ohne Kennzahl nicht stillschweigend die Minderung verschluckt.
+ */
+describe.each(KONTENRAHMEN)("Zwischenkonto der Gutschrift „erstattet bereits Bezahltes“ (%s)", (kr) => {
+  const a = ACCOUNTS[kr];
+  /** Gutschrift über 100,00 € netto, 19 %, mit der Angabe „erstattet bereits Bezahltes“ */
+  const gutschrift: InvoiceTotals = { net: -10_000, tax: -1_900, gross: -11_900, taxes: [{ rate: 1900, base: -10_000, tax: -1_900 }] };
+  const buchen = () => documentPosting(gutschrift, "software", kr, "einzelunternehmen", "bank", true, undefined, 0, null, true);
+  const umbuchen = (betrag = 11_900) => vorsteuerAusgleichPosting(settlementTaxShares(gutschrift, 0, [], betrag), kr);
+
+  for (const versteuerung of ["ist", "soll"] as const) {
+    it(`${versteuerung}: geparkt keine Kennzahl, nach der Umbuchung Kz 66`, () => {
+      // Geparkt: die Steuerzeile trägt den Steuerschlüssel, gehört aber in keine Kennzahl
+      expect(kennzahlenDerZeile(kr, { account: a.vorsteuerNochNichtAbziehbar, debit: 0, credit: 1_900, taxCode: "VSt19" })).toEqual([]);
+      expect(kennzahlenDerZeile(kr, { account: a.vorsteuerNochNichtAbziehbar, debit: 1_900, credit: 0, taxCode: "VSt19" })).toEqual([]);
+      expect(kennzahlen(kr, buchen(), versteuerung)).toEqual({});
+      expect(kennzahlen(kr, buchen(), versteuerung).kz66 ?? 0).toBe(0);
+
+      // Ausgeglichen: die Umbuchung auf die Vorsteuer trägt Kz 66, die Bemessungsgrundlage steht im Journal
+      expect(kennzahlen(kr, umbuchen(), versteuerung)).toEqual({ kz66: -1_900 });
+      expect(kennzahlen(kr, buchen(), versteuerung, umbuchen())).toEqual({ kz66: -1_900 });
+    });
+  }
+
+  it("eine Teilerstattung mindert Kz 66 nur um ihren Anteil", () => {
+    expect(kennzahlen(kr, umbuchen(5_950)).kz66).toBe(-950);
+  });
+
+  it("7 % geht genauso über das Zwischenkonto und trägt nach der Umbuchung Kz 66", () => {
+    const sieben: InvoiceTotals = { net: -10_000, tax: -700, gross: -10_700, taxes: [{ rate: 700, base: -10_000, tax: -700 }] };
+    const buchen7 = () => documentPosting(sieben, "software", kr, "einzelunternehmen", "bank", true, undefined, 0, null, true);
+    expect(kennzahlen(kr, buchen7())).toEqual({});
+    const umbuchen7 = vorsteuerAusgleichPosting(settlementTaxShares(sieben, 0, [], 10_700), kr);
+    expect(kennzahlen(kr, buchen7(), "soll", umbuchen7)).toEqual({ kz66: -700 });
+  });
+
+  it("ohne die Angabe mindert die Buchung Kz 66 sofort — der Unterschied ist genau die Parkbuchung", () => {
+    const ohne = documentPosting(gutschrift, "software", kr, "einzelunternehmen", "bank", true, undefined, 0, null, false);
+    expect(kennzahlen(kr, ohne)).toEqual({ kz66: -1_900 });
+  });
 });

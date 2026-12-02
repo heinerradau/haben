@@ -1,0 +1,198 @@
+import { discountFromColumns, negateDiscount } from "@haben/core";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { withActor } from "../../db/actor.ts";
+import { db, schema, type Db, type Tx } from "../../db/index.ts";
+import { lockInvoice } from "./advance-vat.ts";
+import { originalProblem } from "./correction-checks.ts";
+import type { LineInput } from "./draft-schema.ts";
+import { copyInvoiceAttachments } from "./attachments.ts";
+import { insertDraft, lineInputOf } from "./invoice-drafts.ts";
+import { InvoiceError } from "./invoice-error.ts";
+import { finalizeDraft } from "./invoice-finalize.ts";
+import { sameTaxRows, storeInvoiceTaxes } from "./invoice-taxes.ts";
+import { getInvoice, type Invoice, type InvoiceLine } from "./invoices.ts";
+import { circleContact, circleFor, countsPerCustomer, lockNumbering } from "./number-counter.ts";
+import { referenceColumns } from "./order-references.ts";
+import { lockQuotes, quotesTouching } from "./quote-billing.ts";
+import { OHNE_UMSATZSTAND } from "./umsatzgrenze.ts";
+import { invoiceWrittenOff } from "./zahlungsstand.ts";
+
+/* Storno (sofort festgeschrieben) und Rechnungskorrektur (als Entwurf) einer festgeschriebenen Rechnung */
+
+async function finalOriginal(id: string, q: Db | Tx = db) {
+  const data = await getInvoice(id, q);
+  if (!data) throw new InvoiceError("Rechnung nicht gefunden.");
+  const problem = await originalProblem(data.invoice, q);
+  if (problem) throw new InvoiceError(`${problem}.`);
+  return data;
+}
+
+/**
+ * Positionen mit umgekehrtem Vorzeichen; ein fester Positionsrabatt wechselt es mit. Abzüge einer Schlussrechnung bleiben
+ * als solche markiert, damit sie wie dort nicht zur Grundlage des Gesamtrabatts zählen (Storno hebt so auf den Cent auf).
+ */
+function negatedLines(lines: InvoiceLine[]): LineInput[] {
+  return lines.map((line) => ({
+    ...lineInputOf(line),
+    unitPrice: -line.unitPrice,
+    discount: negateDiscount(discountFromColumns(line.discountPercent, line.discountAmount)),
+    ...(line.deductionOf ? { deductionOf: line.deductionOf } : {}),
+  }));
+}
+
+/**
+ * Ein Storno nimmt genau zurück, was auf dem stornierten Beleg steht: Steuerzeilen (auch in der Währung der Rechnung),
+ * Summen und Zeilennetto negiert. Aus den negierten Positionen neu gerechnet wäre das bei der Rechnung dasselbe, bei einer
+ * Korrektur nicht: Ihre Steuer folgt aus dem Gesamtstand (#2079) und weicht bis zu einem Cent von ihrem Netto × Satz ab.
+ */
+async function negateSealedAmounts(tx: Tx, stornoId: string, target: Invoice, targetLines: InvoiceLine[]): Promise<void> {
+  const negate = (amount: number) => 0 - amount;
+  const negated = (await tx.select().from(schema.invoiceTaxes).where(eq(schema.invoiceTaxes.invoiceId, target.id))).map((t) => ({
+    rate: t.rate,
+    base: negate(t.base),
+    tax: negate(t.tax),
+    originalBase: t.originalBase === null ? null : negate(t.originalBase),
+    originalTax: t.originalTax === null ? null : negate(t.originalTax),
+  }));
+  const computed = await tx.select().from(schema.invoiceTaxes).where(eq(schema.invoiceTaxes.invoiceId, stornoId));
+  // Meist schon gleich (Storno einer Rechnung): dann nichts neu schreiben, auch nicht ins Audit-Log
+  if (!sameTaxRows(computed, negated)) await storeInvoiceTaxes(tx, stornoId, negated);
+  const stornoLines = await tx.select().from(schema.invoiceLines).where(eq(schema.invoiceLines.invoiceId, stornoId));
+  for (const line of stornoLines) {
+    const net = negate(targetLines.find((t) => t.position === line.position)!.net);
+    if (line.net !== net) await tx.update(schema.invoiceLines).set({ net }).where(eq(schema.invoiceLines.id, line.id));
+  }
+  const totals = { net: negate(target.net), tax: negate(target.tax), gross: negate(target.gross) };
+  const [storno] = await tx.select().from(schema.invoices).where(eq(schema.invoices.id, stornoId));
+  if (storno!.net !== totals.net || storno!.tax !== totals.tax || storno!.gross !== totals.gross) {
+    await tx.update(schema.invoices).set(totals).where(eq(schema.invoices.id, stornoId));
+  }
+}
+
+/** Gesamtrabatt für Storno und Korrektur: wie in der Rechnung, ein fester Betrag mit umgekehrtem Vorzeichen */
+const negatedDiscount = (invoice: Invoice) => negateDiscount(discountFromColumns(invoice.discountPercent, invoice.discountAmount));
+
+/**
+ * Was ein Storno der ganzen Rechnung ausschließt, auch beim Storno aus einem Fremdsystem (#1900). Ein Storno nimmt die
+ * ganze Rechnung samt Umsatzsteuer zurück; eine Ausbuchung hat einen Teil davon schon gemindert (doppelt bei Soll) und wäre
+ * im Storno als Erstattung offen, obwohl kein Geld geflossen ist. Ebenso eine Verrechnung mit einer Korrektur (#877): Sie
+ * zählt als erledigt, ohne dass Geld geflossen ist, und stünde nach dem Storno als Erstattung an den Kunden und als
+ * Forderung aus der Korrektur offen.
+ */
+export async function assertNichtAusgebucht(tx: Tx, ids: string[]): Promise<void> {
+  if ((await invoiceWrittenOff(ids, tx)).size > 0) {
+    throw new InvoiceError(
+      "Die Rechnung ist teilweise ausgebucht (Skonto oder Forderungsausfall). Hebe die Ausbuchung zuerst auf, dann lässt sie sich stornieren.",
+    );
+  }
+  const verrechnet = await tx.execute(sql`select 1 from invoice_settlements where invoice_id in ${ids} group by invoice_id having sum(amount) <> 0 limit 1`);
+  if ([...verrechnet].length > 0) {
+    throw new InvoiceError("Die Rechnung ist mit einer Korrektur verrechnet. Hebe die Verrechnung zuerst auf, dann lässt sie sich stornieren.");
+  }
+}
+
+/**
+ * Stornorechnung mit allen Positionen negativ, sofort festgeschrieben; festgeschriebene Korrekturen der Rechnung
+ * bekommen je ein eigenes Storno. Entwurf und Festschreiben in einer Transaktion:
+ * Schlägt das Festschreiben fehl oder bricht der Server ab, bleibt kein Storno-Entwurf zurück.
+ */
+export async function cancelInvoice(actor: string, id: string, today: string): Promise<Invoice> {
+  return withActor(actor, async (tx) => {
+    // Sperren in derselben Reihenfolge wie beim Festschreiben: Angebote der Rechnung (lockQuotes), Rechnungszeilen, dann
+    // Nummernkreis, dann (mit dem ersten Audit-Eintrag) die Hash-Kette. Sonst verklemmen sich ein Storno und eine
+    // gleichzeitig festgeschriebene Korrektur derselben Rechnung (die erst das Original, dann den Kreis sperrt).
+    await lockQuotes(tx, await quotesTouching(tx, [id]));
+    // Original zuerst: Ein zweites Storno wartet hier und sieht danach das erste. Erst mit dem Entwurf (Fremdschlüssel
+    // auf das Original) und dann sperren hieße, dass sich zwei gleichzeitige Stornos verklemmen.
+    await lockInvoice(tx, id);
+    const { invoice, lines } = await finalOriginal(id, tx);
+    // Festgeschriebene Korrekturen haben die Rechnung schon gemindert: jede bekommt ihr eigenes Storno. Je Beleg genau
+    // negiert (negateSealedAmounts) hebt sich auch die Steuer auf den Cent auf. Neue Korrekturen warten auf die Sperre
+    // des Originals oben.
+    const corrections = await tx
+      .select()
+      .from(schema.invoices)
+      .where(and(eq(schema.invoices.correctsId, id), eq(schema.invoices.kind, "korrektur"), eq(schema.invoices.status, "final")))
+      .orderBy(asc(schema.invoices.issueDate), asc(schema.invoices.number));
+    // Kreis vor dem Entwurf, der schon einen Audit-Eintrag schreibt (number-counter.ts): derselbe, den das Festschreiben
+    // des Entwurfs nimmt — der Kreis nach heutiger Einstellung, beim Zähler je Kunde der des Kunden jedes stornierten
+    // Belegs (#1426). Das PDF entsteht hier nach dem Entwurf, also mit gesperrter Kette; ein Storno ist selten, der eine
+    // Entwurf in derselben Transaktion ist wichtiger.
+    const circle = await circleFor(tx, "rechnung", today);
+    const jeKunde = await countsPerCustomer(tx, "rechnung");
+    for (const contactId of new Set([invoice, ...corrections].map((beleg) => beleg.contactId!))) {
+      await lockNumbering(tx, "rechnung", circle, circleContact(jeKunde, contactId));
+    }
+    await assertNichtAusgebucht(tx, [id, ...corrections.map((c) => c.id)]);
+    const stornoOf = async (target: Invoice, targetLines: InvoiceLine[]) => {
+      const draft = await insertDraft(
+        tx,
+        {
+          contactId: target.contactId,
+          issueDate: today,
+          serviceFrom: target.serviceFrom,
+          serviceTo: target.serviceTo,
+          paymentTermDays: 0,
+          format: target.format,
+          note: "",
+          propertyRetention: target.propertyRetention,
+          groupedNumbering: target.groupedNumbering,
+          // Storno und Korrektur beziehen sich auf dieselbe Bestellung wie die Rechnung (#389)
+          ...referenceColumns(target),
+          taxTreatment: target.taxTreatment,
+          exemptionReason: target.exemptionReason,
+          taxDetails: target.taxDetails,
+          priceMode: target.priceMode,
+          language: target.language,
+          lines: negatedLines(targetLines),
+          discount: negatedDiscount(target),
+        },
+        { kind: "storno", correctsId: target.id },
+      );
+      await negateSealedAmounts(tx, draft.id, target, targetLines);
+      return finalizeDraft(tx, draft.id, OHNE_UMSATZSTAND);
+    };
+    const storno = await stornoOf(invoice, lines);
+    for (const correction of corrections) {
+      const correctionLines = await tx
+        .select()
+        .from(schema.invoiceLines)
+        .where(eq(schema.invoiceLines.invoiceId, correction.id))
+        .orderBy(asc(schema.invoiceLines.position));
+      await stornoOf(correction, correctionLines);
+    }
+    return storno;
+  });
+}
+
+/** Rechnungskorrektur als Entwurf: Positionen negativ übernommen, zum Anpassen; die Anhänge der Rechnung kommen mit (#2166). */
+export async function createCorrection(actor: string, id: string, today: string): Promise<Invoice> {
+  const { invoice, lines } = await finalOriginal(id);
+  return withActor(actor, async (tx) => {
+    const draft = await insertDraft(
+      tx,
+      {
+        contactId: invoice.contactId,
+        issueDate: today,
+        serviceFrom: invoice.serviceFrom,
+        serviceTo: invoice.serviceTo,
+        paymentTermDays: 0,
+        format: invoice.format,
+        note: "",
+        propertyRetention: invoice.propertyRetention,
+        groupedNumbering: invoice.groupedNumbering,
+        ...referenceColumns(invoice),
+        taxTreatment: invoice.taxTreatment,
+        exemptionReason: invoice.exemptionReason,
+        taxDetails: invoice.taxDetails,
+        priceMode: invoice.priceMode,
+        language: invoice.language,
+        lines: negatedLines(lines),
+        discount: negatedDiscount(invoice),
+      },
+      { kind: "korrektur", correctsId: invoice.id },
+    );
+    await copyInvoiceAttachments(tx, invoice.id, draft.id);
+    return draft;
+  });
+}

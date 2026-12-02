@@ -1,4 +1,13 @@
-import { BESCHAEFTIGUNGSARTEN, isKapitalgesellschaft, KONFESSIONEN, type Beschaeftigungsart, type Konfession, type LohnStammdaten } from "@haben/core";
+import {
+  BESCHAEFTIGUNGSARTEN,
+  isKapitalgesellschaft,
+  KONFESSIONEN,
+  type Beschaeftigungsart,
+  type Konfession,
+  type LohnStammdaten,
+  inBasisPoints,
+  inCents,
+} from "@haben/core";
 import { isValidIban, isValidIdnr } from "@haben/elster";
 import { asc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -21,17 +30,21 @@ export type Employee = typeof schema.employees.$inferSelect;
 
 const isoDate = z.iso.date("Datum im Format JJJJ-MM-TT");
 const cents = (label: string) =>
-  z
-    .number({ error: `${label} fehlt` })
-    .int(`${label} in Cent`)
-    .min(0, `${label} darf nicht negativ sein`)
-    .max(10_000_000_00);
+  inCents(
+    z
+      .number({ error: `${label} fehlt` })
+      .int(`${label} in Cent`)
+      .min(0, `${label} darf nicht negativ sein`)
+      .max(10_000_000_00),
+  );
 const basisPoints = (label: string) =>
-  z
-    .number({ error: `${label} fehlt` })
-    .int(`${label} in Basispunkten`)
-    .min(0)
-    .max(10_000);
+  inBasisPoints(
+    z
+      .number({ error: `${label} fehlt` })
+      .int(`${label} in Basispunkten`)
+      .min(0)
+      .max(10_000),
+  );
 const digits = (n: number, label: string) =>
   z
     .string()
@@ -146,6 +159,35 @@ export async function saveEmployee(actor: string, id: string | null, input: Empl
       .values({ ...data, personalnummer: (last?.n ?? 0) + 1 })
       .returning({ id: schema.employees.id });
     return row!.id;
+  });
+}
+
+const monat = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Monat im Format JJJJ-MM");
+
+/** Zeiträume ohne Lohn in Haben (#2100); geordnet nach Beginn, ohne Überschneidung, damit jeder Monat einen Grund hat */
+export const lohnVermerkeSchema = z
+  .array(
+    z
+      .object({ von: monat, bis: monat.nullable(), grund: z.enum(["extern", "ruhend"]) })
+      .refine((v) => v.bis === null || v.bis >= v.von, { message: "Das Ende liegt vor dem Beginn", path: ["bis"] }),
+  )
+  .max(50)
+  .transform((vermerke) => vermerke.toSorted((a, b) => a.von.localeCompare(b.von)))
+  .refine((vermerke) => vermerke.every((v, i) => i === 0 || (vermerke[i - 1]!.bis !== null && vermerke[i - 1]!.bis! < v.von)), {
+    message: "Die Zeiträume überschneiden sich",
+  });
+
+/** Ersetzt die Vermerke „kein Lohn in Haben“ einer Person */
+export async function saveLohnVermerke(actor: string, id: string, input: z.input<typeof lohnVermerkeSchema>): Promise<void> {
+  const parsed = lohnVermerkeSchema.safeParse(input);
+  if (!parsed.success) throw new LohnError(parsed.error.issues.map((i) => i.message).join(" "));
+  await withActor(actor, async (tx) => {
+    const [row] = await tx
+      .update(schema.employees)
+      .set({ lohnVermerke: parsed.data, updatedAt: new Date() })
+      .where(eq(schema.employees.id, id))
+      .returning({ id: schema.employees.id });
+    if (!row) throw new LohnError("Den Mitarbeiter gibt es nicht.");
   });
 }
 

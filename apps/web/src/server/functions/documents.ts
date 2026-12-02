@@ -1,11 +1,11 @@
 import { notFound } from "@tanstack/react-router";
-import { EXPENSE_CATEGORIES } from "@haben/core";
+import { BELEGKATEGORIEN, kategorieMitKonto, type Kontenrahmen } from "@haben/core";
 import { loadInboxSettings } from "../modules/belege/index.ts";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
   bookDocument,
-  bookingIssues,
+  pageBookingIssues,
   cancelDocument,
   cancellationInputSchema,
   cancellationIssues,
@@ -17,80 +17,141 @@ import {
   documentInputSchema,
   documentNavigation,
   dauerbelegName,
+  extractedAt,
+  formularansicht,
+  duplicateDocument,
   getDocument,
   supplierCategory,
   supplierPayment,
-  listDocuments,
+  belegliste,
   MAX_DOCUMENT_SIZE,
-  runExtraction,
+  queueExtraction,
+  queueOverview,
+  resumeExtractionQueue,
+  loadExtractionLimits,
   updateDocument,
   uploadDocument,
 } from "../modules/belege/index.ts";
-import { extractionAvailable, extractionSettings, supplierSuggestion } from "../modules/belege/index.ts";
+import {
+  belegeMitGleicherNummer,
+  deleteExtractionKey,
+  documentIdsByText,
+  extractionAvailable,
+  extractionKeySchema,
+  extractionSettings,
+  keinBelegLautKi,
+  saveExtractionKey,
+  supplierSuggestion,
+  zeigtZahlungen,
+} from "../modules/belege/index.ts";
+import {
+  listSettlements,
+  openAmount,
+  reversalSchema,
+  reverseSettlement,
+  settleDocuments,
+  settlementCandidates,
+  settlementSchema,
+} from "../modules/bank/index.ts";
 import { authMiddleware, readMiddleware } from "../middleware.ts";
-import { listContactChoices, loadCompany } from "../modules/stammdaten/index.ts";
-import { documentIbanCheck, documentSepaTransfers } from "../modules/bank/index.ts";
+import { ownAccountsOverview } from "../modules/eigene-konten/index.ts";
+import { extractionLimitsSchema, listContactChoices, loadCompany, saveExtractionLimits, setExtractionPaused } from "../modules/stammdaten/index.ts";
+import { belegGirocodeFuer, documentBankAllocations, documentIbanCheck, documentPaymentList, documentSepaTransfers } from "../modules/bank/index.ts";
+import { buchungenZu } from "../modules/buchhaltung/index.ts";
 import { db, schema } from "../db/index.ts";
 import { eq } from "drizzle-orm";
 import { UserError } from "../errors.ts";
 import { today } from "../today.ts";
-import { detailId } from "./schemas.ts";
+import { detailId, textSucheSchema } from "./schemas.ts";
+import { beleglisteSchema } from "../../lib/belegliste.ts";
 
 /** KI-Auslesung läuft nach der Antwort weiter; Fehler landen am Beleg. */
 const inBackground = (work: Promise<void>) => void work.catch((error) => console.error("Belegauslesung", error));
 
-const categoryOptions = Object.entries(EXPENSE_CATEGORIES).map(([value, { label }]) => ({ value, label }));
+/** Kategorien zur Auswahl, die Bezeichnung mit der Nummer des Kontos im Kontenrahmen der Firma (#1438) */
+const categoryOptions = (kontenrahmen: Kontenrahmen) => BELEGKATEGORIEN.map((value) => ({ value, label: kategorieMitKonto(kontenrahmen, value) }));
 
 export const getDocuments = createServerFn({ method: "GET" })
   .middleware([readMiddleware])
-  .handler(async ({ context }) => {
+  .validator(beleglisteSchema)
+  .handler(async ({ data, context }) => {
     // Postfach für Belege per E-Mail ist eine Einstellung des Inhabers
     const inbox = context.user.role === "inhaber" ? await loadInboxSettings() : null;
     return {
-      documents: await listDocuments(),
-      aiAvailable: extractionAvailable(),
+      ...(await belegliste(data, (await loadCompany()).kontenrahmen)),
+      aiAvailable: await extractionAvailable(),
+      queue: await queueOverview(),
       inbox: inbox?.enabled ? { username: inbox.username, folder: inbox.folder, lastRunAt: inbox.lastRunAt, lastError: inbox.lastError } : null,
     };
   });
 
+/** Belege, die über Positionsbeschreibung oder Notiz zur Suche der Liste passen (#2075), solange die Liste im Browser sucht */
+export const getDocumentTextHits = createServerFn({ method: "GET" })
+  .middleware([readMiddleware])
+  .validator(textSucheSchema)
+  .handler(({ data }) => documentIdsByText(data.suche));
+
 export const getDocumentDetail = createServerFn({ method: "GET" })
   .middleware([readMiddleware])
   .validator(detailId)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const result = await getDocument(data);
     if (!result) throw notFound();
-    // Rohdaten der Auslesung bleiben auf dem Server
-    const { extraction: _extraction, ...document } = result.document;
-    const [asset] = await db.select({ id: schema.assets.id }).from(schema.assets).where(eq(schema.assets.documentId, data));
     const company = await loadCompany();
+    // Das Formular kennt noch Kategorie und Privatanteil am Beleg (#1975): die Positionen in dieser Form, sonst als Aufteilung
+    const ansicht = formularansicht(result.document, result.positionen, (category) => (category ? company.privateShares[category] : undefined));
+    // Rohdaten der Auslesung bleiben auf dem Server
+    const { extraction, ...document } = ansicht.document;
+    const [asset] = await db.select({ id: schema.assets.id }).from(schema.assets).where(eq(schema.assets.documentId, data));
     const { cancellation, reentryId } = await documentCancellation(data);
     return {
       document,
+      // Laut KI gar kein Beleg (#2353), aus der Rohantwort, die auf dem Server bleibt
+      keinBeleg: await keinBelegLautKi(data),
+      // Der Prozentsatz steht am Beleg selbst (Altbestand), nicht aus den Positionen abgeleitet; die Vorschau rechnet ihn wie gebucht
+      privatanteilAmBeleg: result.document.privateShare !== 0,
+      // Nur der Zeitpunkt der Auslesung, für den Hinweis neben den Belegdaten
+      extractedAt: extractedAt(extraction),
       cancellation,
       reentryId,
+      // Buchung des Belegs, Freigabe der Vorsteuer (#693) und Storno im Journal (#1855)
+      buchungen: result.document.lockedAt ? ((await buchungenZu(["document", "freigabe", "belegzahlung"], [data])).get(data) ?? []) : [],
       // Vermerk: für diesen Beleg erzeugte SEPA-Überweisungen
       sepaTransfers: await documentSepaTransfers(data),
+      // Zahlungen über die Bank oder bar, je mit dem Weg zum Umsatz bzw. ins Kassenbuch (#2187)
+      payments: zeigtZahlungen(result.document, cancellation !== null) ? await documentPaymentList(data) : null,
+      // GiroCode zum Überweisen, solange der Beleg über die Bank offen ist; bezahlen kann nur der Inhaber (#1967)
+      girocode: await belegGirocodeFuer(context.user.role, data, today()),
       // IBAN der E-Rechnung gegen die des Kontakts (#410)
       ibanCheck: await documentIbanCheck(data),
-      // Was gegen einen Storno spricht; die Zahlung im Bankabgleich prüft erst der Storno selbst
-      cancellationIssues: result.document.lockedAt && !cancellation ? cancellationIssues(result.document) : [],
+      // Bestätigter Umfang einschließlich ganzer Aufteilungen; der Storno prüft ihn erneut in seiner Transaktion.
+      cancellationAllocations: result.document.lockedAt && !cancellation && result.document.payment === "bank" ? await documentBankAllocations(data) : [],
+      // Was gegen einen Storno spricht; Bankzuordnungen werden nach ausdrücklicher Bestätigung mit aufgehoben.
+      cancellationIssues: result.document.lockedAt && !cancellation ? cancellationIssues(result.document, result.positionen) : [],
       // Datum, das ein Storno heute bekäme: im noch offenen Zeitraum der Belegbuchung oder heute
       cancellationDate: result.document.lockedAt && !cancellation ? await plannedCancellationDate(data, today()) : null,
       today: today(),
       // Vor und zurück in der Reihenfolge der Belegliste
-      navigation: documentNavigation(await listDocuments(), data),
+      navigation: await documentNavigation(data),
       assetId: asset?.id ?? null,
       privateShares: company.privateShares,
       rechtsform: company.rechtsform,
+      kleinunternehmer: company.kleinunternehmer,
+      ohneVorsteuerabzug: company.ohneVorsteuerabzug,
       tageskurs: company.tageskurs,
       amounts: result.amounts,
-      splits: result.splits,
-      issues: result.document.lockedAt ? [] : bookingIssues(result.document, result.amounts, today(), result.splits),
+      splits: ansicht.splits,
+      // Je Hinweis das Feld, an dem er liegt: Die Seite klappt „Weitere Angaben“ dafür auf
+      issues: result.document.lockedAt ? [] : pageBookingIssues(result.document, result.amounts, today(), result.positionen, company),
+      // Andere Belege desselben Lieferanten mit derselben Rechnungsnummer: Hinweis auf eine mögliche Dublette (#1314)
+      gleicheNummer: await belegeMitGleicherNummer(result.document),
       // Bisherige Kategorie und Bezahlung des Lieferanten als Hinweis am Feld, nur solange der Beleg offen ist (#295)
       categoryHint: result.document.lockedAt ? null : await supplierCategory(result.document),
       paymentHint: result.document.lockedAt ? null : await supplierPayment(result.document),
-      aiAvailable: extractionAvailable(),
-      categories: categoryOptions,
+      aiAvailable: await extractionAvailable(),
+      categories: categoryOptions(company.kontenrahmen),
+      // Eigene Sachkonten (#270) zur Wahl bei der Kategorie und je Zeile der Aufteilung
+      ownAccounts: (await ownAccountsOverview()).accounts,
       // Vorschlag für „Neuen Lieferanten anlegen“ aus E-Rechnung oder Auslesung; die IBAN nur zum ausdrücklichen Übernehmen (#329)
       supplierSuggestion: result.document.lockedAt ? null : await supplierSuggestion(data),
       // Lieferanten aus den Kontakten zur Auswahl im Beleg
@@ -101,6 +162,25 @@ export const getDocumentDetail = createServerFn({ method: "GET" })
         : null,
     };
   });
+
+/**
+ * Mögliche Dublette zu den Eingaben im Formular, noch vor dem Speichern (#1314, #1378): Lieferant und Rechnungsnummer
+ * wie gerade getippt oder ausgelesen; der Hinweis und der Buchungsdialog zeigen so nie einen alten Stand.
+ */
+export const checkSameInvoiceNumber = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(
+    z.object({
+      id: z.uuid(),
+      supplierName: z.string().max(200),
+      supplierUstId: z.string().max(50),
+      supplierContactId: z.uuid().nullable(),
+      invoiceNumber: z.string().max(100),
+      gross: z.number().int(),
+      recurringDocumentId: z.uuid().nullable(),
+    }),
+  )
+  .handler(({ data }) => belegeMitGleicherNummer(data));
 
 export const uploadDocuments = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
@@ -131,6 +211,22 @@ export const uploadDocuments = createServerFn({ method: "POST" })
     return results;
   });
 
+/** Beleg duplizieren (#1295): neue Datei mit den Feldern des Belegs `id`, ohne Auslesung */
+export const duplicateDocumentFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    if (!(data instanceof FormData)) throw new UserError("FormData erwartet");
+    const file = data.get("file");
+    if (!(file instanceof File)) throw new UserError("Keine Datei ausgewählt.");
+    return { id: z.uuid().parse(data.get("id")), file };
+  })
+  .handler(async ({ data, context }) => {
+    // Vor dem Einlesen prüfen, wie beim Hochladen
+    if (data.file.size > MAX_DOCUMENT_SIZE) throw new DocumentError(`${data.file.name}: größer als 20 MB.`);
+    const bytes = new Uint8Array(await data.file.arrayBuffer());
+    return duplicateDocument(context.user.id, data.id, { bytes, filename: data.file.name });
+  });
+
 export const saveDocument = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(z.object({ id: z.uuid(), document: documentInputSchema }))
@@ -158,14 +254,71 @@ export const deleteDocumentFn = createServerFn({ method: "POST" })
 /** Einstellungen › KI-Assistenten und API: welcher Anbieter Belege ausliest; ohne Schlüssel */
 export const getExtractionSettings = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
-  .handler(() => extractionSettings());
+  .handler(async () => ({ ...(await extractionSettings()), limits: await loadExtractionLimits() }));
 
+/** Anthropic-Schlüssel in den Einstellungen; gilt nur, solange die Umgebung keinen Anbieter vorgibt */
+export const saveExtractionKeyFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(extractionKeySchema)
+  .handler(async ({ data, context }) => {
+    await saveExtractionKey(context.user.id, data);
+    // Belege, die bis eben auf eine Auslesung gewartet haben, kommen jetzt dran
+    inBackground(resumeExtractionQueue());
+    return { ok: true };
+  });
+
+export const deleteExtractionKeyFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .handler(async ({ context }) => {
+    await deleteExtractionKey(context.user.id);
+    return { ok: true };
+  });
+
+/** Grenzen des KI-Dienstes (#1735): Tokens je Anfrage, Anfragen und Tokens pro Minute; leer = keine Grenze */
+export const saveExtractionLimitsFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(extractionLimitsSchema)
+  .handler(async ({ data, context }) => {
+    await saveExtractionLimits(context.user.id, data);
+    // Mehr Arbeiter erlaubt: Sie fangen gleich an
+    inBackground(resumeExtractionQueue());
+    return { ok: true };
+  });
+
+const extractionMissing = () =>
+  new UserError(
+    "Die KI-Auslesung ist nicht eingerichtet: Schlüssel unter Einstellungen › KI-Assistenten und API oder ANTHROPIC_API_KEY bzw. EXTRACTION_BASE_URL.",
+  );
+
+/** „Mit KI neu auslesen“ an einem Beleg: vor allen Wartenden, denn wer auf den Beleg schaut, wartet darauf */
 export const reextractDocument = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(z.uuid())
   .handler(async ({ data, context }) => {
-    if (!extractionAvailable()) throw new UserError("Die KI-Auslesung ist nicht eingerichtet (ANTHROPIC_API_KEY oder EXTRACTION_BASE_URL).");
-    inBackground(runExtraction(context.user.id, data));
+    if (!(await extractionAvailable())) throw extractionMissing();
+    const { work } = await queueExtraction(context.user.id, [data], { first: true });
+    inBackground(work);
+    return { ok: true };
+  });
+
+/** „Neu auslesen“ und „Fehlgeschlagene neu auslesen“ in der Belegliste: in der Reihenfolge der Liste beim Klick */
+export const reextractDocuments = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.array(z.uuid()).min(1).max(10_000))
+  .handler(async ({ data, context }) => {
+    if (!(await extractionAvailable())) throw extractionMissing();
+    const { queued, work } = await queueExtraction(context.user.id, data);
+    inBackground(work);
+    return { queued };
+  });
+
+/** Warteschlange der KI-Auslesung anhalten oder fortsetzen; ein laufender Beleg wird noch fertig */
+export const pauseExtraction = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.boolean())
+  .handler(async ({ data, context }) => {
+    await setExtractionPaused(context.user.id, data);
+    if (!data) inBackground(resumeExtractionQueue());
     return { ok: true };
   });
 
@@ -181,3 +334,30 @@ export const reenterDocumentFn = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(z.uuid())
   .handler(async ({ data, context }) => ({ id: await reenterDocument(context.user.id, data) }));
+
+/**
+ * Verrechnung zweier Eingangsbelege ohne Zahlung (#274): Gutschrift und Rechnung gleichen sich aus,
+ * ohne dass ein Bankumsatz entsteht. Gibt die Verrechnung samt Gegenbelegen zurück.
+ */
+export const settleDocumentsFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(settlementSchema)
+  .handler(async ({ data, context }) => settleDocuments(context.user.id, data));
+
+export const reverseSettlementFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(reversalSchema)
+  .handler(async ({ data, context }) => {
+    await reverseSettlement(context.user.id, data.id, data.date, data.note);
+    return { ok: true };
+  });
+
+/** Verrechnungen eines Belegs und die offenen Belege desselben Lieferanten als Gegenbeleg */
+export const getDocumentSettlements = createServerFn({ method: "GET" })
+  .middleware([readMiddleware])
+  .validator(z.uuid())
+  .handler(async ({ data }) => ({
+    settlements: await listSettlements(data),
+    candidates: await settlementCandidates(data),
+    open: await openAmount(data),
+  }));

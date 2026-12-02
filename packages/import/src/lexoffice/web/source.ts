@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { type EntpackBudget, EntpackGrenzeError, entpackBudget, unzipBegrenzt } from "../../entpack-grenze.ts";
 import type { z } from "zod";
 import { LexwareWebExportError } from "./errors.ts";
 import type { LexofficeSource } from "../source.ts";
@@ -14,7 +14,16 @@ import {
   webSalesDocument,
   webVoucherType,
 } from "./convert.ts";
-import { WEB_EXPORT_FORMAT, WEB_EXPORT_VERSION, webContactSchema, webEntrySchema, webManifestSchema, type WebContact, type WebEntry } from "./schema.ts";
+import {
+  WEB_EXPORT_FORMAT,
+  WEB_EXPORT_VERSION,
+  webContactSchema,
+  webEntrySchema,
+  webManifestSchema,
+  type WebContact,
+  type WebEntry,
+  type WebOmittedCounts,
+} from "./schema.ts";
 
 export { LexwareWebExportError };
 
@@ -29,6 +38,7 @@ export interface WebExportFailure {
 /** Inhalt einer oder mehrerer Teile der Sicherung */
 export interface WebExport {
   createdAt: string;
+  omitted?: WebOmittedCounts;
   contacts: WebContact[];
   entries: Map<string, WebEntry>;
   files: Map<string, Uint8Array>;
@@ -51,10 +61,13 @@ function readJson<S extends z.ZodType>(files: Record<string, Uint8Array>, name: 
   return parsed.data;
 }
 
-function unzip(bytes: Uint8Array, partName: string): Record<string, Uint8Array> {
+function unzip(bytes: Uint8Array, partName: string, budget: EntpackBudget): Record<string, Uint8Array> {
   try {
-    return unzipSync(bytes);
-  } catch {
+    return unzipBegrenzt(bytes, budget);
+  } catch (error) {
+    if (error instanceof EntpackGrenzeError) {
+      throw new LexwareWebExportError(`${partName}: Die Sicherung ist entpackt viel größer als die ZIP-Datei und wird nicht gelesen.`);
+    }
     throw new LexwareWebExportError(`${partName}: keine gültige ZIP-Datei.`);
   }
 }
@@ -66,8 +79,10 @@ function unzip(bytes: Uint8Array, partName: string): Record<string, Uint8Array> 
 export function readWebExport(parts: { name: string; bytes: Uint8Array }[]): WebExport {
   const result: WebExport = { createdAt: "", contacts: [], entries: new Map(), files: new Map(), failures: new Map() };
   const contacts = new Map<string, WebContact>();
+  // Ein Budget für alle Teile zusammen: Mehrere Teile dürfen zusammen nicht weiter wachsen als eine Datei ihrer Summe
+  const budget = entpackBudget(parts.reduce((sum, part) => sum + part.bytes.length, 0));
   for (const part of parts) {
-    const files = unzip(part.bytes, part.name);
+    const files = unzip(part.bytes, part.name, budget);
     const manifest = readJson(files, "manifest.json", webManifestSchema, part.name);
     if (manifest.format !== WEB_EXPORT_FORMAT) {
       throw new LexwareWebExportError(`${part.name}: keine Sicherung aus dem Skript für Lexware Office.`);
@@ -78,6 +93,9 @@ export function readWebExport(parts: { name: string; bytes: Uint8Array }[]): Web
       );
     }
     result.createdAt = manifest.createdAt;
+    // Wie createdAt bezieht sich der Hinweis auf den letzten Teil der Eingabe. Die Teile einer Sicherung
+    // wiederholen dieselben Gesamtzahlen. Zahlen aus separaten Sicherungen dürfen nicht addiert werden.
+    result.omitted = manifest.omitted;
     for (const c of readJson(files, "kontakte.json", webContactSchema.array(), part.name)) contacts.set(c.id, c);
     for (const failure of manifest.failed ?? []) {
       // Ein früherer Teil enthält den Beleg schon: der Fehler aus einem anderen Lauf zählt dann nicht

@@ -1,19 +1,26 @@
-import { EUER_AUSGABEN, EUER_EINNAHMEN, EUER_FIELDS, type EuerFigures } from "@haben/elster";
+import { EUER_AUSGABEN, EUER_EINNAHMEN, EUER_FIELDS, EUER_IAB_KORREKTUREN, type EuerFigures } from "@haben/elster";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
+  AnnualError,
   annualOverview,
   kapgErklaerungen,
-  kapgErklaerungSchema,
   meinElsterWerte,
-  saveKapgErklaerungAngaben,
   submitAnnual,
   submitKapg,
+  vermerkBetrag,
+  vermerkFelder,
+  vermerkPruefung,
+  vermerkeJahresabgabe,
+  speichereErklaerteZeilen,
+  zeilenwerteSchema,
 } from "../modules/jahreserklaerung/index.ts";
+import { zeilenForm } from "../../lib/zeilenwerte.ts";
 import { loadCompany } from "../modules/stammdaten/index.ts";
 import { elsterClient, elsterMode } from "../modules/elster/index.ts";
 import { env } from "../env.ts";
 import { estAngabenSchema, saveEstAngaben } from "../modules/jahreserklaerung/index.ts";
+import { kapgErklaerungSchema, saveKapgErklaerungAngaben } from "../modules/koerperschaft/index.ts";
 import { authMiddleware } from "../middleware.ts";
 import { reportYears } from "../modules/auswertungen/index.ts";
 import { today } from "../today.ts";
@@ -28,6 +35,8 @@ import {
   revokeBerechtigung,
 } from "../modules/finanzamt/index.ts";
 import { yearSchema } from "./schemas.ts";
+import { UserError } from "../errors.ts";
+import { MAX_DOCUMENT_SIZE } from "../modules/belege/index.ts";
 
 /** Zeilen der Anlage EÜR mit Feldkennung und amtlichem Text, nur belegte */
 function euerRows(figures: EuerFigures, keys: readonly (keyof typeof EUER_FIELDS)[]) {
@@ -58,9 +67,10 @@ export const getAnnualReturns = createServerFn({ method: "GET" })
       euerRows: {
         einnahmen: euerRows(overview.euer.figures, EUER_EINNAHMEN),
         ausgaben: euerRows(overview.euer.figures, EUER_AUSGABEN),
+        korrekturen: euerRows(overview.euer.figures, EUER_IAB_KORREKTUREN),
         // Nach dem Gewinn: nachrichtlich die nicht abziehbare Bewirtung, dann Entnahmen und Einlagen
         privat: [
-          ...euerRows(overview.euer.figures, ["bewirtungNichtAbziehbar", "gewerbesteuerNichtAbziehbar"]),
+          ...euerRows(overview.euer.figures, ["kleinunternehmerAbzuege", "bewirtungNichtAbziehbar", "gewerbesteuerNichtAbziehbar"]),
           ...(["entnahmen", "einlagen"] as const).map((key) => ({ key, ...EUER_FIELDS[key], amount: overview.euer.figures[key] ?? 0 })),
         ],
       },
@@ -76,6 +86,7 @@ export const getAnnualReturns = createServerFn({ method: "GET" })
       },
       mode: elsterMode(),
       herstellerIdConfigured: Boolean(env().ELSTER_HERSTELLER_ID) && elsterMode() === "eric",
+      today: now,
     };
   });
 
@@ -86,17 +97,90 @@ export const submitAnnualReturn = createServerFn({ method: "POST" })
       form: z.enum(["ust", "euer", "est"]),
       year: yearSchema,
       kind: z.enum(["validate", "test", "send"]),
+      berichtigung: z.boolean().optional(),
       pin: z.string().max(64).optional(),
     }),
   )
   .handler(async ({ data, context }) => {
     const result = await submitAnnual(context.user.id, data.form, data.year, elsterClient(), {
       kind: data.kind,
+      berichtigung: data.berichtigung,
       pin: data.pin,
       herstellerId: env().ELSTER_HERSTELLER_ID,
       today: today(),
     });
     return { ok: result.ok, code: result.code, message: result.message, transferTicket: result.transferTicket ?? null };
+  });
+
+/**
+ * Abgabe außerhalb von Haben vermerken (WISO, Accountable, ELSTER-Portal): Tag, Transferticket, Betrag, Begründung und
+ * optional das Übermittlungsprotokoll. Weicht der Betrag vom gerechneten Wert ab, geht der Vermerk nur mit dem Haken
+ * "Abweichung bestätigt" durch; der Hinweis in der Antwort bleibt zusätzlich für die Anzeige.
+ */
+export const fileAnnualElsewhere = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    if (!(data instanceof FormData)) throw new UserError("FormData erwartet");
+    const fields = z
+      .object({
+        form: z.enum(["ust", "euer", "est", "kst", "gewst"]),
+        // FormData liefert Text; die Jahresgrenzen prüft yearSchema
+        year: z.coerce.number().pipe(yearSchema),
+        // Tag, Ticket, Betrag und Begründung prüfen wie das Modul; hier nur die Form des FormData-Felds davor
+        ...vermerkFelder,
+        // Fehlt das Feld (Einkommen-, Körperschaft-, Gewerbesteuer, #1073), liefert FormData null; z.coerce machte daraus 0
+        amount: z.preprocess((wert) => wert ?? undefined, z.coerce.number().int().pipe(vermerkBetrag).optional()),
+        // Der Haken kommt als "1" oder "on"; fehlt er, ist die Abweichung nicht bestätigt
+        abweichungBestaetigt: z
+          .string()
+          .nullish()
+          .transform((wert) => wert === "1" || wert === "on"),
+      })
+      .safeParse(Object.fromEntries(["form", "year", "filedOn", "transferTicket", "amount", "note", "abweichungBestaetigt"].map((k) => [k, data.get(k)])));
+    if (!fields.success) throw new UserError(fields.error.issues[0]?.message ?? "Angaben unvollständig.");
+    const protokoll = data.get("protokoll");
+    if (protokoll instanceof File && protokoll.size > MAX_DOCUMENT_SIZE) throw new UserError("Das Protokoll ist größer als 20 MB.");
+    return { ...fields.data, file: protokoll instanceof File && protokoll.size > 0 ? protokoll : null };
+  })
+  .handler(async ({ data, context }) => {
+    try {
+      const bytes = data.file ? new Uint8Array(await data.file.arrayBuffer()) : undefined;
+      await vermerkeJahresabgabe(context.user.id, data.form, data.year, {
+        filedOn: data.filedOn,
+        transferTicket: data.transferTicket,
+        amount: data.amount,
+        note: data.note,
+        abweichungBestaetigt: data.abweichungBestaetigt,
+        ...(data.file && bytes ? { file: { bytes } } : {}),
+      });
+      // Der Vergleich ist nur ein Hinweis: Scheitert er, bleibt der Vermerk trotzdem gespeichert
+      const pruefung = await vermerkPruefung(data.form, data.year, data.amount ?? null).catch(() => null);
+      return { ok: true as const, hinweis: pruefung?.hinweis ?? null };
+    } catch (error) {
+      if (error instanceof AnnualError) return { ok: false as const, message: error.message };
+      throw error;
+    }
+  });
+
+/**
+ * Zeilenwerte einer außerhalb von Haben abgegebenen Erklärung erfassen (#997). Die Zeilen gehören zu einem
+ * vorhandenen Vermerk; Feldkennungen prüft das Modul gegen die Liste der jeweiligen Erklärungsart.
+ */
+export const saveAnnualFigures = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => {
+    const geprueft = zeilenwerteSchema.extend({ form: zeilenForm, year: yearSchema }).safeParse(data);
+    if (!geprueft.success) throw new UserError(geprueft.error.issues[0]?.message ?? "Angaben unvollständig.");
+    return geprueft.data;
+  })
+  .handler(async ({ data, context }) => {
+    try {
+      const anzahl = await speichereErklaerteZeilen(context.user.id, data.form, data.year, data.zeilen);
+      return { ok: true as const, anzahl };
+    } catch (error) {
+      if (error instanceof AnnualError) return { ok: false as const, message: error.message };
+      throw error;
+    }
   });
 
 /** Werte einer Jahreserklärung für die Erweiterung, die Mein ELSTER ausfüllt */
@@ -143,10 +227,19 @@ export const refreshVastBerechtigung = createServerFn({ method: "POST" })
 /** GmbH und UG: Körperschaft- oder Gewerbesteuererklärung prüfen oder senden */
 export const submitKapgReturn = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(z.object({ form: z.enum(["kst", "gewst"]), year: yearSchema, kind: z.enum(["validate", "test", "send"]), pin: z.string().max(64).optional() }))
+  .validator(
+    z.object({
+      form: z.enum(["kst", "gewst"]),
+      year: yearSchema,
+      kind: z.enum(["validate", "test", "send"]),
+      pin: z.string().max(64).optional(),
+      berichtigung: z.boolean().optional(),
+    }),
+  )
   .handler(async ({ data, context }) => {
     const result = await submitKapg(context.user.id, data.form, data.year, elsterClient(), {
       kind: data.kind,
+      berichtigung: data.berichtigung,
       pin: data.pin,
       herstellerId: env().ELSTER_HERSTELLER_ID,
       today: today(),

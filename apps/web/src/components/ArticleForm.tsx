@@ -1,4 +1,5 @@
-import { formatDecimal, ITEM_NUMBER_MAX, LINE_DETAIL_MAX, parseEuro, UNITS, type UnitLabel } from "@haben/core";
+import { ARBEITSKOSTEN_OPTIONEN } from "./ArbeitskostenField.tsx";
+import { amountError, formatDecimal, ITEM_NUMBER_MAX, LINE_DETAIL_MAX, parseEuro } from "@haben/core";
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent } from "react";
@@ -7,12 +8,15 @@ import type { Notice } from "../lib/use-action.ts";
 import { saveArticle, type getArticles } from "../server/functions/articles.ts";
 import type { ArticleOption } from "./ArticleCombobox.tsx";
 import { FormattedTextarea } from "./FormattedTextarea.tsx";
+import { unitOptions } from "../lib/units.ts";
 import { Field } from "./Field.tsx";
 
 type Article = Awaited<ReturnType<typeof getArticles>>[number];
 
 /** Vorbelegung eines neuen Artikels, wenn er aus einer Position entsteht */
-export type ArticlePrefill = Partial<Pick<Article, "description" | "detail" | "number" | "unit" | "unitPrice" | "taxRate" | "priceIncludesTax">>;
+export type ArticlePrefill = Partial<
+  Pick<Article, "description" | "detail" | "number" | "unit" | "unitPrice" | "taxRate" | "priceIncludesTax" | "arbeitskosten">
+>;
 
 const RATES = [
   [1900, "19 %"],
@@ -24,12 +28,15 @@ export function ArticleForm({
   article,
   prefill,
   inDialog = false,
+  units = [],
   onDone,
 }: {
   article: Article | null;
   prefill?: ArticlePrefill;
   /** Im Dialog steht der Titel im Dialogkopf und die Knöpfe stehen im Fuß */
   inDialog?: boolean;
+  /** Eigene Einheiten (#748) neben den festen */
+  units?: readonly string[];
   onDone: (notice: Notice, saved?: ArticleOption) => void;
 }) {
   // Das Formular steht auch im Dialog über dem Rechnungseditor, feste IDs wären dort doppelt
@@ -45,7 +52,7 @@ export function ArticleForm({
     const text = (name: string) => String(form.get(name) ?? "").trim();
     const price = parseEuro(text("unitPrice"));
     if (price === null) {
-      setError("Der Preis ist kein gültiger Betrag.");
+      setError(amountError("den Preis", 12_050));
       return;
     }
     setBusy(true);
@@ -55,10 +62,13 @@ export function ArticleForm({
         number: text("number"),
         description: text("description"),
         detail: text("detail"),
-        unit: text("unit") as UnitLabel,
+        descriptionEn: text("descriptionEn"),
+        detailEn: text("detailEn"),
+        unit: text("unit"),
         unitPrice: price,
         taxRate: Number(text("taxRate")) as 1900 | 700 | 0,
         priceIncludesTax: text("priceMode") === "brutto",
+        arbeitskosten: text("arbeitskosten") === "ja",
         note: text("note"),
       };
       const { id } = await save({ data: { id: article?.id ?? null, article: values } });
@@ -74,19 +84,14 @@ export function ArticleForm({
   const fields = (
     <>
       <div className="form-row cols-2">
-        <Field label="Bezeichnung" hint="So steht die Position auf Rechnung und Angebot, in einer Zeile." style={{ gridColumn: "1 / -1" }}>
-          {(control) => <input {...control} name="description" defaultValue={initial?.description ?? ""} maxLength={500} required autoFocus />}
-        </Field>
-        <Field label="Text zur Position (optional)" hint="Mehrzeilig darunter, etwa Leistungsumfang oder Konditionen." style={{ gridColumn: "1 / -1" }}>
-          {(control) => <FormattedTextarea {...control} name="detail" rows={3} defaultValue={initial?.detail ?? ""} maxLength={LINE_DETAIL_MAX} />}
-        </Field>
+        <ArticleTextFields initial={initial} article={article} />
         <Field label="Artikelnummer (optional)">
           {(control) => <input {...control} name="number" defaultValue={initial?.number ?? ""} maxLength={ITEM_NUMBER_MAX} />}
         </Field>
         <Field label="Einheit">
           {(control) => (
             <select {...control} name="unit" defaultValue={initial?.unit ?? "Std."}>
-              {Object.keys(UNITS).map((u) => (
+              {unitOptions(units, initial?.unit).map((u) => (
                 <option key={u}>{u}</option>
               ))}
             </select>
@@ -123,6 +128,21 @@ export function ArticleForm({
             </select>
           )}
         </Field>
+        <Field
+          label="Kosten für § 35a EStG"
+          hint="Arbeit, Maschinen und Fahrt kann ein Privatkunde als Handwerkerleistung oder haushaltsnahe Dienstleistung absetzen. Haben nennt ihren Anteil unter den Summen, wenn du ihn in der Rechnung einschaltest."
+          style={{ gridColumn: "1 / -1" }}
+        >
+          {(control) => (
+            <select {...control} name="arbeitskosten" defaultValue={initial?.arbeitskosten ? "ja" : "nein"}>
+              {ARBEITSKOSTEN_OPTIONEN.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
         <Field label="Interne Notiz (optional)" style={{ gridColumn: "1 / -1" }}>
           {(control) => <input {...control} name="note" defaultValue={article?.note ?? ""} maxLength={1000} />}
         </Field>
@@ -136,11 +156,11 @@ export function ArticleForm({
   );
   const buttons = (
     <>
-      <button type="submit" className="btn btn-primary" disabled={busy}>
-        {article ? "Speichern" : "Anlegen"}
-      </button>
       <button type="button" className="btn" onClick={() => onDone(null)}>
         Abbrechen
+      </button>
+      <button type="submit" className="btn btn-primary" disabled={busy}>
+        {article ? "Speichern" : "Anlegen"}
       </button>
     </>
   );
@@ -148,9 +168,9 @@ export function ArticleForm({
 
   if (inDialog) {
     return (
-      <form className="card form-card contact-form" onSubmit={onSubmit} aria-label={name}>
-        <div className="form-section">{fields}</div>
-        <div className="actions form-footer">{buttons}</div>
+      <form onSubmit={onSubmit} aria-label={name}>
+        {fields}
+        <div className="actions">{buttons}</div>
       </form>
     );
   }
@@ -160,5 +180,25 @@ export function ArticleForm({
       {fields}
       <div className="actions">{buttons}</div>
     </form>
+  );
+}
+
+/** Bezeichnung und Text der Position, dazu beides für Belege auf Englisch (#2150) */
+function ArticleTextFields({ initial, article }: { initial: ArticlePrefill | Article | null | undefined; article: Article | null }) {
+  return (
+    <>
+      <Field label="Bezeichnung" hint="So steht die Position auf Rechnung und Angebot, in einer Zeile." style={{ gridColumn: "1 / -1" }}>
+        {(control) => <input {...control} name="description" defaultValue={initial?.description ?? ""} maxLength={500} required autoFocus />}
+      </Field>
+      <Field label="Text zur Position (optional)" hint="Mehrzeilig darunter, etwa Leistungsumfang oder Konditionen." style={{ gridColumn: "1 / -1" }}>
+        {(control) => <FormattedTextarea {...control} name="detail" rows={3} defaultValue={initial?.detail ?? ""} maxLength={LINE_DETAIL_MAX} />}
+      </Field>
+      <Field label="Auf Englisch (optional)" hint="Bezeichnung in Rechnungen und Angeboten auf Englisch. Leer: die deutsche." style={{ gridColumn: "1 / -1" }}>
+        {(control) => <input {...control} name="descriptionEn" lang="en" defaultValue={article?.descriptionEn ?? ""} maxLength={500} />}
+      </Field>
+      <Field label="Englischer Text (optional)" hint="Leer: der deutsche Text zur Position." style={{ gridColumn: "1 / -1" }}>
+        {(control) => <FormattedTextarea {...control} name="detailEn" lang="en" rows={3} defaultValue={article?.detailEn ?? ""} maxLength={LINE_DETAIL_MAX} />}
+      </Field>
+    </>
   );
 }

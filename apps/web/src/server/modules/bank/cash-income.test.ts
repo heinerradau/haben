@@ -36,7 +36,8 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme ohne Rechnung (Postgres, #276)", 
   });
 
   async function firma(kontenrahmen: "SKR03" | "SKR04", versteuerung: "ist" | "soll", kleinunternehmer = false) {
-    await leeren(sql)`truncate write_offs, allocations, cash_entries, journal_lines, journal_entries, year_closings, company cascade`;
+    // audit_log mit: Der Stand als Kleinunternehmer kommt aus dem Protokoll, datiert auf heute (wie in turnoverFixtures)
+    await leeren(sql)`truncate audit_log, audit_chain, write_offs, allocations, cash_entries, journal_lines, journal_entries, year_closings, company cascade`;
     await sql`insert into company (id, name, strasse, plz, ort, email, steuernummer, bundesland, kontenrahmen, versteuerung, kleinunternehmer,
                                    datev_berater_nr, datev_mandant_nr)
       values (1, 'Glühwein & Kerzen', 'Marktplatz 1', '93047', 'Regensburg', 'stand@example.com', '198/113/10010', 'BY',
@@ -143,7 +144,7 @@ describe.skipIf(!testDatabaseUrl)("Bareinnahme ohne Rechnung (Postgres, #276)", 
     const steuer = { behandlung: "regulaer", steuersatz: 1900 } as const;
     await expect(cash.createCashIncome(actor, { date: "2026-11-28", amount: 50_00, text: "Markt", steuer }, today)).rejects.toThrow(/§ 19 UStG/);
     await cash.createCashIncome(actor, { date: "2026-11-28", amount: 50_00, text: "Markt", steuer: { behandlung: "kleinunternehmer", steuersatz: 0 } }, today);
-    expect(await salden()).toEqual({ "1000": 50_00, "8195": -50_00 });
+    expect(await salden()).toEqual({ "1000": 50_00, "8192": -50_00 });
     const euer = await reports.euerForYear(2026);
     expect(euer.einnahmen.find((l) => l.key === "einnahmenKleinunternehmer")?.amount).toBe(50_00);
     expect((await figures.computeVatFigures({ year: 2026, month: 11 })).kz81).toBe(0);

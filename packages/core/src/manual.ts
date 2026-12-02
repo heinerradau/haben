@@ -1,6 +1,7 @@
 import { ASSET_ACCOUNTS } from "./afa.ts";
 import { LOHN_KONTEN } from "./lohn-buchung.ts";
 import type { Cents } from "./money.ts";
+import { gleichgestellteKonten, heutigesKonto } from "./kontenaenderungen.ts";
 import { ACCOUNTS, EXPENSE_CATEGORIES, paymentProviderAccount, type Kontenrahmen, type PostingLine } from "./posting.ts";
 import { isKapitalgesellschaft, type Rechtsform } from "./rechtsform.ts";
 import { carriesForward } from "./vortrag.ts";
@@ -55,21 +56,15 @@ export const SACHENTNAHME_KONTO_NAMEN: Record<Kontenrahmen, Record<string, strin
   SKR04: {
     "4620": "Entnahme durch den Unternehmer für Zwecke außerhalb des Unternehmens (Waren) 19 % USt",
     "4610": "Entnahme durch den Unternehmer für Zwecke außerhalb des Unternehmens (Waren) 7 % USt",
-    "4630": "Verwendung von Gegenständen für Zwecke außerhalb des Unternehmens 7 % USt",
   },
 };
 
 /**
- * Frühere Konten der Sachentnahme mit ihrem Satz: Bis #598 buchte Haben die Sachentnahme 7 % in SKR04 auf 4630. Was dort
+ * Auch das frühere Konto (kontenaenderungen.ts): Bis #598 buchte Haben die Sachentnahme 7 % in SKR04 auf 4630. Was dort
  * gebucht ist, zählt weiter als Sachentnahme (EÜR, DATEV-Export); neu bebuchen lässt sich das Konto nicht mehr.
  */
-export const SACHENTNAHME_FRUEHERE_KONTEN: Record<Kontenrahmen, Readonly<Record<string, 1900 | 700>>> = {
-  SKR03: {},
-  SKR04: { "4630": 700 },
-};
-
 export const isSachentnahmeKonto = (kontenrahmen: Kontenrahmen, account: string) =>
-  Object.values(SACHENTNAHME_KONTEN[kontenrahmen]).includes(account as never) || account in SACHENTNAHME_FRUEHERE_KONTEN[kontenrahmen];
+  Object.values(SACHENTNAHME_KONTEN[kontenrahmen]).includes(heutigesKonto(kontenrahmen, account) as never);
 
 /** Die Konten, die eine Zeile mit diesem Steuerschlüssel bebuchen darf: das Erlöskonto des Satzes und die Sachentnahme */
 export function freieBuchungKonten(kontenrahmen: Kontenrahmen, code: FreierSteuerschluessel): string[] {
@@ -88,6 +83,8 @@ export function ledgerManagedAccounts(kontenrahmen: Kontenrahmen): Map<string, s
     [a.kasse, "Kassenbuch"],
     ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((i): [string, string] => [paymentProviderAccount(kontenrahmen, i), "Bank (Zahlungsdienstleister)"]),
     [a.geldtransit, "Bank (Geldtransit)"],
+    // Verrechnung zweier Belege ohne Zahlung (#274, #786): nur Haben bucht darauf, ein freies Sachkonto bräche den Ausgleich
+    [a.verrechnung, "Verrechnung (durchlaufende Posten)"],
     [a.forderungen, "Rechnungen (offene Posten)"],
     [a.verbindlichkeiten, "Belege (offene Posten)"],
     ...[
@@ -96,7 +93,15 @@ export function ledgerManagedAccounts(kontenrahmen: Kontenrahmen): Map<string, s
       a.ustNichtFaellig[1900],
       a.ustNichtFaellig[700],
       a.vorsteuer[1900],
+      a.vorsteuer[1600],
       a.vorsteuer[700],
+      a.vorsteuer[500],
+      a.vorsteuer.custom,
+      // Zwischenkonto der Gutschrift „erstattet bereits Bezahltes“ (#786): Der Saldo ist die geparkte Vorsteuer, eine
+      // Sachbuchung daran vorbei bräche den Ausgleich (dieselbe Sperre wie für den Steuerschlüssel)
+      a.vorsteuerNochNichtAbziehbar,
+      // Geparkte Umsatzsteuer nach § 13b (#2181): Ihr Saldo folgt den Umbuchungen zur Ausführung bzw. Zahlung
+      a.ustRcNochNichtEntstanden,
       a.ustRc,
       a.vorsteuerRc,
       ...Object.values(a.ustIge),
@@ -113,13 +118,22 @@ export function ledgerManagedAccounts(kontenrahmen: Kontenrahmen): Map<string, s
       assets.sammelposten,
       assets.afa,
       assets.afaKfz,
+      assets.sonderAfa,
+      assets.sonderAfaKfz,
       assets.afaGwg,
       assets.afaSammelposten,
       assets.restbuchwert,
+      assets.restbuchwertGewinn,
     ].map((account): [string, string] => [account, "Anlagen"]),
     ...Object.values(LOHN_KONTEN[kontenrahmen]).map((account): [string, string] => [account, "Lohn"]),
   ];
-  return new Map(entries);
+  const konten = new Map(entries);
+  // Ein früheres Konto führt dasselbe Nebenbuch wie sein heutiges, etwa die Kleinunternehmererlöse bis 2024
+  for (const { konto, heute } of gleichgestellteKonten(kontenrahmen)) {
+    const nebenbuch = konten.get(heute);
+    if (nebenbuch) konten.set(konto, nebenbuch);
+  }
+  return konten;
 }
 
 /** Privatkonten des Einzelunternehmens: SKR03 1800–1899, SKR04 2100–2199 (DATEV, Kontenklasse „Privat“) */
@@ -128,7 +142,10 @@ export function isPrivateAccount(kontenrahmen: Kontenrahmen, account: string): b
   return kontenrahmen === "SKR03" ? n >= 1800 && n <= 1899 : n >= 2100 && n <= 2199;
 }
 
-const isCents = (value: number) => Number.isInteger(value) && value >= 0 && value <= 100_000_000_00;
+/** Größter Betrag einer Zeile der manuellen Buchung */
+export const MANUAL_MAX_AMOUNT: Cents = 100_000_000_00;
+
+const isCents = (value: number) => Number.isInteger(value) && value >= 0 && value <= MANUAL_MAX_AMOUNT;
 
 /**
  * Art der manuellen Buchung: eine Umbuchung im laufenden Jahr oder eine Eröffnungsbuchung, die Salden aus der bisherigen
@@ -156,45 +173,93 @@ function openingAccounts(kontenrahmen: Kontenrahmen): Set<string> {
   ]);
 }
 
-/** Was einer manuellen Buchung fehlt; leer = buchbar */
+/** Feld einer Zeile, an das eine Meldung gehört; ohne Zeile betrifft sie die ganze Buchung */
+export type ManualField = "account" | "debit" | "credit" | "taxCode";
+
+/**
+ * Eine Meldung zur manuellen Buchung (#1277): an einem Feld einer Zeile (Index ab 0) oder zur ganzen Buchung. `folge` heißt,
+ * sie folgt aus den Beträgen oder Konten der Zeilen (Summe, Seiten, dasselbe Konto); stimmt eine Zeile nicht, ist sie
+ * womöglich nur eine Folge davon (zwei leere Konten sind „dasselbe Konto“).
+ */
+export type ManualFinding =
+  | { text: string; row: number; field: ManualField; folge?: undefined }
+  | { text: string; row?: undefined; field?: undefined; folge?: true };
+
+/** Meldungen als Sätze, wie sie der Server zurückgibt: „Zeile 2: Konto hat vier Ziffern“ */
+export function manualFindingTexts(findings: readonly ManualFinding[]): string[] {
+  return findings.map((f) => (f.row === undefined ? f.text : `Zeile ${f.row + 1}: ${f.text}`));
+}
+
+/** Was am Konto einer Zeile nicht stimmt, sonst null */
+function accountFinding(
+  line: ManualLine,
+  kontenrahmen: Kontenrahmen,
+  rechtsform: Rechtsform,
+  kind: ManualKind,
+  managed: ReadonlyMap<string, string>,
+  opening: ReadonlySet<string>,
+): string | null {
+  const { account, taxCode } = line;
+  if (!/^\d{4}$/.test(account)) return "Konto hat vier Ziffern";
+  // In der Eröffnung erlaubt, siehe openingAccounts
+  if (opening.has(account)) return null;
+  if (kind === "eroeffnung" && !carriesForward(kontenrahmen, account)) return `Konto ${account} ist ein Erfolgskonto; die Eröffnung übernimmt nur Bestände`;
+  if (account.startsWith("9")) return `Konto ${account} ist ein Vortrags- oder statistisches Konto`;
+  // Freie Buchung mit Steuerschlüssel auf das Erlöskonto des Schlüssels oder die Sachentnahme (freieBuchungFindings prüft den Rest)
+  if (taxCode && freieBuchungKonten(kontenrahmen, taxCode).includes(account)) return null;
+  if (taxCode) return `Mit ${taxCode} bucht die Zeile auf ${freieBuchungKonten(kontenrahmen, taxCode).join(" oder ")}`;
+  if (isSachentnahmeKonto(kontenrahmen, account)) return `Konto ${account} ist eine Sachentnahme mit Umsatzsteuer und bucht nur mit Steuerschlüssel`;
+  if (managed.has(account)) return `Konto ${account} führt das Nebenbuch ${managed.get(account)}`;
+  if (isKapitalgesellschaft(rechtsform) && isPrivateAccount(kontenrahmen, account)) {
+    return `Konto ${account} ist ein Privatkonto; eine GmbH oder UG bucht auf das Gesellschafter-Verrechnungskonto`;
+  }
+  return null;
+}
+
+/** Was einer manuellen Buchung fehlt, je Zeile und Feld oder für die ganze Buchung; leer = buchbar */
+export function manualPostingFindings(
+  lines: readonly ManualLine[],
+  kontenrahmen: Kontenrahmen,
+  rechtsform: Rechtsform,
+  kind: ManualKind = "umbuchung",
+): ManualFinding[] {
+  const findings: ManualFinding[] = [];
+  if (lines.length < 2) findings.push({ text: "Mindestens zwei Zeilen, eine im Soll und eine im Haben" });
+  if (lines.length > MANUAL_MAX_LINES) findings.push({ text: `Höchstens ${MANUAL_MAX_LINES} Zeilen` });
+  const managed = ledgerManagedAccounts(kontenrahmen);
+  const opening = kind === "eroeffnung" ? openingAccounts(kontenrahmen) : new Set<string>();
+  for (const [row, line] of lines.entries()) {
+    const konto = accountFinding(line, kontenrahmen, rechtsform, kind, managed, opening);
+    if (konto) findings.push({ text: konto, row, field: "account" });
+    if (!isCents(line.debit) || !isCents(line.credit)) findings.push({ text: "Betrag ungültig", row, field: isCents(line.debit) ? "credit" : "debit" });
+    else if ((line.debit === 0) === (line.credit === 0)) findings.push({ text: "Betrag entweder im Soll oder im Haben", row, field: "debit" });
+  }
+  const debit = lines.reduce((sum, l) => sum + l.debit, 0);
+  const credit = lines.reduce((sum, l) => sum + l.credit, 0);
+  if (debit !== credit) findings.push({ text: "Soll und Haben sind nicht gleich", folge: true });
+  if (lines.length >= 2 && (!lines.some((l) => l.debit > 0) || !lines.some((l) => l.credit > 0))) findings.push({ text: "Es fehlt eine Seite", folge: true });
+  const accounts = new Set(lines.map((l) => l.account));
+  if (lines.length >= 2 && accounts.size === 1) findings.push({ text: "Soll und Haben auf demselben Konto ändern nichts", folge: true });
+  if (
+    rechtsform === "einzelunternehmen" &&
+    kind === "umbuchung" &&
+    lines.some(({ account }) => account === ACCOUNTS[kontenrahmen].bank || /^900\d$/.test(account))
+  ) {
+    findings.push({
+      text: "Im Einzelunternehmen braucht der Bank-Anfangsbestand keine Buchung. Die EÜR erfasst Betriebseinnahmen und Betriebsausgaben. Enthält der letzte Import oder Abruf einen Endsaldo, siehst du ihn unter Bank",
+    });
+  }
+  return findings;
+}
+
+/** Was einer manuellen Buchung fehlt, als Sätze; leer = buchbar */
 export function manualPostingIssues(
   lines: readonly ManualLine[],
   kontenrahmen: Kontenrahmen,
   rechtsform: Rechtsform,
   kind: ManualKind = "umbuchung",
 ): string[] {
-  const issues: string[] = [];
-  if (lines.length < 2) issues.push("Mindestens zwei Zeilen, eine im Soll und eine im Haben");
-  if (lines.length > MANUAL_MAX_LINES) issues.push(`Höchstens ${MANUAL_MAX_LINES} Zeilen`);
-  const managed = ledgerManagedAccounts(kontenrahmen);
-  const opening = kind === "eroeffnung" ? openingAccounts(kontenrahmen) : new Set<string>();
-  for (const [index, line] of lines.entries()) {
-    const row = `Zeile ${index + 1}`;
-    if (!/^\d{4}$/.test(line.account)) issues.push(`${row}: Konto hat vier Ziffern`);
-    else if (opening.has(line.account)) {
-      // In der Eröffnung erlaubt, siehe openingAccounts
-    } else if (kind === "eroeffnung" && !carriesForward(kontenrahmen, line.account)) {
-      issues.push(`${row}: Konto ${line.account} ist ein Erfolgskonto; die Eröffnung übernimmt nur Bestände`);
-    } else if (line.account.startsWith("9")) issues.push(`${row}: Konto ${line.account} ist ein Vortrags- oder statistisches Konto`);
-    else if (line.taxCode && freieBuchungKonten(kontenrahmen, line.taxCode).includes(line.account)) {
-      // Freie Buchung mit Steuerschlüssel auf das Erlöskonto des Schlüssels oder die Sachentnahme (freieBuchungIssues prüft den Rest)
-    } else if (line.taxCode) issues.push(`${row}: Mit ${line.taxCode} bucht die Zeile auf ${freieBuchungKonten(kontenrahmen, line.taxCode).join(" oder ")}`);
-    else if (isSachentnahmeKonto(kontenrahmen, line.account)) {
-      issues.push(`${row}: Konto ${line.account} ist eine Sachentnahme mit Umsatzsteuer und bucht nur mit Steuerschlüssel`);
-    } else if (managed.has(line.account)) issues.push(`${row}: Konto ${line.account} führt das Nebenbuch ${managed.get(line.account)}`);
-    else if (isKapitalgesellschaft(rechtsform) && isPrivateAccount(kontenrahmen, line.account)) {
-      issues.push(`${row}: Konto ${line.account} ist ein Privatkonto; eine GmbH oder UG bucht auf das Gesellschafter-Verrechnungskonto`);
-    }
-    if (!isCents(line.debit) || !isCents(line.credit)) issues.push(`${row}: Betrag ungültig`);
-    else if ((line.debit === 0) === (line.credit === 0)) issues.push(`${row}: Betrag entweder im Soll oder im Haben`);
-  }
-  const debit = lines.reduce((sum, l) => sum + l.debit, 0);
-  const credit = lines.reduce((sum, l) => sum + l.credit, 0);
-  if (debit !== credit) issues.push("Soll und Haben sind nicht gleich");
-  if (lines.length >= 2 && (!lines.some((l) => l.debit > 0) || !lines.some((l) => l.credit > 0))) issues.push("Es fehlt eine Seite");
-  const accounts = new Set(lines.map((l) => l.account));
-  if (lines.length >= 2 && accounts.size === 1) issues.push("Soll und Haben auf demselben Konto ändern nichts");
-  return issues;
+  return manualFindingTexts(manualPostingFindings(lines, kontenrahmen, rechtsform, kind));
 }
 
 /** Buchungszeilen einer geprüften manuellen Buchung ohne Steuerschlüssel; mit Steuerschlüssel siehe freieBuchungPosting */

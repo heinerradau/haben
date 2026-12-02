@@ -3,12 +3,13 @@ import { desc, eq, sql } from "drizzle-orm";
 import { decrypt } from "../../crypto.ts";
 import { db, schema } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
+import { recordElsterSubmission } from "../../metriken.ts";
 
 /*
  * ELSTER-Gateway (#81): alles, was jede Übermittlung an die Finanzverwaltung braucht, an einer Stelle.
  *
- * - Zugang: Hersteller-ID (ERiC 43 sperrt die Test-Hersteller-ID 74931 auch für Testfälle, deshalb die eigene, falls
- *   vorhanden) und keine Echtübermittlung mit dem simulierten Client.
+ * - Zugang: Mit ERiC nur mit eigener Hersteller-ID, auch zum Prüfen und Testen (ERiC sperrt die Test-Hersteller-ID 74931);
+ *   der simulierte Client prüft und testet ohne sie mit 74931 und übermittelt nie echt.
  * - Signatur: aktives Zertifikat und PIN, eingegeben oder gespeichert.
  * - Sendesperre: Eine Echtübermittlung desselben Vorgangs läuft nie zweimal gleichzeitig. Wo der Vorgang einen Status hat
  *   (Voranmeldung, Jahreserklärung), sieht der zweite Aufruf danach „bereits gesendet“; Nachrichten und Anträge ohne
@@ -28,24 +29,24 @@ export class ElsterGatewayError extends UserError {}
 /** validate: nur prüfen; test: Testübermittlung; send: echt */
 export type ElsterVorgang = "validate" | "test" | "send";
 
-/** Wie der Vorgang in Meldungen heißt, z. B. „Echtübermittlung“ oder „echter Abruf“ */
+/** Wie der Vorgang in Meldungen heißt, im Wortlaut der Oberfläche (ElsterSubmit.tsx) */
 export interface Bezeichnung {
-  /** „Für die Echtübermittlung fehlt die Hersteller-ID“ */
-  echt: string;
+  /** „Zum Senden fehlt die eigene Hersteller-ID“ */
+  zum: "Senden" | "Abrufen";
   /** „Ohne ERiC ist keine Echtübermittlung möglich; …“ */
   ohneEric: string;
 }
 
 export const UEBERMITTLUNG: Bezeichnung = {
-  echt: "die Echtübermittlung",
+  zum: "Senden",
   ohneEric: "Ohne ERiC ist keine Echtübermittlung möglich; Prüfen und Testübermittlung laufen nur simuliert.",
 };
 export const ABRUF: Bezeichnung = {
-  echt: "den echten Abruf",
+  zum: "Abrufen",
   ohneEric: "Ohne ERiC ist kein echter Abruf möglich; der Testabruf läuft nur simuliert.",
 };
 export const SENDEN: Bezeichnung = {
-  echt: "das echte Senden",
+  zum: "Senden",
   ohneEric: "Ohne ERiC ist kein echtes Senden möglich; Prüfen und Testübermittlung laufen nur simuliert.",
 };
 
@@ -67,11 +68,15 @@ export interface Zugang {
 /** Prüft, ob der Vorgang mit diesem Client und dieser Hersteller-ID möglich ist */
 export function zugang(client: ElsterClient, vorgang: ElsterVorgang, herstellerId: string | undefined, bezeichnung: Bezeichnung = UEBERMITTLUNG): Zugang {
   const test = vorgang !== "send";
-  const id = herstellerId || (test ? TEST_HERSTELLER_ID : undefined);
-  if (!id) throw new ElsterGatewayError(`Für ${bezeichnung.echt} fehlt die Hersteller-ID (ELSTER_HERSTELLER_ID).`);
-  // Der simulierte Client sendet nichts; eine „Echtübermittlung“ würde sonst festschreiben, ohne dass etwas beim Finanzamt ist
-  if (!test && isSimulated(client)) throw new ElsterGatewayError(bezeichnung.ohneEric);
-  return { test, herstellerId: id };
+  if (isSimulated(client)) {
+    // Der simulierte Client sendet nichts; eine „Echtübermittlung“ würde sonst festschreiben, ohne dass etwas beim Finanzamt ist
+    if (!test) throw new ElsterGatewayError(bezeichnung.ohneEric);
+    return { test, herstellerId: herstellerId || TEST_HERSTELLER_ID };
+  }
+  // „Nur mit der eigenen Hersteller-ID können XML-Datensätze vom ERiC und von ELSTER verarbeitet werden“, auch Testfälle
+  // (ERiC-Entwicklerhandbuch 44.3.6.0, Kap. 6.5.3 und 10.1.1). Abgelehnt vor ERiC, also auch nicht im Verlauf.
+  if (!herstellerId) throw new ElsterGatewayError(`Zum ${bezeichnung.zum} fehlt die eigene Hersteller-ID (ELSTER_HERSTELLER_ID).`);
+  return { test, herstellerId };
 }
 
 export const isSimulated = (client: ElsterClient) => "isFake" in client && Boolean((client as { isFake?: boolean }).isFake);
@@ -108,7 +113,9 @@ export async function protocolSubmission(vorgang: ElsterVorgang, result: ElsterR
     await write();
   } catch (error) {
     if (vorgang !== "send" || !result.ok) throw error;
-    console.error("ELSTER: Echtübermittlung erfolgt, Protokoll nicht gespeichert", { transferTicket: result.transferTicket, requestXml: xml }, error);
+    // Gewollte Ausnahme von der Regel, keine Daten ins Log zu schreiben (architektur.md): der Nachweis der Übermittlung.
+    // Der Filter maskiert IBANs auch hier; der Nachweis ist das Transferticket.
+    console.error("ELSTER: Echtübermittlung erfolgt, Protokoll nicht gespeichert", { transferTicket: result.transferTicket, requestXml: xml, error });
     throw new UserError(
       `Die Übermittlung ist erfolgt (Transferticket ${result.transferTicket ?? "unbekannt"}), ließ sich aber nicht speichern. Bitte nicht erneut senden; Transferticket und gesendete Daten stehen im Server-Log.`,
       { cause: error },
@@ -132,18 +139,29 @@ export interface Uebermittlung<T> {
   print?: boolean;
 }
 
+/** Zählt die Antwort von ERiC für /api/metrics, nur das Ergebnis; ein Absturz des Workers zählt als Fehler, eine fehlende PIN nicht */
+async function ericAntwort(vorgang: ElsterVorgang, call: () => Promise<ElsterResult>): Promise<ElsterResult> {
+  let result: ElsterResult;
+  try {
+    result = await call();
+  } catch (error) {
+    if (!(error instanceof UserError)) recordElsterSubmission(vorgang, false);
+    throw error;
+  }
+  recordElsterSubmission(vorgang, result.ok);
+  return result;
+}
+
 /** Ganzer Ablauf einer Übermittlung: Sperre, Zugang, XML, Prüfen oder Senden, Protokoll */
 export function uebermitteln<T>(client: ElsterClient, u: Uebermittlung<T>): Promise<ElsterResult> {
   return underSendLock(u.sperre, u.vorgang, async () => {
     const z = zugang(client, u.vorgang, u.herstellerId, u.bezeichnung);
     const { xml, daten } = await u.vorbereiten(z);
-    let result: ElsterResult;
-    if (u.vorgang === "validate") {
-      result = await client.validate(xml);
-    } else {
+    const result = await ericAntwort(u.vorgang, async () => {
+      if (u.vorgang === "validate") return client.validate(xml);
       const { pfx, pin } = await signatur({ pin: u.pin, gespeichertePin: u.gespeichertePin });
-      result = await client.send(xml, pfx, pin, { test: z.test, ...(u.print === false ? { print: false } : {}) });
-    }
+      return client.send(xml, pfx, pin, { test: z.test, ...(u.print === false ? { print: false } : {}) });
+    });
     await protocolSubmission(u.vorgang, result, xml, () => u.protokollieren(result, xml, daten, z));
     return result;
   });

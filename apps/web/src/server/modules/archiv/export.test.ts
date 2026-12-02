@@ -3,6 +3,11 @@ import { unzipSync } from "fflate";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { TYPISIERTE_SPALTEN } from "./beschreibung.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
+import { csv, csvField, money } from "./csv.ts";
+import { safeName } from "./export-paths.ts";
+import { zipArchive } from "./export-zip.ts";
 
 // Keine KI-Auslesung im Test
 vi.mock("../belege/extraction.ts", async (importOriginal) => ({
@@ -29,17 +34,18 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
   let sql: postgres.Sql;
   const actor = "test-user";
   let files: Record<string, Uint8Array>;
-  let invoice: import("../rechnungen/invoices.ts").Invoice;
+  let invoice: import("../rechnungen/index.ts").Invoice;
   let documentId: string;
   let vatSubmissionPrefix: string;
 
   beforeAll(async () => {
     sql = await setupTestDb();
     exporter = await import("./export.ts");
-    const invoices = await import("../rechnungen/invoices.ts");
+    const invoices = await import("../rechnungen/index.ts");
     const contacts = await import("../stammdaten/contacts.ts");
     const documents = await import("../belege/documents.ts");
-    const bank = await import("../bank/bank.ts");
+    const bank = await import("../bank/index.ts");
+    const cash = await import("../bank/cash.ts");
 
     await sql`insert into company (id, name, strasse, plz, ort, email, telefon, steuernummer, ust_id, bundesland, iban, versteuerung, kontenrahmen)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '+49 941 1', '198/113/10010',
@@ -72,7 +78,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
         note: "",
         lines: [{ description, quantity: 1000, unit: "Psch.", unitPrice: 400_000, taxRate: 1900 }],
       });
-      return invoices.finalizeInvoice(actor, draft.id);
+      return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
     };
     invoice = await finalize("2026-09-05", "Leistungen August");
     await finalize("2025-12-15", "Leistungen Dezember");
@@ -127,6 +133,10 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     await bank.allocate(actor, { kind: "invoice", transactionId: tx2026in.id, invoiceId: invoice.id, amount: 476_000 });
     await bank.allocate(actor, { kind: "document", transactionId: tx2026out.id, documentId, amount: -4590 });
 
+    // Kassenbuch (#546): eine Einlage und eine Entnahme im Jahr, damit kasse/kassenbuch.csv Zeilen hat
+    await cash.createCashEntry(actor, { kind: "einlage", date: "2026-10-03", amount: 15_000, text: "Wechselgeld" }, "2026-10-31");
+    await cash.createCashEntry(actor, { kind: "entnahme", date: "2026-10-10", amount: 2_550 }, "2026-10-31");
+
     const [vatReturn] = await sql`insert into vat_returns (year, month, kz81, kz66, kz83, status)
       values (2026, 9, 400000, 733, 75267, 'draft') returning id`;
     await sql`insert into vat_return_submissions (vat_return_id, kind, ok, code, message, transfer_ticket, request_xml, response_xml, server_response_xml, protocol_pdf, created_at)
@@ -134,6 +144,27 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     await sql`insert into vat_returns (year, month, kz81, status) values (2025, 12, 1, 'draft')`;
     const [submission] = await sql`select id from vat_return_submissions`;
     vatSubmissionPrefix = String(submission!.id).slice(0, 8);
+
+    // Eine Buchung aus dem Datenimport: ihre Herkunft „import“ muss in der Spalte Quelle als Name stehen
+    const ledger = await import("../buchhaltung/ledger.ts");
+    const { db } = await import("../../db/index.ts");
+    await db.transaction(async (tx) => {
+      await ledger.post(tx, await ledger.openBooks(tx), {
+        date: "2026-08-01",
+        description: "Übernommene Buchung aus der Vorsoftware",
+        sourceType: "import",
+        sourceId: crypto.randomUUID(),
+        lines: [
+          { account: "1200", debit: 100_000, credit: 0, taxCode: null },
+          { account: "8400", debit: 0, credit: 100_000, taxCode: null },
+        ],
+      });
+    });
+
+    await sql`
+      insert into app_versions (version, postgres_version, started_at)
+      values ('0.8.2', '18.6', '2026-01-01T00:00:00Z')
+    `;
 
     const chunks: Uint8Array[] = [];
     for await (const chunk of exporter.exportYear(2026, new Date("2026-10-02T10:00:00Z"))) chunks.push(chunk);
@@ -145,22 +176,22 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
   });
 
   it("quotet nach RFC 4180 und formatiert Beträge mit Komma", () => {
-    expect(exporter.csvField('Müller; "Büro"')).toBe('"Müller; ""Büro"""');
-    expect(exporter.csvField("a\nb")).toBe('"a\nb"');
-    expect(exporter.csvField("schlicht")).toBe("schlicht");
-    expect(exporter.csvField(true)).toBe("ja");
-    expect(exporter.csvField(null)).toBe("");
-    expect(exporter.money(123456)).toBe("1234,56");
-    expect(exporter.money(-5)).toBe("-0,05");
-    expect(exporter.money(0)).toBe("0,00");
-    expect(text(exporter.csv(["A", "B"], [["1", null]]))).toBe("﻿A;B\r\n1;\r\n");
+    expect(csvField('Müller; "Büro"')).toBe('"Müller; ""Büro"""');
+    expect(csvField("a\nb")).toBe('"a\nb"');
+    expect(csvField("schlicht")).toBe("schlicht");
+    expect(csvField(true)).toBe("ja");
+    expect(csvField(null)).toBe("");
+    expect(money(123456)).toBe("1234,56");
+    expect(money(-5)).toBe("-0,05");
+    expect(money(0)).toBe("0,00");
+    expect(text(csv(["A", "B"], [["1", null]]))).toBe("﻿A;B\r\n1;\r\n");
   });
 
   it("macht Dateinamen sicher", () => {
-    expect(exporter.safeName('Müller; "Büro" GmbH/Filiale')).toBe("Mueller-Buero-GmbH-Filiale");
-    expect(exporter.safeName("../../etc/passwd")).toBe("etc-passwd");
-    expect(exporter.safeName("")).toBe("unbekannt");
-    expect(exporter.safeName("x".repeat(100)).length).toBe(40);
+    expect(safeName('Müller; "Büro" GmbH/Filiale')).toBe("Mueller-Buero-GmbH-Filiale");
+    expect(safeName("../../etc/passwd")).toBe("etc-passwd");
+    expect(safeName("")).toBe("unbekannt");
+    expect(safeName("x".repeat(100)).length).toBe(40);
   });
 
   it("enthält die erwartete Dateistruktur", () => {
@@ -168,6 +199,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     expect(names).toEqual(
       [
         "LIESMICH.txt",
+        "index.xml",
         `rechnungen/${invoice.number}.pdf`,
         `rechnungen/${invoice.number}.xml`,
         "rechnungen/rechnungen.csv",
@@ -175,6 +207,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
         "belege/belege.csv",
         "buchungen/journal.csv",
         "anlagen/anlagenverzeichnis.csv",
+        "kasse/kassenbuch.csv",
         "bank/DE12120300001234567890/umsaetze.csv",
         "bank/zuordnungen.csv",
         "bank/importe.csv",
@@ -184,6 +217,8 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
         "stammdaten/firma.json",
         "protokoll/audit.csv",
         "protokoll/pruefwert.txt",
+        "protokoll/versionen.csv",
+        "verfahrensdokumentation.md",
         "umsatzsteuer/2026-09/anmeldung.json",
         "umsatzsteuer/2026-09/übermittlungen.csv",
         `umsatzsteuer/2026-09/2026-10-02_validate_${vatSubmissionPrefix}_protokoll.pdf`,
@@ -213,11 +248,14 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     expect(invoiceLines[1]).toContain(";4000,00;760,00;4760,00;EUR;;ZUGFeRD;");
 
     const belege = text(files["belege/belege.csv"]);
-    expect(belege).toContain('2026-09-29;"Müller; ""Büro"" GmbH/Filiale";DE123475223;MF-2026-09;telefon;38,57;7,33;;;;38,57;7,33;45,90;0;EUR;;;Bank;gebucht;');
+    expect(belege).toContain('2026-09-29;"Müller; ""Büro"" GmbH/Filiale";DE123475223;MF-2026-09;telefon;;38,57;7,33;;;;38,57;7,33;45,90;0;EUR;;;Bank;gebucht;');
     expect(belege).toContain('"Zeile 1\nZeile 2"');
     expect(belege).toContain(`${sha256(JPEG)};quittung foto.jpg;2026-09-29_Mueller-Buero-GmbH-Filiale_${documentId.slice(0, 8)}.jpg`);
 
     const journal = text(files["buchungen/journal.csv"]);
+    // Die Herkunft „import“ nennt ihren Namen; der rohe Enum-Wert darf nicht in der Spalte Quelle stehen
+    expect(journal).toContain(";Übernommene Buchung aus der Vorsoftware;Import;");
+    expect(journal).not.toContain(";Übernommene Buchung aus der Vorsoftware;import;");
     expect(journal).toContain(";1400;Forderungen aus Lieferungen und Leistungen;4760,00;;");
     expect(journal).toContain(";4920;Telefon;38,57;;VSt19;");
     // Nur Buchungen des Jahres: die erste Spalte ist das Datum. Nicht über den ganzen Text prüfen, zufällige UUIDs
@@ -241,7 +279,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     expect(zuordnungen).toContain(`;Beleg;;2026-09-29_Mueller-Buero-GmbH-Filiale_${documentId.slice(0, 8)}.jpg;-45,90;`);
 
     expect(text(files["bank/importe.csv"])).toContain(";dkb.csv;");
-    expect(text(files["stammdaten/kontakte.csv"])).toContain("10001;Nordwerk Software GmbH;Hafenstraße 5;");
+    expect(text(files["stammdaten/kontakte.csv"])).toContain("10001;Nordwerk Software GmbH;;Hafenstraße 5;");
     expect(JSON.parse(text(files["stammdaten/firma.json"]))).toMatchObject({ name: "Testfirma", steuernummer: "198/113/10010" });
     expect(text(files["protokoll/audit.csv"])).toContain(";invoices;");
     expect(text(files["protokoll/audit.csv"])).toMatch(/^\uFEFFZeitpunkt;.*;Nr\.;Ketten-Nr\.;Vorgänger-Hash;Hash\r\n/);
@@ -249,6 +287,10 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
     const [head] = await sql`select seq, encode(hash, 'hex') as hash from audit_chain`;
     expect(text(files["protokoll/pruefwert.txt"])).toMatch(/^Beim Erstellen dieses Archivs .*:\nNr\. \d+ · [0-9a-f]{64}$/m);
     expect(Number(head!.seq)).toBeGreaterThanOrEqual(Number(/Nr\. (\d+)/.exec(text(files["protokoll/pruefwert.txt"]))![1]));
+    expect(text(files["protokoll/versionen.csv"])).toBe(
+      "\uFEFFVersion;Seit;PostgreSQL;Hinweis;Versionshinweise\r\n0.8.2;2026-01-01T00:00:00.000Z;18.6;;https://github.com/Speicherstadt/haben/releases/tag/v0.8.2\r\n",
+    );
+    expect(text(files["LIESMICH.txt"])).toContain("protokoll/versionen.csv");
 
     expect(JSON.parse(text(files["umsatzsteuer/2026-09/anmeldung.json"]))).toMatchObject({ year: 2026, month: 9, kz81: 400000, kz66: 733 });
     const uebermittlungen = text(files["umsatzsteuer/2026-09/übermittlungen.csv"]);
@@ -256,6 +298,105 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
       `2026-10-02T08:00:00.000Z;Prüfung;ja;0;"Plausibel; ohne Fehler";;2026-10-02_validate_${vatSubmissionPrefix}_protokoll.pdf;`,
     );
     expect(text(files[`umsatzsteuer/2026-09/2026-10-02_validate_${vatSubmissionPrefix}_anfrage.xml`])).toBe("<Elster>anfrage</Elster>");
+  });
+
+  describe("index.xml (#546)", () => {
+    /** Zeilen einer CSV des Archivs, mit mehrzeiligen Feldern in Anführungszeichen */
+    function zeilen(bytes: Uint8Array): string[][] {
+      const t = text(bytes).replace(/^\uFEFF/, "");
+      const rows: string[][] = [];
+      let row: string[] = [];
+      let feld = "";
+      let an = false;
+      for (let i = 0; i < t.length; i++) {
+        const c = t[i]!;
+        if (an) {
+          if (c === '"' && t[i + 1] === '"') {
+            feld += c;
+            i++;
+          } else if (c === '"') an = false;
+          else feld += c;
+        } else if (c === '"') an = true;
+        else if (c === ";") {
+          row.push(feld);
+          feld = "";
+        } else if (c === "\n") {
+          row.push(feld.replace(/\r$/, ""));
+          rows.push(row);
+          row = [];
+          feld = "";
+        } else feld += c;
+      }
+      return rows;
+    }
+
+    it("beschreibt jede CSV des Archivs mit ihren Spalten in Dateireihenfolge und verweist auf die DTD", () => {
+      const xml = text(files["index.xml"]);
+      expect(xml).toContain('<!DOCTYPE DataSet SYSTEM "gdpdu-01-03-2019.dtd">');
+      const csvs = Object.keys(files)
+        .filter((n) => n.endsWith(".csv"))
+        .sort();
+      expect(csvs.length).toBeGreaterThan(8);
+      const urls = [...xml.matchAll(/<URL>([^<]+)<\/URL>/g)].map((m) => m[1]);
+      expect(urls).toEqual(csvs);
+      for (const pfad of csvs) {
+        const kopf = zeilen(files[pfad]!)[0]!;
+        const teil = xml.slice(xml.indexOf(`<URL>${pfad}</URL>`), xml.indexOf("</Table>", xml.indexOf(`<URL>${pfad}</URL>`)));
+        const namen = [...teil.matchAll(/<VariableColumn>\s*<Name>([^<]*)<\/Name>/g)].map((m) =>
+          m[1]!.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">"),
+        );
+        expect(namen, pfad).toEqual(kopf);
+      }
+    });
+
+    it("Betrags- und Datumsspalten passen zu allen Werten der Datei; Kopfzeile und Überschriften stehen in der Datei", () => {
+      let geprueft = 0;
+      for (const t of TYPISIERTE_SPALTEN) {
+        for (const pfad of Object.keys(files).filter((n) => t.pfad.test(n))) {
+          const [kopf, ...daten] = zeilen(files[pfad]!);
+          for (const [spalten, muster] of [
+            [t.zahlen, /^-?\d+,\d{2}$/],
+            [t.daten, /^\d{4}-\d{2}-\d{2}$/],
+          ] as const) {
+            for (const name of spalten) {
+              const i = kopf!.indexOf(name);
+              expect(i, `${pfad}: Spalte „${name}“ fehlt`).toBeGreaterThanOrEqual(0);
+              for (const row of daten) {
+                if (row.length === 1 && row[0] === "") continue;
+                expect(row[i] === "" || muster.test(row[i]!), `${pfad}: ${name} = ${row[i]}`).toBe(true);
+                geprueft++;
+              }
+            }
+          }
+        }
+      }
+      // Rechnungen, Belege, Journal, Umsätze und Zuordnungen haben im Test Zeilen
+      expect(geprueft).toBeGreaterThan(30);
+    });
+
+    it("das Kassenbuch ist beschrieben: Beträge als Numeric, Datum als Date, Nummer und Text als AlphaNumeric (#546)", () => {
+      const pfad = "kasse/kassenbuch.csv";
+      const [kopf, ...daten] = zeilen(files[pfad]!);
+      // Anfangsbestand, Einlage und Entnahme
+      expect(daten.filter((r) => r.length > 1).length).toBe(3);
+      const xml = text(files["index.xml"]);
+      const teil = xml.slice(xml.indexOf(`<URL>${pfad}</URL>`), xml.indexOf("</Table>", xml.indexOf(`<URL>${pfad}</URL>`)));
+      const art = (spalte: string) => {
+        const von = teil.indexOf(`<Name>${spalte}</Name>`);
+        expect(von, spalte).toBeGreaterThanOrEqual(0);
+        // Die index.xml ist eingerückt; verglichen wird ohne Leerraum
+        return teil.slice(von, teil.indexOf("</VariableColumn>", von)).replace(/\s+/g, "");
+      };
+      for (const spalte of ["Einnahme", "Ausgabe", "Bestand"]) expect(art(spalte), spalte).toContain("<Numeric><Accuracy>2</Accuracy></Numeric>");
+      expect(art("Datum")).toContain("<Date><Format>YYYY-MM-DD</Format></Date>");
+      expect(art("Nr.")).toContain("<AlphaNumeric/>");
+      expect(kopf).toContain("Einnahme");
+    });
+
+    it("steht in der LIESMICH und in den Prüfsummen", () => {
+      expect(text(files["LIESMICH.txt"])).toContain("index.xml");
+      expect(text(files["pruefsummen.sha256"])).toMatch(/^[0-9a-f]{64} {2}index\.xml$/m);
+    });
   });
 
   it("Prüfsummen passen zu jeder Datei", () => {
@@ -288,7 +429,7 @@ describe.skipIf(!testDatabaseUrl)("Jahresarchiv (Postgres)", () => {
       for (let i = 0; i <= 0xffff; i++) yield { path: `${i}.txt`, content: new Uint8Array(0), compress: false };
     }
     const run = async () => {
-      for await (const chunk of exporter.zipArchive(many(), new Date())) void chunk;
+      for await (const chunk of zipArchive(many(), new Date())) void chunk;
     };
     await expect(run()).rejects.toThrow(/65\.535 Dateien/);
   });

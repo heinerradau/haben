@@ -1,23 +1,23 @@
 import type { z } from "zod";
-import { MAX_DOCUMENT_SIZE } from "../belege/index.ts";
 import type { TokenScope } from "../mcp/index.ts";
+import { articleQuerySchema, createArticleHandler, getArticleHandler, listArticlesHandler, updateArticleHandler } from "./articles.ts";
+import { BANK_IMPORT_DESCRIPTION, createBankImportHandler, listBankSourcesHandler } from "./bankimporte.ts";
 import { createContactHandler, getContactHandler, listContactsHandler, updateContactHandler } from "./contacts.ts";
-import type { Handler } from "./http.ts";
 import { BANK_ROUTES } from "./bank.ts";
 import { GESCHAEFT_ROUTES } from "./geschaeft.ts";
-import {
-  bookDocumentHandler,
-  cancelDocumentHandler,
-  createDocumentHandler,
-  getDocumentFileHandler,
-  getDocumentHandler,
-  listDocumentsHandler,
-  patchDocumentHandler,
-  reenterDocumentHandler,
-  supplyExtractionHandler,
-} from "./documents.ts";
+import { BELEG_BEARBEITUNG_ROUTES } from "./beleg-routes.ts";
+import { createDocumentHandler, getDocumentHandler, listDocumentsHandler } from "./documents.ts";
+import { UPLOAD_LIMIT, type Handler } from "./http.ts";
 import { createInvoiceHandler, deleteInvoiceHandler, getInvoiceHandler, listInvoicesHandler, updateInvoiceHandler } from "./invoices.ts";
-import { contactQuerySchema, documentQuerySchema, invoiceQuerySchema } from "./schemas.ts";
+import { INVOICE_ATTACHMENT_ROUTES } from "./invoice-attachments.ts";
+import { INVOICE_FINALIZE_ROUTES } from "./invoice-finalize.ts";
+import { createServiceEntryHandler, deleteServiceEntryHandler, getServiceEntryHandler, listServiceEntriesHandler } from "./leistungen.ts";
+import { serviceEntryQuerySchema } from "./leistungen-schemas.ts";
+import { createQuoteHandler, deleteQuoteHandler, getQuoteHandler, listQuotesHandler, updateQuoteHandler } from "./quotes.ts";
+import { quoteQuerySchema } from "./quotes-schemas.ts";
+import { RECURRING_INVOICE_ROUTES } from "./recurring-invoices.ts";
+import { DOCUMENT_MEDIA_TYPES, documentQuerySchema } from "./belege-schemas.ts";
+import { contactQuerySchema, invoiceQuerySchema } from "./schemas.ts";
 
 /*
  * Alle Endpunkte von /api/v1 an einer Stelle: Pfad, Recht, Handler und was die OpenAPI-Beschreibung über sie sagt.
@@ -26,21 +26,31 @@ import { contactQuerySchema, documentQuerySchema, invoiceQuerySchema } from "./s
 
 export type Method = "GET" | "POST" | "PATCH" | "DELETE";
 
+/** Datei-Upload: Grenze des Bodys und was der Endpunkt annimmt; Router und OpenAPI-Beschreibung lesen dasselbe */
+export interface Multipart {
+  /** Höchstens so viele Bytes */
+  limit: number;
+  /** Felder, in denen die Datei kommen darf (eine Datei je Anfrage) */
+  fields: readonly string[];
+  /** Medientypen der Datei für die OpenAPI-Beschreibung; Haben erkennt den Typ am Inhalt */
+  mediaTypes: readonly string[];
+  /** Die Formate in Worten, etwa „PDF, Bild oder E-Rechnungs-XML“ */
+  formats: string;
+}
+
 export interface ApiRoute {
   method: Method;
-  /** Pfad unter /api/v1 in der Schreibweise von OpenAPI, Parameter als {id} (immer eine UUID) */
+  /** Pfad unter /api/v1 in der Schreibweise von OpenAPI, Parameter wie {id} oder {anhangId} (immer eine UUID) */
   path: string;
   scope: TokenScope;
   summary: string;
   description?: string;
-  tag: "Kontakte" | "Rechnungen" | "Belege" | "Bank" | "Geschäft";
+  tag: "Kontakte" | "Rechnungen" | "Angebote" | "Belege" | "Artikel" | "Leistungen" | "Bank" | "Geschäft";
   query?: z.ZodObject;
   /** Name in requestSchemas */
   requestBody?: string;
-  /** Body als multipart/form-data statt JSON, höchstens so viele Bytes */
-  multipartLimit?: number;
-  /** Bei multipart: welche Dateien der Endpunkt nimmt, für die OpenAPI-Beschreibung; ohne Angabe die eines Belegs */
-  fileTypes?: { mediaTypes: readonly string[]; label: string };
+  /** Body als multipart/form-data statt JSON */
+  multipart?: Multipart;
   /** Status → Name in responseSchemas (null: ohne Inhalt) und Beschreibung */
   responses: Record<number, { schema: string | null; description: string }>;
   /** Fehler, die nur dieser Endpunkt kennt: Status → Beschreibung */
@@ -118,6 +128,9 @@ export const API_ROUTES: ApiRoute[] = [
     },
     handler: createInvoiceHandler,
   },
+  ...RECURRING_INVOICE_ROUTES,
+  ...INVOICE_FINALIZE_ROUTES,
+  ...INVOICE_ATTACHMENT_ROUTES,
   {
     method: "GET",
     path: "/rechnungen/{id}",
@@ -153,12 +166,79 @@ export const API_ROUTES: ApiRoute[] = [
   },
   {
     method: "GET",
+    path: "/angebote",
+    scope: "angebote:lesen",
+    tag: "Angebote",
+    summary: "Angebote auflisten",
+    description: "Entwürfe zuerst, dann nach Nummer absteigend. Mit number das Angebot zu einer Nummer finden, etwa um sie an einem Auftrag zu prüfen.",
+    query: quoteQuerySchema,
+    responses: { 200: { schema: "QuoteList", description: "Eine Seite Angebote" } },
+    handler: listQuotesHandler,
+  },
+  {
+    method: "POST",
+    path: "/angebote",
+    scope: "angebote:entwuerfe",
+    tag: "Angebote",
+    summary: "Angebotsentwurf anlegen",
+    description:
+      "Legt einen Entwurf an; festgeschrieben und versendet wird in Haben. Nicht angegebene Felder nehmen die Vorgaben eines neuen Angebots in Haben: " +
+      "Gültigkeit ab dem Angebotsdatum, Kopf- und Fußtext aus den Standard-Textbausteinen, Steuer aus den Firmendaten, die Sprache die des Kontakts; " +
+      "dazu die Standardanhänge. Mit externalSource und externalId liefert eine Wiederholung das vorhandene Angebot.",
+    requestBody: "QuoteDraftCreate",
+    responses: {
+      200: { schema: "Quote", description: "Angebot zur externen Referenz vorhanden; Location zeigt auf das Angebot" },
+      201: { schema: "Quote", description: "Entwurf angelegt; Location zeigt auf ihn" },
+    },
+    errors: { 422: "Den Kontakt gibt es nicht, oder er ist kein Kunde" },
+    handler: createQuoteHandler,
+  },
+  {
+    method: "GET",
+    path: "/angebote/{id}",
+    scope: "angebote:lesen",
+    tag: "Angebote",
+    summary: "Angebot lesen",
+    description: "Entwürfe und festgeschriebene Angebote, mit Positionen, der Antwort des Kunden und der Rechnung, die daraus entstanden ist.",
+    responses: { 200: { schema: "Quote", description: "Das Angebot" } },
+    handler: getQuoteHandler,
+  },
+  {
+    method: "PATCH",
+    path: "/angebote/{id}",
+    scope: "angebote:entwuerfe",
+    tag: "Angebote",
+    summary: "Angebotsentwurf ändern",
+    description:
+      "Nur solange Entwurf. Nur die genannten Felder ändern sich; lines ersetzt alle Positionen samt ihren Rabatten. Gesamtrabatt und Zahlungsplan " +
+      "aus Haben bleiben; wechselt der Kunde, entfällt der Ansprechpartner.",
+    requestBody: "QuoteDraftPatch",
+    responses: { 200: { schema: "Quote", description: "Der geänderte Entwurf" } },
+    errors: {
+      409: "Das Angebot ist festgeschrieben, oder Gesamtrabatt bzw. Zahlungsplan aus Haben passen nicht zu den neuen Positionen",
+      422: "Den Kontakt gibt es nicht, oder er ist kein Kunde",
+    },
+    handler: updateQuoteHandler,
+  },
+  {
+    method: "DELETE",
+    path: "/angebote/{id}",
+    scope: "angebote:entwuerfe",
+    tag: "Angebote",
+    summary: "Angebotsentwurf löschen",
+    description: "Nur solange Entwurf, mit seinen Anhängen.",
+    responses: { 204: { schema: null, description: "Gelöscht" } },
+    errors: { 409: "Das Angebot ist festgeschrieben" },
+    handler: deleteQuoteHandler,
+  },
+  {
+    method: "GET",
     path: "/belege",
     scope: "belege:lesen",
     tag: "Belege",
     summary: "Belege auflisten",
     description:
-      "Zu prüfende Belege zuerst, dann nach Belegdatum absteigend. Mit externalSource und externalId sehen, ob ein Dokument schon da und gebucht ist.",
+      "Zuletzt hochgeladene Belege zuerst, wie die Liste in Haben ohne gewählte Spalte. Mit externalSource und externalId sehen, ob ein Dokument schon da und gebucht ist.",
     query: documentQuerySchema,
     responses: { 200: { schema: "DocumentList", description: "Eine Seite Belege" } },
     handler: listDocumentsHandler,
@@ -175,8 +255,7 @@ export const API_ROUTES: ApiRoute[] = [
       "Referenz schon, kommt der vorhandene Beleg unverändert mit 200 zurück. Dieselbe Datei ohne Referenz liefert ebenfalls den vorhandenen Beleg; " +
       "liegt sie mit einer anderen oder ohne Referenz schon vor, antwortet die API mit 409 und existingId.",
     requestBody: "DocumentUpload",
-    // Platz für die Felder und Grenzen des Formulars neben der größten Datei
-    multipartLimit: MAX_DOCUMENT_SIZE + 1024 * 1024,
+    multipart: { limit: UPLOAD_LIMIT, fields: ["datei", "file"], mediaTypes: DOCUMENT_MEDIA_TYPES, formats: "PDF, Bild oder E-Rechnungs-XML" },
     responses: {
       201: { schema: "Document", description: "Beleg angelegt; Location zeigt auf ihn" },
       200: { schema: "Document", description: "Diese Referenz oder ohne Referenz diese Datei gibt es schon; der Beleg bleibt unverändert" },
@@ -194,87 +273,127 @@ export const API_ROUTES: ApiRoute[] = [
     responses: { 200: { schema: "Document", description: "Der Beleg" } },
     handler: getDocumentHandler,
   },
+  ...BELEG_BEARBEITUNG_ROUTES,
+  ...BANK_ROUTES,
+  ...GESCHAEFT_ROUTES,
   {
     method: "GET",
-    path: "/belege/{id}/datei",
-    scope: "belege:lesen",
-    tag: "Belege",
-    summary: "Belegdatei abrufen",
-    description:
-      "Liefert die abgelegte Datei unverändert (PDF, Bild oder E-Rechnungs-XML) mit ihrem Content-Type, nicht als JSON. Damit liest ein Werkzeug " +
-      "oder KI-Assistent auch Belege, die über die Oberfläche, das Handy oder das Postfach hereinkamen, und liefert die Werte danach mit " +
-      "POST /belege/{id}/auslesung.",
-    responses: { 200: { schema: null, description: "Die Datei; Content-Type nennt das Format, Content-Disposition einen Dateinamen" } },
-    handler: getDocumentFileHandler,
+    path: "/artikel",
+    scope: "artikel:lesen",
+    tag: "Artikel",
+    summary: "Katalogartikel auflisten",
+    description: "Nach Artikelnummer und Bezeichnung sortiert. Standardmäßig sind nur aktive Artikel enthalten.",
+    query: articleQuerySchema,
+    responses: { 200: { schema: "ArticleList", description: "Eine Seite Artikel" } },
+    handler: listArticlesHandler,
   },
   {
     method: "POST",
-    path: "/belege/{id}/auslesung",
-    scope: "belege:auslesen",
-    tag: "Belege",
-    summary: "Ausgelesene Werte liefern",
-    description:
-      "Für Werkzeuge und KI-Assistenten, die den Beleg selbst gelesen haben: Lieferant, Nummer, Datum, Beträge je Steuersatz und ein Vorschlag für " +
-      "die Kategorie, im selben Format wie die Antwort der KI-Auslesung. Haben prüft Beträge, Daten und Summen wie dort und schreibt Abweichungen an " +
-      "den Beleg (extractionError). Der Beleg bleibt „Zu prüfen“; gebucht wird in Haben. Erneut senden ersetzt die Werte, solange nicht gebucht ist. " +
-      "422, wenn der Beleg gebucht, eine E-Rechnung oder gerade in der Auslesung ist.",
-    requestBody: "DocumentExtraction",
-    responses: { 200: { schema: "Document", description: "Der Beleg mit den übernommenen Werten" } },
-    handler: supplyExtractionHandler,
+    path: "/artikel",
+    scope: "artikel:schreiben",
+    tag: "Artikel",
+    summary: "Katalogartikel anlegen",
+    description: "Jeder erfolgreiche Aufruf legt einen Artikel an. Der Einzelpreis enthält bei priceIncludesTax = true die Umsatzsteuer.",
+    requestBody: "ArticleCreate",
+    responses: { 201: { schema: "Article", description: "Angelegt. Location zeigt auf den Artikel." } },
+    errors: { 422: "Die Einheit ist in Haben nicht bekannt" },
+    handler: createArticleHandler,
   },
   {
-    method: "POST",
-    path: "/belege/{id}/buchung",
-    scope: "belege:buchen",
-    tag: "Belege",
-    summary: "Beleg buchen",
-    description:
-      "Bucht einen fertig geprüften Beleg wie der Knopf „Bestätigen und buchen“ in Haben und schreibt ihn fest; danach lässt er sich nur noch " +
-      "stornieren. Das Recht belege:buchen ist nie vorbelegt: Wer es einem Werkzeug gibt, überträgt ihm die Prüfung des Belegs. Vorher mit " +
-      "GET /belege/{id} die `issues` lesen; sind welche offen, ist der Beleg schon gebucht oder das Jahr abgeschlossen, antwortet die API mit 422.",
-    responses: { 200: { schema: "Document", description: "Der gebuchte Beleg" } },
-    handler: bookDocumentHandler,
+    method: "GET",
+    path: "/artikel/{id}",
+    scope: "artikel:lesen",
+    tag: "Artikel",
+    summary: "Katalogartikel lesen",
+    responses: { 200: { schema: "Article", description: "Der Artikel" } },
+    handler: getArticleHandler,
   },
   {
     method: "PATCH",
-    path: "/belege/{id}",
-    scope: "belege:aendern",
-    tag: "Belege",
-    summary: "Beleg ändern",
-    description:
-      "Ändert die genannten Felder eines Belegs, der noch „Zu prüfen“ ist, etwa Kategorie, Zahlungsweg, Beträge oder die Steuerbehandlung nach " +
-      "§ 13b (reverseCharge); alles andere bleibt. Gespeichert wird wie in Haben: Bei Fremdwährung rechnet Haben mit dem Kurs in Euro um, bei " +
-      "reverseCharge die Steuer aus dem Netto. 422, wenn der Beleg gebucht oder auf mehrere Kategorien aufgeteilt ist oder ein Anlagegut werden soll.",
-    requestBody: "DocumentPatch",
-    responses: { 200: { schema: "Document", description: "Der geänderte Beleg" } },
-    handler: patchDocumentHandler,
+    path: "/artikel/{id}",
+    scope: "artikel:schreiben",
+    tag: "Artikel",
+    summary: "Katalogartikel ändern",
+    description: "Nur die genannten Felder ändern sich. Ein leeres Objekt gibt den Artikel zurück.",
+    requestBody: "ArticlePatch",
+    responses: { 200: { schema: "Article", description: "Der Artikel nach der Änderung" } },
+    errors: { 422: "Die Einheit ist in Haben nicht bekannt" },
+    handler: updateArticleHandler,
+  },
+  {
+    method: "GET",
+    path: "/leistungen",
+    scope: "leistungen:lesen",
+    tag: "Leistungen",
+    summary: "Leistungseinträge auflisten",
+    description: "Die neuesten Arbeitstage zuerst; mit contactId, from und to eingrenzen.",
+    query: serviceEntryQuerySchema,
+    responses: { 200: { schema: "ServiceEntryList", description: "Eine Seite Einträge" } },
+    handler: listServiceEntriesHandler,
   },
   {
     method: "POST",
-    path: "/belege/{id}/storno",
-    scope: "belege:buchen",
-    tag: "Belege",
-    summary: "Beleg stornieren",
+    path: "/leistungen",
+    scope: "leistungen:schreiben",
+    tag: "Leistungen",
+    summary: "Leistungseintrag anlegen",
     description:
-      "Storniert einen gebuchten Beleg wie „Stornieren“ in Haben: eine Gegenbuchung, der Beleg selbst bleibt gesperrt stehen, nichts wird gelöscht. " +
-      "Der Grund steht danach am Storno. 422, wenn der Beleg nicht gebucht, schon storniert, einer Zahlung zugeordnet, ein Anlagegut oder aus dem " +
-      "Umzug übernommen ist. Zum Korrigieren danach POST /belege/{id}/neuerfassung.",
-    requestBody: "DocumentCancel",
-    responses: { 200: { schema: "Document", description: "Der stornierte Beleg; cancelledOn nennt den Tag der Gegenbuchung" } },
-    handler: cancelDocumentHandler,
+      "Legt einen Zeiteintrag für einen Kunden an. Der Stundensatz kommt vom Kunden, wenn der Aufruf keinen mitbringt, und bleibt als Kopie am Eintrag. " +
+      "Mit source und externalId (z. B. kimai und die Nummer der Zeile) idempotent: Gibt es die Kennung schon, wird der Eintrag aktualisiert und mit 200 zurückgegeben, statt zu verdoppeln.",
+    requestBody: "ServiceEntryCreate",
+    responses: {
+      201: { schema: "ServiceEntry", description: "Angelegt; Location zeigt auf den Eintrag" },
+      200: { schema: "ServiceEntry", description: "Diese Kennung gab es schon; der Eintrag ist aktualisiert" },
+    },
+    errors: { 422: "Den Kontakt gibt es nicht, er ist kein Kunde oder er ist archiviert" },
+    handler: createServiceEntryHandler,
+  },
+  {
+    method: "GET",
+    path: "/leistungen/{id}",
+    scope: "leistungen:lesen",
+    tag: "Leistungen",
+    summary: "Leistungseintrag lesen",
+    responses: { 200: { schema: "ServiceEntry", description: "Der Eintrag" } },
+    handler: getServiceEntryHandler,
+  },
+  {
+    method: "DELETE",
+    path: "/leistungen/{id}",
+    scope: "leistungen:schreiben",
+    tag: "Leistungen",
+    summary: "Leistungseintrag löschen",
+    responses: { 204: { schema: null, description: "Gelöscht" } },
+    handler: deleteServiceEntryHandler,
+  },
+  {
+    method: "GET",
+    path: "/bankquellen",
+    scope: "bank:importieren",
+    tag: "Bank",
+    summary: "Freigegebene Quellen auflisten",
+    description: "Die am Konto freigegebenen externen Quellen mit Stichtag, Abrufstand und offenen Konflikten; daraus plant ein Dienst sein nächstes Fenster.",
+    responses: { 200: { schema: "BankSourceList", description: "Alle freigegebenen Quellen" } },
+    handler: listBankSourcesHandler,
   },
   {
     method: "POST",
-    path: "/belege/{id}/neuerfassung",
-    scope: "belege:anlegen",
-    tag: "Belege",
-    summary: "Stornierten Beleg neu erfassen",
-    description:
-      "Legt zu einem stornierten Beleg einen neuen Entwurf mit derselben Datei und denselben Werten an („Zu prüfen“), zum Korrigieren und erneuten " +
-      "Buchen. Gibt es den Entwurf schon, kommt er unverändert zurück. 422, wenn der Beleg nicht storniert ist.",
-    responses: { 201: { schema: "Document", description: "Der neue Entwurf; Location zeigt auf ihn" } },
-    handler: reenterDocumentHandler,
+    path: "/bankimporte",
+    scope: "bank:importieren",
+    tag: "Bank",
+    summary: "Bankumsätze liefern",
+    description: BANK_IMPORT_DESCRIPTION,
+    requestBody: "BankImport",
+    responses: {
+      201: { schema: "BankImportResult", description: "Angenommen; Umsätze angelegt" },
+      200: { schema: "BankImportResult", description: "Dieselbe Lieferung kam schon; nichts neu angelegt" },
+    },
+    errors: {
+      404: "Die Quelle (provider, externalAccountId) ist in Haben nicht freigegeben",
+      409: "Konflikt: eine schon übernommene Bewegung kommt mit anderem Betrag, Tag oder anderer Art, die Quelle hat noch einen offenen Konflikt, oder derselbe idempotencyKey kam mit anderem Inhalt. Klären in Haben unter Bank.",
+      413: "Mehr als 1.000 Bewegungen in einer Lieferung",
+      422: "Verstoß gegen den Importvertrag (Version, Feld, Fenster, Kontoart); eine Bewegung in anderer Währung oder vor dem Stichtag nimmt Haben nicht an und nennt sie in warnings",
+    },
+    handler: createBankImportHandler,
   },
-  ...BANK_ROUTES,
-  ...GESCHAEFT_ROUTES,
 ];

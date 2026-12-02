@@ -1,3 +1,4 @@
+import { DUNNING_LEVELS } from "@haben/core";
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, type FormEvent } from "react";
@@ -6,11 +7,17 @@ import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { FormattedText } from "../../../components/FormattedText.tsx";
 import { FormattedTextarea } from "../../../components/FormattedTextarea.tsx";
 import type { Notice } from "../../../lib/use-action.ts";
-import { archiveTextBlock, getTextBlocks, saveTextBlock } from "../../../server/functions/text-blocks.ts";
+import { archiveTextBlock, getTextBlocks, removeTextBlock, saveTextBlock } from "../../../server/functions/text-blocks.ts";
+import { ConfirmDialog } from "../../../components/ConfirmDialog.tsx";
 import { ContactCombobox, type ContactChoice } from "../../../components/ContactCombobox.tsx";
 import { Field } from "../../../components/Field.tsx";
+import { menueGruppe } from "../../../lib/menue-gruppe.ts";
+import { neuParam, useNeuAusAdresse } from "../../../lib/use-neu-aus-adresse.ts";
+import { z } from "zod/mini";
 
 export const Route = createFileRoute("/_app/textbausteine/")({
+  // neu=1: „Neuer Textbaustein“ aus der Schnellsuche (#1052)
+  validateSearch: z.object({ neu: neuParam }),
   loader: () => getTextBlocks(),
   head: () => ({ meta: [{ title: "Textbausteine · Haben" }] }),
   component: TextBlocksPage,
@@ -20,6 +27,17 @@ type Data = Awaited<ReturnType<typeof getTextBlocks>>;
 type Block = Data["blocks"][number];
 
 const KIND_LABEL = { kopf: "Kopftext", fuss: "Fußtext" } as const;
+/** Belegarten für „Standard für“ (#1494), die Mahnung je Stufe (#1678), wie text_blocks.standard_fuer */
+const STANDARD_LABEL = {
+  rechnung: "Rechnungen",
+  angebot: "Angebote",
+  auftragsbestaetigung: "Auftragsbestätigungen",
+  lieferschein: "Lieferscheine",
+  mahnstufe_1: `Mahnungen: ${DUNNING_LEVELS[1].label}`,
+  mahnstufe_2: `Mahnungen: ${DUNNING_LEVELS[2].label}`,
+  mahnstufe_3: `Mahnungen: ${DUNNING_LEVELS[3].label}`,
+} as const;
+const STANDARD_WERTE = Object.keys(STANDARD_LABEL) as (keyof typeof STANDARD_LABEL)[];
 
 function TextBlockForm({ block, contacts, onDone }: { block: Block | null; contacts: ContactChoice[]; onDone: (notice: Notice) => void }) {
   const router = useRouter();
@@ -44,6 +62,7 @@ function TextBlockForm({ block, contacts, onDone }: { block: Block | null; conta
             kind: value("kind") === "fuss" ? "fuss" : "kopf",
             text: value("text"),
             contactId: contactId || null,
+            standardFuer: STANDARD_WERTE.find((w) => w === value("standardFuer")) ?? null,
           },
         },
       });
@@ -86,7 +105,8 @@ function TextBlockForm({ block, contacts, onDone }: { block: Block | null; conta
           label="Text"
           hint={
             <>
-              In wiederkehrenden Rechnungen gelten auch hier Platzhalter wie {"{monat}"} oder {"{zeitraum}"}.
+              In Rechnung und Angebot gelten Platzhalter wie {"{nummer}"}, {"{betrag}"}, {"{faellig}"} oder {"{iban}"}, eingesetzt in der Vorschau und beim
+              Festschreiben (Liste im Editor unter den Positionen); in wiederkehrenden Rechnungen auch {"{monat}"} oder {"{zeitraum}"}.
             </>
           }
           style={{ gridColumn: "1 / -1" }}
@@ -98,6 +118,22 @@ function TextBlockForm({ block, contacts, onDone }: { block: Block | null; conta
             <ContactCombobox {...control} rolle="kunde" contacts={contacts} contactId={contactId} placeholder="Für alle Kunden" onChoose={setContactId} />
           )}
         </Field>
+        <Field
+          label="Standard für"
+          hint="Füllt neue Belege dieser Art vor: ein Kopftext die Einleitung, ein Fußtext den Hinweis (bei der Mahnung den Schlusstext, je Stufe eigens; beim Lieferschein nur ein Fußtext). Ein neuer Standard löst den bisherigen derselben Art ab; ein Standard gilt für alle Kunden. Platzhalter wie {nummer} setzt Haben nur in Rechnung und Angebot ein, in Mahnung und Lieferschein stehen sie wörtlich."
+          style={{ gridColumn: "1 / -1" }}
+        >
+          {(control) => (
+            <select {...control} name="standardFuer" defaultValue={block?.standardFuer ?? ""}>
+              <option value="">Kein Standard</option>
+              {STANDARD_WERTE.map((w) => (
+                <option key={w} value={w}>
+                  {STANDARD_LABEL[w]}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
       </div>
       {error && (
         <div className="banner banner-danger" role="alert">
@@ -105,11 +141,11 @@ function TextBlockForm({ block, contacts, onDone }: { block: Block | null; conta
         </div>
       )}
       <div className="actions">
-        <button type="submit" className="btn btn-primary" disabled={busy}>
-          {block ? "Speichern" : "Anlegen"}
-        </button>
         <button type="button" className="btn" onClick={() => onDone(null)}>
           Abbrechen
+        </button>
+        <button type="submit" className="btn btn-primary" disabled={busy}>
+          {block ? "Speichern" : "Anlegen"}
         </button>
       </div>
     </form>
@@ -120,10 +156,12 @@ function TextBlocksPage() {
   const { blocks, contacts } = Route.useLoaderData();
   const router = useRouter();
   const archive = useServerFn(archiveTextBlock);
+  const remove = useServerFn(removeTextBlock);
   const [editing, setEditing] = useState<Block | null>(null);
   const [creating, setCreating] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [deleting, setDeleting] = useState<Block | null>(null);
   const active = blocks.filter((b) => !b.archivedAt);
   const archived = blocks.filter((b) => b.archivedAt);
   const shown = showArchived ? archived : active;
@@ -139,34 +177,44 @@ function TextBlocksPage() {
     }
   }
 
+  async function deleteBlock(block: Block) {
+    try {
+      await remove({ data: { id: block.id } });
+      // Ein offenes Formular dieses Bausteins speicherte sonst ins Leere
+      if (editing?.id === block.id) setEditing(null);
+      await router.invalidate();
+      setNotice({ tone: "ok", text: "Textbaustein gelöscht." });
+    } catch (e) {
+      setNotice({ tone: "danger", text: errorMessage(e) });
+    }
+  }
+
   const formOpen = creating || editing !== null;
+  const neu = () => {
+    setEditing(null);
+    setCreating(true);
+    setNotice(null);
+  };
+  useNeuAusAdresse(neu, formOpen);
+  const newButton = (
+    <button type="button" className="btn btn-primary" onClick={neu}>
+      Neuer Textbaustein
+    </button>
+  );
 
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Verkauf</div>
+          <div className="eyebrow">{menueGruppe("/textbausteine")}</div>
           <h1>Textbausteine</h1>
         </div>
-        {!formOpen && (
-          <div className="actions">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                setEditing(null);
-                setCreating(true);
-                setNotice(null);
-              }}
-            >
-              Neuer Textbaustein
-            </button>
-          </div>
-        )}
+        {!formOpen && <div className="actions">{newButton}</div>}
       </div>
       <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
         Kopf- und Fußtexte legst du einmal an und fügst sie in Rechnung, Angebot oder wiederkehrender Rechnung mit „Textbaustein einfügen“ ein. Eingefügt wird
-        eine Kopie: Sie lässt sich im Beleg noch anpassen, und spätere Änderungen am Baustein ändern keine geschriebene Rechnung.
+        eine Kopie: Sie lässt sich im Beleg noch anpassen, und spätere Änderungen am Baustein ändern keine geschriebene Rechnung. Als „Standard für“ eine
+        Belegart füllt ein Baustein neue Belege dieser Art von selbst vor.
       </p>
       <div className="stack" style={{ gap: 16 }}>
         {formOpen && (
@@ -192,46 +240,101 @@ function TextBlocksPage() {
             </button>
           </div>
           {shown.length === 0 ? (
-            <p className="muted" style={{ margin: 0 }}>
-              {showArchived ? "Keine archivierten Textbausteine." : "Noch keine Textbausteine. Lege den ersten mit „Neuer Textbaustein“ an."}
-            </p>
+            <>
+              <p className="muted" style={{ margin: 0 }}>
+                {showArchived ? "Keine archivierten Textbausteine." : "Hier stehen deine Kopf- und Fußtexte für Rechnungen und andere Belege."}
+              </p>
+              {!showArchived && !formOpen && <div style={{ alignSelf: "flex-start" }}>{newButton}</div>}
+            </>
           ) : (
             <div className="table">
               {shown.map((b) => (
-                <div key={b.id} className="table-row" style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 500 }}>{b.name}</div>
-                    <div className="small muted">
-                      {KIND_LABEL[b.kind]} · {contactName(b.contactId)}
-                    </div>
-                    <div className="small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
-                      <FormattedText text={b.text} />
-                    </div>
-                  </div>
-                  <div className="actions" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-                    {!b.archivedAt && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setCreating(false);
-                          setEditing(b);
-                        }}
-                        aria-label={`${b.name} bearbeiten`}
-                      >
-                        Bearbeiten
-                      </button>
-                    )}
-                    <button type="button" className="btn btn-sm" onClick={() => void toggleArchive(b)}>
-                      {b.archivedAt ? "Wiederherstellen" : "Archivieren"}
-                    </button>
-                  </div>
-                </div>
+                <TextBlockRow
+                  key={b.id}
+                  block={b}
+                  contactName={contactName(b.contactId)}
+                  onEdit={() => {
+                    setCreating(false);
+                    setEditing(b);
+                  }}
+                  onArchive={() => void toggleArchive(b)}
+                  onDelete={() => setDeleting(b)}
+                />
               ))}
             </div>
           )}
         </section>
       </div>
+      <TextBlockLoeschen block={deleting} loeschen={(b) => void deleteBlock(b)} schliessen={() => setDeleting(null)} />
     </>
+  );
+}
+
+/** Eine Zeile der Liste: Bezeichnung, Art, Kunde, Standard und Text, rechts Bearbeiten, Archivieren bzw. Wiederherstellen und Löschen */
+function TextBlockRow({
+  block: b,
+  contactName,
+  onEdit,
+  onArchive,
+  onDelete,
+}: {
+  block: Block;
+  contactName: string;
+  onEdit: () => void;
+  onArchive: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    // Am Handy reicht die Breite nicht für Text und drei Knöpfe: Die Knöpfe brechen dann unter den Text um
+    <div className="table-row" style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-start" }}>
+      <div style={{ minWidth: 0, flex: "1 1 16rem" }}>
+        <div style={{ fontWeight: 500 }}>{b.name}</div>
+        <div className="small muted">
+          {KIND_LABEL[b.kind]} · {contactName}
+          {b.standardFuer && <strong> · Standard für {STANDARD_LABEL[b.standardFuer]}</strong>}
+        </div>
+        <div className="small" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 4 }}>
+          <FormattedText text={b.text} />
+        </div>
+      </div>
+      <div className="actions" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
+        {!b.archivedAt && (
+          <button type="button" className="btn btn-sm" onClick={onEdit} aria-label={`${b.name} bearbeiten`}>
+            Bearbeiten
+          </button>
+        )}
+        <button type="button" className="btn btn-sm" onClick={onArchive} aria-label={`${b.name} ${b.archivedAt ? "wiederherstellen" : "archivieren"}`}>
+          {b.archivedAt ? "Wiederherstellen" : "Archivieren"}
+        </button>
+        <button type="button" className="btn btn-sm btn-danger" onClick={onDelete} aria-label={`${b.name} löschen`}>
+          Löschen
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Rückfrage vor dem Löschen (#1896): Belege behalten ihre Kopie, ein Standard füllt nichts mehr vor. Nur bei einem aktiven
+ * Baustein der Rat, ihn stattdessen zu archivieren; ein archivierter steht schon nicht mehr zur Auswahl und ist kein Standard.
+ */
+function TextBlockLoeschen({ block, loeschen, schliessen }: { block: Block | null; loeschen: (block: Block) => void; schliessen: () => void }) {
+  const aktiv = block !== null && !block.archivedAt;
+  return (
+    <ConfirmDialog
+      open={block !== null}
+      title={`Textbaustein „${block?.name ?? ""}“ löschen?`}
+      confirmLabel="Löschen"
+      danger
+      onConfirm={() => block && loeschen(block)}
+      onClose={schliessen}
+    >
+      <p>
+        {aktiv ? "Der Baustein steht danach nicht mehr zur Auswahl und lässt sich" : "Der Baustein lässt sich danach"} nicht wiederherstellen; Belege, in die du
+        ihn eingefügt hast, behalten ihren Text.
+        {block?.standardFuer && ` Als Standard für ${STANDARD_LABEL[block.standardFuer]} füllt er neue Belege nicht mehr vor.`}
+        {aktiv && " Willst du ihn nur aus der Auswahl nehmen, archiviere ihn stattdessen."} Das Löschen steht im Änderungsprotokoll.
+      </p>
+    </ConfirmDialog>
   );
 }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { auditNachtragen, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 
 describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde (Postgres)", () => {
   let sql: postgres.Sql;
@@ -28,7 +28,10 @@ describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde
   beforeEach(async () => {
     await sql.begin(async (tx) => {
       await tx`set local session_replication_role = replica`;
-      await tx`truncate seals, company, contacts, invoices, cash_entries, journal_entries, external_imports, lexoffice_imports cascade`;
+      await tx`truncate seals, audit_log, audit_chain, company, contacts, invoices, cash_entries, journal_entries, external_imports, lexoffice_imports cascade`;
+      await tx`insert into audit_chain (id, seq, hash) values (1, 0, haben_audit_genesis())`;
+      await tx`set local session_replication_role = origin`;
+      await auditNachtragen(tx);
     });
     await sql`insert into company (id,name,kleinunternehmer,rechtsform,kontenrahmen,bundesland)
       values (1,'Erfundener Exportbetrieb',false,'einzelunternehmen','SKR03','NI')`;
@@ -61,6 +64,8 @@ describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde
     { taxType: "thirdPartyCountryService", treatment: "drittland", kz: "kz45" },
     { taxType: "intraCommunitySupply", treatment: "ig_lieferung", kz: null },
     { taxType: "externalService13b", treatment: "reverse_charge", kz: null },
+    // § 13b im Inland (#1934): bei Ist wie Drittland abgelehnt, siehe unten
+    { taxType: "constructionService13b", treatment: "bauleistung_13b", kz: null },
   ] as const;
   for (const { taxType, treatment, kz } of cases)
     for (const chart of ["SKR03", "SKR04"] as const)
@@ -72,10 +77,11 @@ describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde
             { version: 2, source: "erfundener-originalexport", kontenrahmen: chart, entries: [invoice({ taxType })] },
             async () => pdf,
           );
-          if (treatment === "drittland" && tax === "ist") {
-            // Kz 45 meldet Haben auch bei Ist mit der Rechnung, das Quellprogramm bei Ist mit der Zahlung: Eine am Stichtag
-            // offene Drittlandsleistung stünde nach der Übernahme in keiner Voranmeldung. Sie wird deshalb nicht übernommen.
-            await expect(archive.takeOverLegacyItem("review-user", imported.items[0]!.id, "2025-12-31")).rejects.toThrow(/Drittland bei Ist/);
+          if ((treatment === "drittland" || treatment === "bauleistung_13b") && tax === "ist") {
+            // Kz 45 meldet Haben auch bei Ist mit der Rechnung; ob das Quellprogramm ebenso oder mit der Zahlung gemeldet hat,
+            // ist nicht belegt (#1402). Im zweiten Fall stünde eine am Stichtag offene Drittlandsleistung in keiner
+            // Voranmeldung. Sie wird deshalb nicht übernommen.
+            await expect(archive.takeOverLegacyItem("review-user", imported.items[0]!.id, "2025-12-31")).rejects.toThrow(/bei Ist-Versteuerung/);
             expect(await sql`select id from invoices`, "Eine abgelehnte Übernahme legt keine Rechnung an").toHaveLength(0);
             expect(await sql`select id from journal_entries where source_type = 'eroeffnung'`).toHaveLength(0);
             return;
@@ -91,7 +97,7 @@ describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde
           }
         });
 
-  for (const taxType of ["constructionService13b", "photovoltaicEquipment"])
+  for (const taxType of ["photovoltaicEquipment"])
     it(`übernimmt eine Rechnung mit der Steuerart ${taxType} ohne native Behandlung nicht als reguläre Forderung`, async () => {
       const imported = await imports.runExternalImport(
         "review-user",
@@ -103,6 +109,17 @@ describe.skipIf(!testDatabaseUrl)("Belegimport: fünfte unabhängige Reviewrunde
       await expect(archive.takeOverLegacyItem("review-user", imported.items[0]!.id, "2025-12-31")).rejects.toThrow(/keine eigene Behandlung/);
       expect(await sql`select id from invoices`).toHaveLength(0);
     });
+
+  it("lehnt die Steuerart oss ab: sie gibt es nur aus dem Abruf von sevDesk (Regel 18 bis 20)", async () => {
+    await expect(
+      imports.runExternalImport(
+        "review-user",
+        { version: 2, source: "erfundener-originalexport", kontenrahmen: "SKR03", entries: [invoice({ taxType: "oss" })] },
+        async () => pdf,
+      ),
+    ).rejects.toThrow(/taxType/);
+    expect(await sql`select id from external_imports`).toHaveLength(0);
+  });
 
   it("bietet eine stornierte (voided) Originalrechnung nicht als offenen Posten zur Übernahme an", async () => {
     const imported = await imports.runExternalImport(

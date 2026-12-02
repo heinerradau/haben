@@ -41,23 +41,25 @@ const heute = today();
 const heuteDkb = `${heute.slice(8, 10)}.${heute.slice(5, 7)}.${heute.slice(2, 4)}`;
 
 describe.skipIf(!testDatabaseUrl)("Direkt buchen mit Kategorie und Steuersatz (Postgres)", () => {
-  let bank: typeof import("./bank.ts");
+  let bank: typeof import("./index.ts");
   let reports: typeof import("../auswertungen/reports.ts");
   let abgleich: typeof import("../auswertungen/abgleich.ts");
   let datev: typeof import("../auswertungen/datev-export.ts");
   let annual: typeof import("../jahreserklaerung/annual.ts");
   let figures: typeof import("../umsatzsteuer/vat-figures.ts");
+  let konten: typeof import("../eigene-konten/index.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    bank = await import("./bank.ts");
+    bank = await import("./index.ts");
     reports = await import("../auswertungen/reports.ts");
     abgleich = await import("../auswertungen/abgleich.ts");
     datev = await import("../auswertungen/datev-export.ts");
     annual = await import("../jahreserklaerung/annual.ts");
     figures = await import("../umsatzsteuer/vat-figures.ts");
+    konten = await import("../eigene-konten/index.ts");
   }, 30_000);
 
   afterAll(async () => {
@@ -166,8 +168,9 @@ describe.skipIf(!testDatabaseUrl)("Direkt buchen mit Kategorie und Steuersatz (P
     await keineAbweichung(2026, 12);
     expect((await reports.euerForYear(2026)).einnahmen.find((l) => l.key === "einnahmenSteuerpflichtig")?.amount).toBe(80_00);
 
+    // Aufgehoben im November, festes Datum statt heute: Ab Dezember fiele die Gegenzeile sonst in einen anderen Monat
     const [first] = await sql`select id from allocations where amount = 10700`;
-    await bank.reverseAllocation(actor, first!.id);
+    await bank.reverseAllocation(actor, first!.id, "2026-11-30");
     expect(await salden()).toEqual({ "1800": -21_40, "3801": 1_40, "4300": 20_00 });
     const [reversal] = await sql`select category, tax_rate, amount from allocations where reverses_id = ${first!.id}`;
     expect(reversal).toMatchObject({ category: "erloese", tax_rate: 700, amount: -107_00 });
@@ -242,7 +245,7 @@ describe.skipIf(!testDatabaseUrl)("Direkt buchen mit Kategorie und Steuersatz (P
       bank.allocate(actor, { kind: "kategorie", transactionId, amount: 50_00, kategorie: { kategorie: "erloese", steuersatz: 1900 } }),
     ).rejects.toThrow(/Kleinunternehmer/);
     await bank.allocate(actor, { kind: "kategorie", transactionId, amount: 50_00, kategorie: { kategorie: "erloese", steuersatz: 0 } });
-    expect(await salden()).toEqual({ "1200": 50_00, "8195": -50_00 });
+    expect(await salden()).toEqual({ "1200": 50_00, "8192": -50_00 });
     const euer = await reports.euerForYear(Number(heute.slice(0, 4)));
     expect(euer.einnahmen.find((l) => l.key === "einnahmenKleinunternehmer")?.amount).toBe(50_00);
     expect(euer.einnahmen.find((l) => l.key === "vereinnahmteUst")?.amount).toBe(0);
@@ -256,6 +259,89 @@ describe.skipIf(!testDatabaseUrl)("Direkt buchen mit Kategorie und Steuersatz (P
     ).rejects.toThrow(/über eine Rechnung/);
   });
 
+  it.each([
+    ["SKR03", "ist", { bank: "1200", konto: "2742" }],
+    ["SKR04", "soll", { bank: "1800", konto: "4970" }],
+  ] as const)("%s, %s: nicht steuerbare Einnahme (#1131) ohne Kennzahl, Rückforderung mindert, Aufheben stellt zurück", async (kr, versteuerung, konten) => {
+    await firma(kr, versteuerung);
+    await bank.importStatement(
+      actor,
+      dkbCsv([
+        ["06.01.26", "Versandlager GmbH", "Erstattung verlorene Ware", "12,50"],
+        ["22.01.26", "Versandlager GmbH", "Rückforderung Erstattung", "-4,20"],
+      ]),
+      null,
+    );
+    const erstattung = await umsatz(12_50);
+    const nichtSteuerbar = { kategorie: "nichtSteuerbar", steuersatz: 0 } as const;
+    await expect(
+      bank.allocate(actor, { kind: "kategorie", transactionId: erstattung, amount: 12_50, kategorie: { kategorie: "nichtSteuerbar", steuersatz: 1900 } }),
+    ).rejects.toThrow(/keine Umsatzsteuer/);
+    await bank.allocate(actor, { kind: "kategorie", transactionId: erstattung, amount: 12_50, kategorie: nichtSteuerbar });
+    await bank.allocate(actor, { kind: "kategorie", transactionId: await umsatz(-4_20), amount: -4_20, kategorie: nichtSteuerbar });
+
+    // Bank an Schadenersatz, ohne Steuerschlüssel (UStAE 1.3 Abs. 1: kein Leistungsaustausch)
+    expect(await salden()).toEqual({ [konten.bank]: 8_30, [konten.konto]: -8_30 });
+    const codes = await sql`select l.tax_code from journal_lines l join journal_entries e on e.id = l.entry_id where e.source_type = 'allocation'`;
+    expect(codes.every((c) => c.tax_code === null)).toBe(true);
+    const [entry] = await sql`select description from journal_entries where source_type = 'allocation' order by date limit 1`;
+    expect(entry!.description).toBe("Versandlager GmbH · Nicht steuerbare Einnahme");
+    expect((await bank.transactionDetail(erstattung))?.allocations[0]?.kategorieLabel).toBe("Nicht steuerbare Einnahme");
+
+    // Voranmeldung Januar 2026: keine Kennzahl, nicht in der Liste der Umsätze, bei Ist wie bei Soll
+    const januar = await figures.computeVatFigures({ year: 2026, month: 1 });
+    expect([januar.kz81, januar.tax81, januar.kz86, januar.kz45, januar.kz48]).toEqual([0, 0, 0, 0, 0]);
+    expect(januar.revenue).toEqual([]);
+
+    // EÜR und Anlage EÜR: 8,30 € in „Umsatzsteuerfreie und nicht steuerbare Betriebseinnahmen“ (Zeile 16)
+    const euer = await reports.euerForYear(2026);
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenSteuerfrei")?.amount).toBe(8_30);
+    expect(euer.einnahmen.find((l) => l.key === "einnahmenKleinunternehmer")?.amount ?? 0).toBe(0);
+    expect((await annual.euerYear(2026)).figures.steuerfrei).toBe(8_30);
+    await keineAbweichung(2026, 1);
+
+    // DATEV: kein Automatikkonto, also ohne BU-Schlüssel
+    const stack = parseDatevBuchungsstapel((await datev.datevExport(2026)).bytes);
+    const schadenersatz = stack.bookings.filter((b) => b.account === konten.konto || b.contraAccount === konten.konto);
+    expect(schadenersatz.map((b) => b.buKey ?? "")).toEqual(["", ""]);
+
+    // Aufheben: Gegenzeile mit derselben Kategorie, das Konto geht auf die Rückforderung zurück
+    // Festes Datum im Januar statt heute: Ab 2027 fiele die Gegenzeile sonst nicht mehr in die EÜR 2026
+    const [first] = await sql`select id from allocations where amount = 1250`;
+    await bank.reverseAllocation(actor, first!.id, "2026-01-31");
+    expect(await salden()).toEqual({ [konten.bank]: -4_20, [konten.konto]: 4_20 });
+    const [reversal] = await sql`select category, tax_rate, amount from allocations where reverses_id = ${first!.id}`;
+    expect(reversal).toMatchObject({ category: "nichtSteuerbar", tax_rate: 0, amount: -12_50 });
+    expect((await reports.euerForYear(2026)).einnahmen.find((l) => l.key === "einnahmenSteuerfrei")?.amount).toBe(-4_20);
+    await keineAbweichung(2026, 1);
+  });
+
+  it("Aufteilung: Erlös mit 19 % und nicht steuerbare Einnahme in einem Eingang (#1131)", async () => {
+    await firma("SKR03", "ist");
+    await bank.importStatement(actor, dkbCsv([["12.08.26", "Versandlager GmbH", "Auszahlung mit Erstattung", "150,00"]]), null);
+    await bank.allocateSplit(actor, {
+      transactionId: await umsatz(150_00),
+      parts: [
+        { kind: "kategorie", amount: 119_00, kategorie: { kategorie: "erloese", steuersatz: 1900 } },
+        { kind: "kategorie", amount: 31_00, kategorie: { kategorie: "nichtSteuerbar", steuersatz: 0 } },
+      ],
+    });
+    expect(await salden()).toEqual({ "1200": 150_00, "1776": -19_00, "2742": -31_00, "8400": -100_00 });
+    const august = await figures.computeVatFigures({ year: 2026, month: 8 });
+    expect([august.kz81, august.tax81]).toEqual([100_00, 19_00]);
+    expect(august.revenue).toHaveLength(1);
+    await keineAbweichung(2026, 8);
+  });
+
+  it("Kleinunternehmer: nicht steuerbare Einnahme wird abgelehnt (#1131)", async () => {
+    await firma("SKR03", "ist", true);
+    await bank.importStatement(actor, dkbCsv([[heuteDkb, "Versandlager GmbH", "Erstattung verlorene Ware", "12,50"]]), null);
+    await expect(
+      bank.allocate(actor, { kind: "kategorie", transactionId: await umsatz(12_50), amount: 12_50, kategorie: { kategorie: "nichtSteuerbar", steuersatz: 0 } }),
+    ).rejects.toThrow(/Kleinunternehmer/);
+    expect(await salden()).toEqual({});
+  });
+
   it("Die Datenbank lehnt eine Zuordnung „kategorie“ ohne Kategorie ab und Kategorie an anderen Arten", async () => {
     await firma("SKR03", "ist");
     await bank.importStatement(actor, dkbCsv([["12.08.26", "Erika Beispiel", "Reparatur", "50,00"]]), null);
@@ -266,5 +352,203 @@ describe.skipIf(!testDatabaseUrl)("Direkt buchen mit Kategorie und Steuersatz (P
     await expect(
       sql`insert into allocations (transaction_id, kind, amount, category, tax_rate) values (${transactionId}, 'privat', 5000, 'erloese', 1900)`,
     ).rejects.toThrow(/allocations_kategorie/);
+  });
+  it("Eigenes Aufwandskonto (#270): die Aufwandszeile trägt dessen Nummer, die Zuordnung die ID; der Storno kopiert beides", async () => {
+    await firma("SKR03", "ist");
+    await sql`delete from own_accounts`;
+    const [konto] = await sql<{ id: string }[]>`
+      insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+      values ('SKR03', '4985', 'Werkstattbedarf', 'telefon', 'test-user') returning id`;
+    await bank.importStatement(actor, dkbCsv([["05.05.26", "Funknetz Mobil", "Ersatzteil Telefon", "-35,70"]]), null);
+    const transactionId = await umsatz(-35_70);
+    await bank.allocate(actor, {
+      kind: "kategorie",
+      transactionId,
+      amount: -35_70,
+      kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: konto!.id },
+    });
+    // Nur die Kontonummer ersetzt das eigene Konto; Betrag und fehlende Vorsteuer bleiben wie bei der Kategorie
+    expect(await salden()).toEqual({ "1200": -35_70, "4985": 35_70 });
+    const [allocation] = await sql`select id, own_account_id, category, tax_rate from allocations`;
+    expect(allocation).toMatchObject({ own_account_id: konto!.id, category: "telefon", tax_rate: 0 });
+    expect((await bank.transactionDetail(transactionId))?.allocations[0]?.kategorieLabel).toBe("4985 · Werkstattbedarf");
+
+    await bank.reverseAllocation(actor, allocation!.id, "2026-05-31");
+    const [reversal] = await sql`select own_account_id, amount from allocations where reverses_id = ${allocation!.id}`;
+    expect(reversal).toMatchObject({ own_account_id: konto!.id, amount: 35_70 });
+    expect(await salden()).toEqual({});
+  });
+
+  it.each([
+    ["SKR03", "ist", "1200", "4985", "4920"],
+    ["SKR04", "ist", "1800", "6950", "6805"],
+    ["SKR03", "soll", "1200", "4985", "4920"],
+  ] as const)(
+    "%s, %s: eigenes Aufwandskonto ersetzt nur die Nummer; EÜR und Voranmeldung bleiben bei der Kategorie",
+    async (kr, versteuerung, bankKonto, eigenes, kategorieKonto) => {
+      await firma(kr, versteuerung);
+      await sql`delete from own_accounts`;
+      const [konto] = await sql<{ id: string }[]>`
+        insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+        values (${kr}, ${eigenes}, 'Werkstattbedarf', 'telefon', 'test-user') returning id`;
+      await bank.importStatement(
+        actor,
+        dkbCsv([
+          ["05.05.26", "Funknetz Mobil", "Ersatzteil Telefon", "-35,70"],
+          ["06.05.26", "Funknetz Mobil", "Zweite Ausgabe", "-20,00"],
+        ]),
+        null,
+      );
+      await bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: await umsatz(-35_70),
+        amount: -35_70,
+        kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: konto!.id },
+      });
+      // Dieselbe Kategorie ohne eigenes Konto: Es bleibt bei ihrer Nummer
+      await bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: await umsatz(-20_00),
+        amount: -20_00,
+        kategorie: { kategorie: "telefon", steuersatz: 0 },
+      });
+      expect(await salden()).toEqual({ [bankKonto]: -55_70, [eigenes]: 35_70, [kategorieKonto]: 20_00 });
+
+      // EÜR und Voranmeldung lesen die Kategorie, nicht die Kontonummer: eine Zeile für beide Buchungen
+      const euer = await reports.euerForYear(2026);
+      expect(euer.ausgaben.find((l) => l.key === "ausgabe:telefon")?.amount).toBe(55_70);
+      expect(euer.ausgaben.find((l) => l.key === "vorsteuer")?.amount).toBe(0);
+      const mai = await figures.computeVatFigures({ year: 2026, month: 5 });
+      expect([mai.kz66, mai.kz81]).toEqual([0, 0]);
+      await keineAbweichung(2026, 5);
+    },
+  );
+
+  it("lehnt ein eigenes Konto mit Klartext ab: fremde Kategorie, archiviert, fremder Kontenrahmen, Einnahme, Aufladung", async () => {
+    await firma("SKR03", "ist");
+    await sql`delete from own_accounts`;
+    const konto = async (account: string, category: string) =>
+      (
+        await sql<{ id: string }[]>`
+          insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+          values ('SKR03', ${account}, ${`Konto ${account}`}, ${category}, 'test-user') returning id`
+      )[0]!.id;
+    const telefon = await konto("4985", "telefon");
+    const software = await konto("4980", "software");
+    const archiviert = await konto("4951", "telefon");
+    await sql`update own_accounts set archived_at = now() where id = ${archiviert}`;
+    const [fremderRahmen] = await sql<{ id: string }[]>`
+      insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+      values ('SKR04', '6950', 'Fremder Rahmen', 'telefon', 'test-user') returning id`;
+    const einnahmeKonto = await konto("4990", "erloese");
+    await bank.importStatement(
+      actor,
+      dkbCsv([
+        ["05.05.26", "Funknetz Mobil", "Ersatzteil", "-35,70"],
+        ["06.05.26", "Erika Beispiel", "Reparatur", "119,00"],
+      ]),
+      null,
+    );
+    const ausgabe = await umsatz(-35_70);
+    const einnahme = await umsatz(119_00);
+    await expect(
+      bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: ausgabe,
+        amount: -35_70,
+        kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: software },
+      }),
+    ).rejects.toThrow(/Elternkategorie/);
+    await expect(
+      bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: ausgabe,
+        amount: -35_70,
+        kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: archiviert },
+      }),
+    ).rejects.toThrow(/archiviert/);
+    await expect(
+      bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: ausgabe,
+        amount: -35_70,
+        kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: fremderRahmen!.id },
+      }),
+    ).rejects.toThrow(/anderen Kontenrahmen/);
+    await expect(
+      bank.allocate(actor, {
+        kind: "kategorie",
+        transactionId: einnahme,
+        amount: 119_00,
+        kategorie: { kategorie: "erloese", steuersatz: 1900, ownAccountId: einnahmeKonto },
+      }),
+    ).rejects.toThrow(/nur bei Ausgaben/);
+    // Die Aufladung lehnt die ID ab, bevor sie zur Angabe wird — abgelehnt, nicht still ignoriert
+    await expect(
+      bank.allocate(actor, {
+        kind: "aufladung",
+        transactionId: ausgabe,
+        amount: -35_70,
+        kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: telefon },
+      }),
+    ).rejects.toThrow(/eigenes Aufwandskonto/);
+    expect(await salden()).toEqual({});
+  });
+
+  it("eine leere Zeichenkette am eigenen Konto wird an der Grenze zu undefined und ist die gewöhnliche Kategoriebuchung", async () => {
+    await firma("SKR03", "ist");
+    await bank.importStatement(actor, dkbCsv([["05.05.26", "Funknetz Mobil", "Ersatzteil", "-35,70"]]), null);
+    const transactionId = await umsatz(-35_70);
+    // So schickt es die Oberfläche, wenn das Feld „Eigenes Konto“ leer bleibt: "" statt undefined. Ohne die
+    // Normalisierung im Schema lehnte z.uuid() jede gewöhnliche Kategoriebuchung ab
+    const eingabe = bank.allocationSchema.parse({
+      kind: "kategorie",
+      transactionId,
+      amount: -35_70,
+      kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: "" },
+    });
+    expect(eingabe).toMatchObject({ kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: undefined } });
+    await bank.allocate(actor, eingabe);
+    expect(await salden()).toEqual({ "1200": -35_70, "4920": 35_70 });
+    expect((await sql`select own_account_id from allocations`)[0]).toMatchObject({ own_account_id: null });
+  });
+
+  it("Aufteilung: ein Teil auf ein eigenes Aufwandskonto; die Aufhebung nimmt es in die Gegenzeile", async () => {
+    await firma("SKR03", "ist");
+    await sql`delete from own_accounts`;
+    const [konto] = await sql<{ id: string }[]>`
+      insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+      values ('SKR03', '4985', 'Werkstattbedarf', 'telefon', 'test-user') returning id`;
+    await bank.importStatement(actor, dkbCsv([["05.05.26", "Funknetz Mobil", "Sammelrechnung", "-50,00"]]), null);
+    await bank.allocateSplit(actor, {
+      transactionId: await umsatz(-50_00),
+      parts: [
+        { kind: "kategorie", amount: -35_70, kategorie: { kategorie: "telefon", steuersatz: 0, ownAccountId: konto!.id } },
+        { kind: "kategorie", amount: -14_30, kategorie: { kategorie: "telefon", steuersatz: 0 } },
+      ],
+    });
+    expect(await salden()).toEqual({ "1200": -50_00, "4985": 35_70, "4920": 14_30 });
+    const [teil] = await sql<{ id: string }[]>`select id from allocations where own_account_id is not null`;
+    await bank.reverseAllocation(actor, teil!.id, "2026-05-31");
+    expect(await salden()).toEqual({});
+    expect((await sql`select own_account_id from allocations where reverses_id is not null`)[0]).toMatchObject({
+      own_account_id: konto!.id,
+    });
+    await keineAbweichung(2026, 5);
+  });
+
+  it("löscht kein Konto, das nur noch an einer Zuordnung ohne Journalzeile steht", async () => {
+    await firma("SKR03", "ist");
+    await sql`delete from own_accounts`;
+    const [konto] = await sql<{ id: string }[]>`
+      insert into own_accounts (kontenrahmen, account, name, parent_category, created_by)
+      values ('SKR03', '4985', 'Werkstattbedarf', 'telefon', 'test-user') returning id`;
+    await bank.importStatement(actor, dkbCsv([["05.05.26", "Funknetz Mobil", "Ersatzteil", "-35,70"]]), null);
+    // Eine Zuordnung ohne Journalzeile, wie sie nach einer Aufhebung bleibt: kein Journalkonto, aber die Zuordnung
+    await sql`insert into allocations (transaction_id, kind, amount, category, tax_rate, own_account_id)
+      values (${await umsatz(-35_70)}, 'kategorie', ${-35_70}, 'telefon', 0, ${konto!.id})`;
+    await expect(konten.deleteOwnAccount(actor, konto!.id)).rejects.toThrow(/Bankumsatz zugeordnet/);
+    // Archivieren geht, wie bei jedem verwendeten Konto
+    await konten.setOwnAccountArchived(actor, konto!.id, true);
   });
 });

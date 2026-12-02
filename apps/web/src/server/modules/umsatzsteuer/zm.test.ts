@@ -3,14 +3,15 @@ import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { EricGeprueftClient } from "../../test-eric.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 /** Zusammenfassende Meldung (§ 18a UStG): Zeilen aus den Rechnungen, Vorprüfung, Übermittlung, Berichtigung, Sperre, Fristen */
 describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
   let zm: typeof import("./zm.ts");
   let figures: typeof import("./vat-figures.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
-  let bank: typeof import("../bank/bank.ts");
+  let bank: typeof import("../bank/index.ts");
   let fristen: typeof import("../finanzamt/fristen.ts");
   let crypto: typeof import("../../crypto.ts");
   let sql: postgres.Sql;
@@ -18,18 +19,24 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
   const q3 = { year: 2026, month: 43 };
   const q4 = { year: 2026, month: 44 };
 
+  let abgleich: typeof import("../auswertungen/abgleich.ts");
+
   beforeAll(async () => {
+    // Abgeschaltet ist die Vorprüfung wie vor der Bestätigung beim BZSt (#1385); die prüft zm-bestaetigung.test.ts
+    process.env.HABEN_EVATR = "off";
     sql = await setupTestDb();
     zm = await import("./zm.ts");
+    abgleich = await import("../auswertungen/abgleich.ts");
     figures = await import("./vat-figures.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
-    bank = await import("../bank/bank.ts");
+    bank = await import("../bank/index.ts");
     fristen = await import("../finanzamt/fristen.ts");
     crypto = await import("../../crypto.ts");
   }, 30_000);
 
   afterAll(async () => {
+    delete process.env.HABEN_EVATR;
     await sql?.end();
   });
 
@@ -51,7 +58,8 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
       kundennummer: "",
       name,
       strasse: "Ring 1",
-      plz: "1010",
+      // Eine deutsche PLZ hat fünf Ziffern (#914)
+      plz: land === "DE" ? "10115" : "1010",
       ort: "Wien",
       land,
       email: "a@b.example",
@@ -67,7 +75,7 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
   async function rechnung(
     issueDate: string,
     net: number,
-    options: { name?: string; land?: string; ustId?: string; treatment?: "reverse_charge" | "regulaer" } = {},
+    options: { name?: string; land?: string; ustId?: string; treatment?: "reverse_charge" | "regulaer" | "ig_lieferung" } = {},
   ) {
     const { name = "Alpenblick GmbH", land = "AT", ustId = "ATU12345678", treatment = "reverse_charge" } = options;
     const draft = await invoices.createDraft(actor, {
@@ -82,7 +90,18 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
       exemptionReason: "",
       lines: [{ description: "Beratung", quantity: 1000, unit: "Psch." as const, unitPrice: net, taxRate: treatment === "regulaer" ? 1900 : 0 }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
+  }
+
+  /**
+   * Vor #1433 ließ sich eine Rechnung mit Reverse Charge mit jeder USt-IdNr. festschreiben. So eine nachstellen: mit gültiger
+   * Nummer festschreiben, dann die alte am festgeschriebenen Kunden setzen (am Festschreibe-Trigger vorbei)
+   */
+  async function festgeschriebenVor1433(invoiceId: string, ustId: string) {
+    await sql.begin(async (tx) => {
+      await tx`set local session_replication_role = replica`;
+      await tx`update invoices set buyer = jsonb_set(buyer, '{ustId}', to_jsonb(${ustId}::text)) where id = ${invoiceId}`;
+    });
   }
 
   /** Wie ERiC: kein simulierter Client, damit die Echtübermittlung durchgeht; jedes XML geht durch das echte Plugin, wenn da */
@@ -130,7 +149,7 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
       expect((await figures.computeVatFigures(q3)).kz21).toBe(370_050);
       expect(overview.issues).toEqual([expect.objectContaining({ tone: "info", text: expect.stringContaining("Kz 21") })]);
 
-      const result = await zm.submitZm(actor, liveClient(), { kind: "validate", period: q3 });
+      const result = await zm.submitZm(actor, liveClient(), { kind: "validate", herstellerId: "12345", period: q3 });
       expect(result.ok, result.message).toBe(true);
       expect(lastXml).toContain(`<zeile umsatzart="S"><knre>ATU12345678</knre><betrag>3000</betrag></zeile>`);
       expect(lastXml).toContain(`<zeile umsatzart="S"><knre>FR12345678901</knre><betrag>700</betrag></zeile>`);
@@ -145,8 +164,11 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
     const a = await rechnung("2026-09-10", 400_000);
     const b = await rechnung("2026-09-11", 100_000, { name: "Lumière SARL", land: "FR", ustId: "FR12345678901" });
     await invoices.cancelInvoice(actor, a.id, "2026-10-05");
+    // 1,00 EUR vorab: seit #2037 ist eine Korrektur über den vollen, unbezahlten Betrag ein Storno. Die Gutschrift muss
+    // hier voll sein, sonst mindert sie die ZM-Zeile nicht auf null.
+    await bank.createCashInvoiceEntry(actor, { invoiceId: b.id, date: "2026-09-20", amount: 100 }, "2026-09-20");
     const korrektur = await invoices.createCorrection(actor, b.id, "2026-10-06");
-    await invoices.finalizeInvoice(actor, korrektur.id);
+    await invoices.finalizeInvoice(actor, korrektur.id, kleinunternehmerStand);
     await rechnung("2026-11-02", 500_000, { name: "Nordlicht AB", land: "SE", ustId: "SE123456789001" });
     const c = await rechnung("2026-10-20", 100_000, { name: "Nordlicht AB", land: "SE", ustId: "SE123456789001" });
     await bank.writeOff(actor, { kind: "skonto", invoiceId: c.id, date: "2026-11-03", amount: 2_000 });
@@ -162,7 +184,7 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
     ]);
     // Wie Kz 21 der Voranmeldung
     expect((await figures.computeVatFigures(q4)).kz21).toBe(-400_000 - 100_000 + 598_000);
-    const check = await zm.submitZm(actor, liveClient(), { kind: "validate", period: q4 });
+    const check = await zm.submitZm(actor, liveClient(), { kind: "validate", herstellerId: "12345", period: q4 });
     expect(check.ok, check.message).toBe(true);
     expect(lastXml).toContain("<betrag>-4000</betrag>");
   }, 60_000);
@@ -217,13 +239,13 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
   it("Vorprüfung: eigene USt-IdNr., USt-IdNr. der Kunden und Abgleich mit Kz 21", async () => {
     await setCompany("SKR03", "soll", "DE123456789");
     kunden.clear();
-    await rechnung("2026-07-10", 100_000, { name: "Bergwerk AG", land: "CH", ustId: "CH123456789" });
+    await festgeschriebenVor1433((await rechnung("2026-07-10", 100_000, { name: "Bergwerk AG", land: "CH" })).id, "CH123456789");
     const issues = (await zm.zmOverview(q3)).issues;
     expect(issues.filter((i) => i.tone === "error").map((i) => i.text)).toEqual([
       expect.stringContaining("DE123456789 ist ungültig"),
       expect.stringContaining("CH123456789: kein Länderkennzeichen"),
     ]);
-    await expect(zm.submitZm(actor, liveClient(), { kind: "validate", period: q3 })).rejects.toThrow("ungültig");
+    await expect(zm.submitZm(actor, liveClient(), { kind: "validate", herstellerId: "12345", period: q3 })).rejects.toThrow("ungültig");
     expect(await zm.zmSubmissions(q3)).toEqual([]);
 
     await setCompany("SKR03", "soll");
@@ -248,17 +270,58 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
   it("eine im selben Quartal stornierte Rechnung ohne gültige USt-IdNr. sperrt die Meldung nicht", async () => {
     await setCompany("SKR03", "soll");
     kunden.clear();
-    // Versehentlich mit britischer USt-IdNr. festgeschrieben, im selben Quartal storniert: nichts davon ist zu melden, und die
-    // festgeschriebene Rechnung lässt sich nicht mehr ändern
-    const falsch = await rechnung("2026-07-10", 100_000, { name: "London Ltd", land: "GB", ustId: "GB123456789" });
+    // Vor #1433 versehentlich mit britischer USt-IdNr. festgeschrieben, im selben Quartal storniert: nichts davon ist zu melden,
+    // und die festgeschriebene Rechnung lässt sich nicht mehr ändern
+    const falsch = await rechnung("2026-07-10", 100_000, { name: "London Ltd", land: "GB" });
+    await festgeschriebenVor1433(falsch.id, "GB123456789");
     await invoices.cancelInvoice(actor, falsch.id, "2026-07-11");
     await rechnung("2026-07-12", 100_000);
     const overview = await zm.zmOverview(q3);
     expect(overview.zeilen).toEqual([{ ustId: "ATU12345678", art: "S", betrag: 100_000 }]);
     expect(overview.issues.filter((i) => i.tone === "error")).toEqual([]);
-    const result = await zm.submitZm(actor, liveClient(), { kind: "validate", period: q3 });
+    const result = await zm.submitZm(actor, liveClient(), { kind: "validate", herstellerId: "12345", period: q3 });
     expect(result.ok, result.message).toBe(true);
   }, 60_000);
+
+  // #1433: Was die Meldung sperren würde oder dem Aufbau des Landes widerspricht, fällt schon beim Festschreiben auf, solange
+  // sich die Nummer noch berichtigen lässt (§ 14a Abs. 1 Satz 3 UStG, Art S in der ZM)
+  it("Reverse Charge: das Festschreiben sperrt eine USt-IdNr. im falschen Aufbau, ohne EU-Kennzeichen oder aus Nordirland", async () => {
+    await setCompany("SKR04", "ist");
+    kunden.clear();
+    const gesperrt = [
+      { land: "AT", ustId: "ATU1234", text: "ATU1234: eine USt-IdNr. aus Österreich hat nach AT ein U und acht Ziffern" },
+      { land: "CH", ustId: "CHE-123.456.789 MWST", text: "CHE123456789MWST: kein Länderkennzeichen eines anderen EU-Mitgliedstaats" },
+      { land: "GB", ustId: "XI123456789", text: "XI123456789: nordirische USt-IdNr. nur bei Lieferungen, nicht bei sonstigen Leistungen" },
+    ];
+    for (const { land, ustId, text } of gesperrt) {
+      await expect(rechnung("2026-07-10", 100_000, { name: `Kunde ${land}`, land, ustId })).rejects.toThrow(`Noch nicht bereit: ${text}.`);
+    }
+    expect(await sql`select 1 from invoices where status <> 'draft'`).toHaveLength(0);
+    await rechnung("2026-07-10", 100_000, { ustId: "ATU12345678" });
+    expect((await zm.zmOverview(q3)).zeilen).toEqual([{ ustId: "ATU12345678", art: "S", betrag: 100_000 }]);
+  }, 60_000);
+
+  // Storno und Korrektur übernehmen den Kunden der Rechnung (finalizeDraft: corrects.buyer) und lassen sich an der Nummer nicht
+  // berichtigen; sonst bliebe eine vor #1433 festgeschriebene Leistung in Kz 21 und in der ZM stehen
+  it.each(["Storno", "Korrektur"] as const)(
+    "Reverse Charge: %s einer vor #1433 mit CHE… festgeschriebenen Rechnung geht",
+    async (weg) => {
+      await setCompany("SKR03", "soll");
+      kunden.clear();
+      const alt = await rechnung("2026-07-10", 100_000, { name: "Bergwerk AG", land: "CH" });
+      await festgeschriebenVor1433(alt.id, "CHE123456789MWST");
+      // 1,00 EUR vorab, nur im Korrektur-Zweig: seit #2037 ist eine Korrektur über den vollen, unbezahlten Betrag ein
+      // Storno. Die Gutschrift muss hier voll sein, damit die Zeile aus Kz 21 und der ZM verschwindet.
+      if (weg === "Korrektur") await bank.createCashInvoiceEntry(actor, { invoiceId: alt.id, date: "2026-07-15", amount: 100 }, "2026-07-15");
+      const gutschrift =
+        weg === "Storno"
+          ? await invoices.cancelInvoice(actor, alt.id, "2026-07-20")
+          : await invoices.finalizeInvoice(actor, (await invoices.createCorrection(actor, alt.id, "2026-07-20")).id, kleinunternehmerStand);
+      expect(gutschrift.buyer?.ustId).toBe("CHE123456789MWST");
+      expect((await zm.zmOverview(q3)).zeilen).toEqual([]);
+    },
+    60_000,
+  );
 
   it("ein Quartal, dessen Umsätze sich im Quartal aufheben, hat keine offene Frist", async () => {
     await setCompany("SKR03", "soll");
@@ -278,4 +341,43 @@ describe.skipIf(!testDatabaseUrl)("Zusammenfassende Meldung (Postgres)", () => {
     const ids = (await fristen.listFristen("2026-07-01")).filter((f) => f.art === "zm").map((f) => f.id);
     expect(ids).toEqual(["zm-2026-Q3"]);
   }, 60_000);
+
+  // Die ZM rechnet aus den Rechnungen, Kz 21 und 41 aus dem Journal. Ohne Gegenprobe aus den Nebenbüchern prüft der Abgleich
+  // die gesendete ZM gegen Kz 21 bzw. 41 des Quartals (Vorschlag von Dudeplayz in #1144): Eine falsche ZM macht eine
+  // innergemeinschaftliche Lieferung steuerpflichtig (§ 18a, § 18b UStG; Anleitung zur Voranmeldung 2026, Zeile 19). Kz 41
+  // und 21 melden auch bei Ist nach Rechnung (§ 18b Satz 1 und 2 UStG), die Rechnungen bleiben hier unbezahlt.
+  for (const kontenrahmen of ["SKR03", "SKR04"] as const)
+    for (const versteuerung of ["ist", "soll"] as const)
+      it(`gesendete ZM gegen Kz 21 und 41 aus dem Journal (${kontenrahmen}, ${versteuerung})`, async () => {
+        await setCompany(kontenrahmen, versteuerung);
+        kunden.clear();
+        await rechnung("2026-07-10", 300_000);
+        await rechnung("2026-08-12", 500_000, { name: "Lumière SARL", land: "FR", ustId: "FR12345678901", treatment: "ig_lieferung" });
+        const zeilen = (await zm.zmOverview(q3)).zeilen;
+        const melden = async (berichtigt: boolean, z: unknown) =>
+          sql`insert into zm_submissions (year, month, berichtigt, zeilen, kind, ok, code, message, request_xml, response_xml, server_response_xml)
+            values (2026, 43, ${berichtigt}, ${JSON.stringify(z)}::jsonb, 'send', true, 0, 'ok', '', '', '')`;
+        await melden(false, zeilen);
+        const zmZeilen = async () => (await abgleich.abgleichJahr(2026, "2026-12-31")).zeilen.filter((z) => z.posten.startsWith("Gesendete ZM"));
+        expect(await zmZeilen()).toEqual([]);
+        // Berichtigung, die eine Lieferung mit 200 € weniger meldet
+        await melden(true, [{ ustId: "FR12345678901", art: "L", betrag: 300_000 }]);
+        expect(await zmZeilen()).toEqual([
+          {
+            bereich: "ustva",
+            zeitraum: "2026-Q3",
+            posten: "Gesendete ZM, innergemeinschaftliche Lieferungen gegen Kz 41",
+            journal: 500_000,
+            quelle: 300_000,
+            gegen: "laut ZM",
+            // Stabiler Schlüssel des Postens (#1229): Quartal und Art
+            schluessel: "zm:2026-Q3:L",
+          },
+        ]);
+        // Vor dem Senden der Voranmeldung für September (das Quartal ist dann vollständig) warnt die Vorprüfung
+        const issues = abgleich.abgleichIssues(await abgleich.vatAbgleich({ year: 2026, month: 9 }));
+        expect(issues).toContainEqual(
+          expect.objectContaining({ tone: "warn", text: expect.stringContaining("Gesendete ZM, innergemeinschaftliche Lieferungen gegen Kz 41") }),
+        );
+      }, 60_000);
 });

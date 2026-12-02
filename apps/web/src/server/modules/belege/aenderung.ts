@@ -1,5 +1,6 @@
 import { CURRENCY_CODE, EXPENSE_CATEGORY_KEYS, formatExchangeRate, SELF_ASSESSED_TAX_KEYS } from "@haben/core";
 import { z } from "zod";
+import { formularansicht } from "./beleg-eingabe.ts";
 import { DocumentError, getDocument, updateDocument, type DocumentInput } from "./documents.ts";
 
 /*
@@ -44,7 +45,9 @@ export async function patchDocument(actor: string, id: string, input: DocumentPa
   const patch = documentPatchSchema.parse(input);
   const loaded = await getDocument(id);
   if (!loaded) return false;
-  const { document: doc, amounts, splits } = loaded;
+  // Kategorie, eigenes Konto und Privatanteil stehen seit #1975 in den Positionen; hier in der Form des bisherigen Formulars
+  const { document: doc, splits } = formularansicht(loaded.document, loaded.positionen);
+  const { amounts } = loaded;
   if (splits.length > 0) throw new DocumentError("Der Beleg ist auf mehrere Kategorien aufgeteilt. Solche Belege änderst du in Haben.");
   const category = (patch.category === undefined ? doc.category : patch.category) as DocumentInput["category"];
   if (category === "anlage" && !doc.asset) throw new DocumentError("Anlagegüter brauchen Angaben zur Abschreibung. Erfasse sie in Haben.");
@@ -68,6 +71,8 @@ export async function patchDocument(actor: string, id: string, input: DocumentPa
     documentDate: patch.documentDate === undefined ? doc.documentDate : patch.documentDate,
     dueDate: patch.dueDate === undefined ? doc.dueDate : patch.dueDate,
     category,
+    // Eine andere Kategorie hat ihr eigenes Konto; das eigene Konto (#270) gilt nur für die bisherige
+    ownAccountId: patch.category === undefined || patch.category === doc.category ? doc.ownAccountId : null,
     payment: patch.payment ?? doc.payment,
     note: patch.note ?? doc.note,
     privateShare: patch.privateShare ?? doc.privateShare,

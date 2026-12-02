@@ -2,12 +2,13 @@ import { env } from "../../env.ts";
 import { UserError } from "../../errors.ts";
 import type { DocumentKind } from "../../storage.ts";
 import { describeAnthropicError, extractWithAnthropic } from "./extraction-anthropic.ts";
-import { extractionConfig, extractionSettings as settingsOf, type ExtractionConfig, type ExtractionSettings } from "./extraction-config.ts";
+import { extractionConfig, extractionSettings as settingsOf, storedKeyApplies, type ExtractionConfig, type ExtractionSettings } from "./extraction-config.ts";
+import { isPaused, openGate, type RequestGate } from "./extraction-limits.ts";
 import { extractWithOpenAiCompatible } from "./extraction-openai.ts";
 import { ExtractionError, toFields, type ExtractedFields, type Extraction, type ProviderResult } from "./extraction-schema.ts";
 
 /*
- * KI-Auslesung von Belegen: wählt genau einen Anbieter aus der Umgebung (extraction-config.ts) und wandelt seine
+ * KI-Auslesung von Belegen: wählt genau einen Anbieter aus der Umgebung oder den Einstellungen (extraction-config.ts) und wandelt seine
  * Antwort mit denselben Prüfungen in Belegfelder um. Schlägt der Anbieter fehl, bleibt es dabei: kein zweiter Versuch
  * bei einem anderen Anbieter, schon gar nicht in der Cloud.
  */
@@ -15,36 +16,56 @@ import { ExtractionError, toFields, type ExtractedFields, type Extraction, type 
 export { decimalToCents, toFields, type ExtractedFields, type Extraction } from "./extraction-schema.ts";
 
 export type ExtractDeps = {
-  [P in ExtractionConfig["provider"]]: (config: Extract<ExtractionConfig, { provider: P }>, bytes: Uint8Array, kind: DocumentKind) => Promise<ProviderResult>;
+  [P in ExtractionConfig["provider"]]: (
+    config: Extract<ExtractionConfig, { provider: P }>,
+    bytes: Uint8Array,
+    kind: DocumentKind,
+    gate: RequestGate,
+  ) => Promise<ProviderResult>;
 };
 
 const PROVIDERS: ExtractDeps = { anthropic: extractWithAnthropic, "openai-compatible": extractWithOpenAiCompatible };
 
-function activeConfig(): ExtractionConfig | null {
-  return extractionConfig(env());
+/**
+ * Aus der Umgebung oder, wenn sie keinen Anbieter vorgibt, mit dem Schlüssel aus den Einstellungen. extraction-key.ts
+ * kommt erst hier dazu: Es öffnet über db/index.ts die Datenbank, und dieses Modul soll ohne sie ladbar bleiben
+ * (extraction.test.ts, Aufrufer mit fester Konfiguration).
+ */
+async function activeConfig(): Promise<ExtractionConfig | null> {
+  const current = env();
+  if (!storedKeyApplies(current)) return extractionConfig(current);
+  const { loadExtractionKey } = await import("./extraction-key.ts");
+  return extractionConfig(current, await loadExtractionKey());
 }
 
-export function extractionAvailable(): boolean {
-  return activeConfig() !== null;
+export async function extractionAvailable(): Promise<boolean> {
+  return (await activeConfig()) !== null;
 }
 
 /** Für Einstellungen › KI-Assistenten und API: Anbieter, Modell und Adresse, nie der Schlüssel */
-export function extractionSettings(): ExtractionSettings {
-  return settingsOf(activeConfig());
+export async function extractionSettings(): Promise<ExtractionSettings> {
+  return settingsOf(await activeConfig(), storedKeyApplies(env()));
 }
 
-/** Liest einen Beleg (PDF oder Bild) aus. Das Ergebnis wird immer vom Nutzer bestätigt. */
+/**
+ * Liest einen Beleg (PDF oder Bild) aus. Das Ergebnis wird immer vom Nutzer bestätigt. `gate` hält jede Anfrage an den
+ * Dienst an, bis sie die eingestellten Grenzen einhält (extraction-limits.ts).
+ */
 export async function extractDocument(
   bytes: Uint8Array,
   kind: DocumentKind,
-  config: ExtractionConfig | null = activeConfig(),
+  configured?: ExtractionConfig | null,
   providers: ExtractDeps = PROVIDERS,
+  gate: RequestGate = openGate,
 ): Promise<{ extraction: Extraction; fields: ExtractedFields }> {
+  const config = configured === undefined ? await activeConfig() : configured;
   if (!config) throw new ExtractionError("Die KI-Auslesung ist nicht eingerichtet.", "nicht-eingerichtet");
   let result: ProviderResult;
   try {
-    result = await callProvider(config, bytes, kind, providers);
+    result = await callProvider(config, bytes, kind, providers, gate);
   } catch (error) {
+    // Angehalten ist kein Fehlschlag: Der Beleg wartet weiter
+    if (isPaused(error)) throw error;
     // Nachvollziehbar ohne Beleginhalt, Meldung des Dienstes oder Schlüssel: nur Anbieter, Modell und Fehlerart
     console.warn(`KI-Auslesung fehlgeschlagen (${config.provider}, ${config.model}): ${failureReason(error)}`);
     throw error;
@@ -53,8 +74,8 @@ export async function extractDocument(
   return { extraction: result.extraction, fields: { ...fields, warnings: [...result.warnings, ...fields.warnings] } };
 }
 
-function callProvider(config: ExtractionConfig, bytes: Uint8Array, kind: DocumentKind, providers: ExtractDeps): Promise<ProviderResult> {
-  return config.provider === "anthropic" ? providers.anthropic(config, bytes, kind) : providers["openai-compatible"](config, bytes, kind);
+function callProvider(config: ExtractionConfig, bytes: Uint8Array, kind: DocumentKind, providers: ExtractDeps, gate: RequestGate): Promise<ProviderResult> {
+  return config.provider === "anthropic" ? providers.anthropic(config, bytes, kind, gate) : providers["openai-compatible"](config, bytes, kind, gate);
 }
 
 function failureReason(error: unknown): string {

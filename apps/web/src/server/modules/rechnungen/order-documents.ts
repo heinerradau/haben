@@ -1,18 +1,20 @@
 import { UserError } from "../../errors.ts";
-import { buildConfirmationPdf, buildDeliveryNotePdf, type Buyer, type OrderReferences, type Seller } from "@haben/einvoice";
+import { buildConfirmationPdf, buildDeliveryNotePdf, type Buyer, type OrderReferences, type Seller } from "@haben/dokumente";
 import type { UnitLabel } from "@haben/core";
 import { asc, eq } from "drizzle-orm";
 import { db, schema } from "../../db/index.ts";
-import { loadCompany, loadLetterhead, withCustomLayout } from "../stammdaten/index.ts";
-import { withCurrentLegalInfo } from "./invoices.ts";
+import { loadCompany, loadLetterhead, standardTexte, withCustomLayout } from "../stammdaten/index.ts";
+import { withCurrentBuyer, withCurrentSeller } from "./invoice-document.ts";
 import { quoteChoices } from "./quote-choices.ts";
 import { documentReferences, type ReferenceColumns } from "./order-references.ts";
 import { orderLines, quoteDocumentFor } from "./quotes.ts";
 import { today } from "../../today.ts";
+import { angebotMitPlatzhaltern, mitVorlage } from "./beleg-platzhalter.ts";
 
 /**
  * Auftragsbestätigung und Lieferschein entstehen auf Abruf aus festgeschriebenen Angeboten und
- * Rechnungen. Sie buchen nichts; Inhalt und Datum folgen aus dem gespeicherten Beleg.
+ * Rechnungen. Sie buchen nichts; Positionen und Datum folgen aus dem gespeicherten Beleg, Einleitung und Hinweis aus
+ * dem Angebot, ohne eigenen Text dort aus dem aktuellen Standard-Textbaustein (#1494).
  */
 
 export class OrderDocumentError extends UserError {}
@@ -34,10 +36,21 @@ async function acceptedQuote(id: string) {
  */
 export async function confirmationPdf(quoteId: string) {
   const { quote, lines, choices } = await acceptedQuote(quoteId);
-  const doc = quoteDocumentFor(quote, lines, withCurrentLegalInfo(quote.seller, await loadCompany()), quote.buyer, quote.number, {
-    choices,
-    withPlan: quote.paymentPlanInConfirmation,
-  });
+  const buyer = await withCurrentBuyer(db, quote.buyer, quote.contactId);
+  // Ohne Entwurf greift der Standard beim Erzeugen (#1494), aber nur, wo das Angebot keinen eigenen Text hat
+  const standard = await standardTexte("auftragsbestaetigung");
+  const texte = mitVorlage(quote);
+  const mitStandard = { intro: texte.intro || standard.kopf, note: texte.note || standard.fuss };
+  const company = await loadCompany();
+  // Platzhalter mit den Werten der Bestätigung (gewählte Positionen), nicht mit denen des Angebots (#1334); unter der Summe
+  // steht der eigene Satz der Bestätigung (confirmationText), nicht der Schlusssatz des Angebots (#1211)
+  const doc = angebotMitPlatzhaltern(
+    quoteDocumentFor({ ...quote, ...mitStandard }, lines, withCurrentSeller(quote.seller, company), buyer, quote.number, {
+      choices,
+      withPlan: quote.paymentPlanInConfirmation,
+    }),
+    company,
+  );
   const pdf = await withCustomLayout("auftragsbestaetigung", await loadLetterhead(), (letterhead) =>
     buildConfirmationPdf({ ...doc, ...letterhead }, today(quote.decidedAt)),
   );
@@ -49,10 +62,16 @@ interface DeliverySource {
   issueDate: string;
   date: string;
   deliveryDate: string;
+  /** Beginn des Leistungszeitraums; das Ende ist `deliveryDate` */
+  serviceFrom: string | null;
   seller: Seller;
   buyer: Buyer;
+  contactId: string | null;
   language: "de" | "en";
-  lines: { description: string; detail: string; itemNumber: string; quantity: number; unit: string }[];
+  /** Gegliederte Nummern (#2259) wie im Beleg, aus dem der Lieferschein kommt */
+  groupedNumbering: boolean;
+  /** heading und subtotalAfter: Gliederung wie auf Rechnung und Angebot (#2084); die Zwischensumme schließt eine Gruppe (#2259) */
+  lines: { description: string; detail: string; itemNumber: string; quantity: number; unit: string; heading: string; subtotalAfter: boolean }[];
   /** Bestellnummer des Kunden und eigene Auftragsnummer; die Lieferscheinnummer nennt der Lieferschein nicht noch einmal */
   references: OrderReferences;
 }
@@ -66,9 +85,12 @@ async function deliverySource(source: "angebot" | "rechnung", id: string): Promi
       issueDate: quote.issueDate,
       date,
       deliveryDate: quote.serviceTo ?? quote.serviceFrom ?? date,
+      serviceFrom: quote.serviceFrom,
       seller: quote.seller,
       buyer: quote.buyer,
+      contactId: quote.contactId,
       language: quote.language,
+      groupedNumbering: quote.groupedNumbering,
       lines: orderLines(lines, choices),
       references: orderReferencesOf(quote),
     };
@@ -83,9 +105,12 @@ async function deliverySource(source: "angebot" | "rechnung", id: string): Promi
     issueDate: invoice.issueDate,
     date: invoice.issueDate,
     deliveryDate: invoice.serviceTo ?? invoice.serviceFrom ?? invoice.issueDate,
+    serviceFrom: invoice.serviceFrom,
     seller: invoice.seller,
     buyer: invoice.buyer,
+    contactId: invoice.contactId,
     language: invoice.language,
+    groupedNumbering: invoice.groupedNumbering,
     // Abzüge einer Schlussrechnung sind keine Lieferung
     lines: lines.filter((l) => !l.deductionOf),
     references: orderReferencesOf(invoice),
@@ -100,21 +125,30 @@ function orderReferencesOf(row: ReferenceColumns): OrderReferences {
 /** Lieferschein zu einem angenommenen Angebot oder einer festgeschriebenen Rechnung */
 export async function deliveryNotePdf(source: "angebot" | "rechnung", id: string) {
   const base = await deliverySource(source, id);
-  const seller = withCurrentLegalInfo(base.seller, await loadCompany());
+  const seller = withCurrentSeller(base.seller, await loadCompany());
+  const buyer = await withCurrentBuyer(db, base.buyer, base.contactId);
+  // Der Lieferschein hat keinen Entwurf: Ein Standard-Fußtext steht beim Erzeugen als Hinweis darauf (#1494)
+  const { fuss } = await standardTexte("lieferschein");
   const pdf = await withCustomLayout("lieferschein", await loadLetterhead(), (letterhead) =>
     buildDeliveryNotePdf({
       reference: { kind: source, number: base.number, issueDate: base.issueDate },
       deliveryDate: base.deliveryDate,
+      ...(base.serviceFrom ? { serviceFrom: base.serviceFrom } : {}),
       date: base.date,
       seller,
-      buyer: base.buyer,
+      buyer,
       language: base.language,
+      ...(base.groupedNumbering ? { groupedNumbering: true } : {}),
       references: base.references,
+      ...(fuss ? { note: fuss } : {}),
       lines: base.lines.map((l, i) => ({
         position: i + 1,
         description: l.description,
         ...(l.detail ? { detail: l.detail } : {}),
         ...(l.itemNumber ? { itemNumber: l.itemNumber } : {}),
+        heading: l.heading,
+        // Ohne Preise steht keine Zwischensumme da, sie schließt aber die Gruppe der gegliederten Nummern
+        subtotalAfter: l.subtotalAfter,
         quantity: l.quantity,
         unit: l.unit as UnitLabel,
       })),

@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import { hashPassword } from "better-auth/crypto";
 import postgres from "postgres";
 import { APP_RUNNING_LOCK } from "./app-lock.ts";
+import { PASSWORT_MIN } from "../../lib/passwort.ts";
 
 export interface LocalOwnerRequest {
   userId: string;
@@ -13,7 +14,7 @@ export interface LocalOwnerRequest {
 
 /** Offline-Betreiberfunktion: erhält die Konto-ID, SSO-Zuordnungen und sämtliche Buchhaltungsdaten. */
 export async function prepareLocalOwner(client: postgres.Sql, request: LocalOwnerRequest) {
-  if (request.password !== undefined && request.password.length < 12) throw new Error("Das Passwort muss mindestens 12 Zeichen haben.");
+  if (request.password !== undefined && request.password.length < PASSWORT_MIN) throw new Error(`Das Passwort muss mindestens ${PASSWORT_MIN} Zeichen haben.`);
   const passwordHash = request.password === undefined ? null : await hashPassword(request.password);
   return client.begin(async (tx) => {
     const [lock] = await tx`select pg_try_advisory_xact_lock(${APP_RUNNING_LOCK}) as free`;
@@ -34,6 +35,12 @@ export async function prepareLocalOwner(client: postgres.Sql, request: LocalOwne
     if (passwordHash && credential) await tx`update account set password=${passwordHash}, updated_at=now() where id=${credential.id}`;
     else if (passwordHash)
       await tx`insert into account(id,account_id,provider_id,user_id,password) values(${randomUUID()},${request.userId},'credential',${request.userId},${passwordHash})`;
+    // Notausgang für „Nur mit Passkey anmelden“ (#2280) und Authenticator (#2260), etwa nach verlorenen Geräten,
+    // verlorenen Wiederherstellungscodes oder einem Umzug ohne altes BETTER_AUTH_SECRET
+    if (passwordHash) {
+      await tx`update "user" set password_login_disabled_at=null, two_factor_enabled=false where id=${request.userId}`;
+      await tx`delete from two_factor where user_id=${request.userId}`;
+    }
     await tx`delete from session`;
     return { applied: true, passwordRequired: false };
   });
@@ -54,7 +61,7 @@ async function main() {
     const result = await prepareLocalOwner(client, { userId: values.konto, apply: values.uebernehmen, password });
     console.log(
       result.applied
-        ? "Lokaler Inhaber vorbereitet. OIDC_ONLY=false setzen und Haben neu starten."
+        ? "Lokaler Inhaber vorbereitet. Im SSO-Modus OIDC_ONLY=false setzen, dann Haben starten."
         : `Prüfung bestanden, nichts geändert.${result.passwordRequired ? " Ein lokales Passwort ist erforderlich." : " Lokale Zugangsdaten sind vorhanden."}`,
     );
   } finally {

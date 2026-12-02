@@ -2,6 +2,8 @@ import { formatEuro } from "@haben/core";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState, type FormEvent } from "react";
 import { formatDate } from "../../lib/format.ts";
+import { Icon } from "../Icon.tsx";
+import { ScrollBox } from "../ScrollTable.tsx";
 import type { ArchiveSearch } from "../../routes/_app/archiv/index.tsx";
 import type { getDatevBookings } from "../../server/functions/archive.ts";
 import { DatevAbschluss } from "./DatevAbschluss.tsx";
@@ -28,11 +30,20 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
           <Link
             to="/archiv"
             activeProps={{}}
-            search={{ ...search, ohneBeleg: search.ohneBeleg ? undefined : true, seite: undefined }}
+            search={{ ...search, ohneBeleg: search.ohneBeleg ? undefined : true, aufladung: undefined, seite: undefined }}
             className={search.ohneBeleg ? "chip active" : "chip"}
             aria-current={search.ohneBeleg ? "page" : undefined}
           >
             Nur ohne passenden Beleg
+          </Link>
+          <Link
+            to="/archiv"
+            activeProps={{}}
+            search={{ ...search, aufladung: search.aufladung ? undefined : true, ohneBeleg: undefined, seite: undefined }}
+            className={search.aufladung ? "chip active" : "chip"}
+            aria-current={search.aufladung ? "page" : undefined}
+          >
+            Aufladung ohne Bezug
           </Link>
           <form onSubmit={onSearch} role="search">
             <label className="search-box">
@@ -44,11 +55,11 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
         {data.rows.length === 0 ? (
           <p className="muted" style={{ margin: 0 }}>
             {data.total === 0 && !search.suche && !search.ohneBeleg
-              ? "Für dieses Jahr ist kein DATEV-Buchungsstapel übernommen."
+              ? "Hier stehen die Buchungen eines DATEV-Stapels; übernimm ihn im Tab „Umzug“."
               : "Keine Buchungen für diese Auswahl."}
           </p>
         ) : (
-          <div className="table-scroll">
+          <ScrollBox label={`Buchungen des DATEV-Stapels ${year}`}>
             <table className="data-table">
               <thead>
                 <tr>
@@ -64,34 +75,36 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
               </thead>
               <tbody>
                 {data.rows.map((row) => (
-                  <tr key={row.id} className={row.matched ? undefined : "unmatched"}>
+                  <tr key={row.id} className={row.matched ? undefined : row.aufladung ? "aufladung" : "unmatched"}>
                     <td>{formatDate(row.date)}</td>
                     <td className="mono">
                       {row.voucherField1 || "–"}
-                      {!row.matched && <span className="visually-hidden"> (kein passender Beleg)</span>}
+                      {!row.matched && !row.aufladung && <span className="visually-hidden"> (kein passender Beleg)</span>}
                     </td>
                     <td>
                       {row.text}
                       <div className="small muted">
+                        {row.aufladung ? "Aufladung ohne Bezug · " : ""}
                         {row.filename}, Zeile {row.row}
                       </div>
                     </td>
                     <td className="mono">{row.account}</td>
                     <td className="mono">{row.contraAccount}</td>
                     <td className="mono">{row.buKey}</td>
-                    <td className="num mono">{row.side === "S" ? formatEuro(row.amount) : ""}</td>
-                    <td className="num mono">{row.side === "H" ? formatEuro(row.amount) : ""}</td>
+                    <td className="num">{row.side === "S" ? formatEuro(row.amount) : ""}</td>
+                    <td className="num">{row.side === "H" ? formatEuro(row.amount) : ""}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
+          </ScrollBox>
         )}
         {pages > 1 && (
           <nav className="archive-filter" aria-label="Seiten">
             {page > 0 && (
               <Link to="/archiv" activeProps={{}} search={{ ...search, seite: page - 1 || undefined }} className="btn">
-                ‹ zurück
+                <Icon name="chevron-left" size={16} />
+                zurück
               </Link>
             )}
             <span className="small muted">
@@ -99,7 +112,8 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
             </span>
             {page + 1 < pages && (
               <Link to="/archiv" activeProps={{}} search={{ ...search, seite: page + 1 }} className="btn">
-                weiter ›
+                weiter
+                <Icon name="chevron-right" size={16} />
               </Link>
             )}
           </nav>
@@ -114,7 +128,7 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
           <p className="small muted" style={{ margin: 0 }}>
             Summe aller Buchungen auf jedem Konto, wie im DATEV-Stapel. Wo eine Steuerautomatik greift, sind die Beträge brutto.
           </p>
-          <div className="table-scroll">
+          <ScrollBox label={`Summen je Konto ${year}`}>
             <table className="data-table">
               <thead>
                 <tr>
@@ -128,16 +142,16 @@ export function DatevBookings({ year, years, data, search }: { year: number; yea
                 {data.totals.map((row) => (
                   <tr key={row.account}>
                     <td className="mono">{row.account}</td>
-                    <td className="num mono">{formatEuro(row.debit)}</td>
-                    <td className="num mono">{formatEuro(row.credit)}</td>
-                    <td className="num mono">
+                    <td className="num">{formatEuro(row.debit)}</td>
+                    <td className="num">{formatEuro(row.credit)}</td>
+                    <td className="num">
                       {formatEuro(Math.abs(row.debit - row.credit))} {row.debit >= row.credit ? "S" : "H"}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
+          </ScrollBox>
         </section>
       )}
     </div>

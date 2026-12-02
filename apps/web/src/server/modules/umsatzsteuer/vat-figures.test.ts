@@ -3,6 +3,7 @@ import type postgres from "postgres";
 import { kennzahlenAusJournal } from "@haben/core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 function dkbCsv(rows: string[][]) {
   const header = `"Girokonto";"DE12 1203 0000 1234 5678 90"\n""\n`;
@@ -18,8 +19,8 @@ const row = (date: string, name: string, purpose: string, amount: string, type =
 describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () => {
   let figures: typeof import("./vat-figures.ts");
   let vat: typeof import("./vat.ts");
-  let bank: typeof import("../bank/bank.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let bank: typeof import("../bank/index.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let documents: typeof import("../belege/documents.ts");
   let sql: postgres.Sql;
@@ -30,8 +31,8 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     sql = await setupTestDb();
     figures = await import("./vat-figures.ts");
     vat = await import("./vat.ts");
-    bank = await import("../bank/bank.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    bank = await import("../bank/index.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
     documents = await import("../belege/documents.ts");
   }, 30_000);
@@ -49,7 +50,11 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
               'DE123456789', 'BY', 'DE89370400440532013000', 'ist', 'SKR03')`;
   });
 
-  async function invoice(lines: { net: number; rate: 1900 | 700 }[], issueDate = "2026-09-20") {
+  async function invoice(
+    lines: { net: number; rate: 1900 | 700 }[],
+    issueDate = "2026-09-20",
+    service: { from: string | null; to: string | null } = { from: null, to: null },
+  ) {
     const contact = await contacts.createContact(actor, {
       kundennummer: "",
       name: "Nordwerk Software GmbH",
@@ -66,14 +71,14 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     const draft = await invoices.createDraft(actor, {
       contactId: contact.id,
       issueDate,
-      serviceFrom: null,
-      serviceTo: null,
+      serviceFrom: service.from,
+      serviceTo: service.to,
       paymentTermDays: 14,
       format: "zugferd",
       note: "",
       lines: lines.map((l) => ({ description: "Leistung", quantity: 1000, unit: "Psch." as const, unitPrice: l.net, taxRate: l.rate })),
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
   async function bookedDocument(date: string, net: number, tax: number) {
@@ -93,6 +98,17 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     await documents.bookDocument(actor, id);
     return id;
   }
+
+  it("Soll: Umsatzsteuer im Leistungszeitraum, nicht im Zeitraum des Rechnungsdatums (#694)", async () => {
+    await sql`update company set versteuerung = 'soll' where id = 1`;
+    // Leistung im Mai (Q2), Rechnung im Juli (Q3): gemeldet wird Q2
+    await invoice([{ net: 100_000, rate: 1900 }], "2026-07-20", { from: "2026-05-01", to: "2026-05-31" });
+
+    const q2 = await figures.computeVatFigures({ year: 2026, month: 42 });
+    const q3 = await figures.computeVatFigures({ year: 2026, month: 43 });
+    expect(q2.kz81 + q2.tax81).toBe(119_000);
+    expect(q3.kz81 + q3.tax81).toBe(0);
+  }, 30_000);
 
   it("Ist: Umsatzsteuer nach Zahlungseingang, anteilig, Vorsteuer nach Belegdatum", async () => {
     const inv = await invoice([
@@ -125,9 +141,9 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     expect(sep.kz81 + sep.tax81 + sep.kz86 + sep.tax86).toBe(50_000);
     expect(sep.kz66).toBe(190);
 
-    // Aufheben der Zuordnung nimmt die Umsatzsteuer wieder heraus
+    // Aufheben der Zuordnung nimmt die Umsatzsteuer wieder heraus; am selben Tag, damit der Monat die Gegenzeile trägt
     const [allocation] = await sql`select id from allocations where amount = 300000`;
-    await bank.reverseAllocation(actor, allocation!.id);
+    await bank.reverseAllocation(actor, allocation!.id, "2026-10-01");
     const after = await figures.computeVatFigures(october);
     expect(after.kz81 + after.tax81 + after.kz86 + after.tax86).toBe(0);
   }, 30_000);
@@ -171,7 +187,8 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       for (const f of felder) expect(journal[f], `2026-${month} ${f}`).toBe(vat[f]);
     }
     const [allocation] = await sql`select id from allocations where amount = 300000`;
-    await bank.reverseAllocation(actor, allocation!.id);
+    // Der Monat des Journals soll die Gegenzeile tragen: Aufhebung am Tag der Zahlung
+    await bank.reverseAllocation(actor, allocation!.id, "2026-10-01");
     const journal = await ausJournal(10);
     expect(felder.map((f) => journal[f])).toEqual([0, 0, 0, 0]);
   }, 30_000);
@@ -192,9 +209,9 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     for (const f of ["kz81", "tax81", "kz86", "tax86"] as const) expect(journal[f], f).toBe(vatOct[f]);
     const abgleich = await import("../auswertungen/abgleich.ts");
     expect(abgleich.abweichungen((await abgleich.vatAbgleich(october)).zeilen)).toEqual([]);
-    // Aufheben der Zuordnung nimmt auch diese Bemessungsgrundlage wieder heraus
+    // Aufheben der Zuordnung nimmt auch diese Bemessungsgrundlage wieder heraus, am Tag der Zahlung
     const [allocation] = await sql`select id from allocations`;
-    await bank.reverseAllocation(actor, allocation!.id);
+    await bank.reverseAllocation(actor, allocation!.id, "2026-10-01");
     expect((await ausJournal(10)).kz86).toBe(0);
   }, 30_000);
 
@@ -231,6 +248,8 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       "1 Beleg ist noch nicht gebucht.",
       "1 Rechnungsentwurf mit Datum im Zeitraum.",
     ]);
+    // Beide Bank-Hinweise verlinken auf /bank; die Seite zeigt dort ohne Parameter schon die offenen Umsätze (#1102)
+    expect(issues.filter((i) => i.link === "/bank")).toHaveLength(2);
   });
 
   it("berechneter Entwurf wird vor dem Senden aktualisiert, manuelle Werte bleiben mit Begründung", async () => {
@@ -249,23 +268,30 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       fetchPostfach: new EricGeprueftClient().fetchPostfach,
       fetchBelege: new EricGeprueftClient().fetchBelege,
     };
-    await vat.submitReturn(actor, draft.id, spy, { kind: "validate" });
+    await vat.submitReturn(actor, draft.id, spy, { kind: "validate", herstellerId: "12345" });
     expect(xml).toContain("<Kz66>8.06</Kz66>");
     const [stored] = await sql`select kz66 from vat_returns where id = ${draft.id}`;
     expect(stored?.kz66).toBe(806);
 
     const manual = await vat.saveDraft(actor, october, { mode: "manuell", kz81: 100_000, kz86: 0, kz66: 0, reason: "Testweise von Hand" });
     expect(manual).toMatchObject({ source: "manuell", overrideReason: "Testweise von Hand", kz81: 100_000, computed: { kz66: 806 } });
-    await vat.submitReturn(actor, manual.id, spy, { kind: "validate" });
+    await vat.submitReturn(actor, manual.id, spy, { kind: "validate", herstellerId: "12345" });
     expect(xml).toContain("<Kz81>1000</Kz81>");
   }, 30_000);
 
-  async function specialInvoice(taxTreatment: "reverse_charge" | "drittland" | "steuerfrei", land: string, ustId: string, issueDate: string) {
+  async function specialInvoice(
+    taxTreatment: "reverse_charge" | "bauleistung_13b" | "drittland" | "steuerfrei",
+    land: string,
+    ustId: string,
+    issueDate: string,
+    serviceFrom: string | null = null,
+  ) {
     const contact = await contacts.createContact(actor, {
       kundennummer: "",
       name: "Alpenblick GmbH",
       strasse: "Ring 1",
-      plz: "1010",
+      // Eine deutsche PLZ hat fünf Ziffern (#914)
+      plz: land === "DE" ? "10115" : "1010",
       ort: "Wien",
       land,
       email: "a@b.example",
@@ -277,7 +303,7 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     const draft = await invoices.createDraft(actor, {
       contactId: contact.id,
       issueDate,
-      serviceFrom: null,
+      serviceFrom,
       serviceTo: null,
       paymentTermDays: 14,
       format: "zugferd",
@@ -286,10 +312,10 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       exemptionReason: taxTreatment === "steuerfrei" ? "Steuerfrei nach § 4 Nr. 21 UStG" : "",
       lines: [{ description: "Beratung", quantity: 1000, unit: "Psch." as const, unitPrice: 500_000, taxRate: 0 }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
-  it("Reverse Charge und Drittland im Rechnungsmonat (auch bei Ist), steuerfrei nach Zahlung", async () => {
+  it("Reverse Charge und Drittland im Rechnungsmonat (auch bei Ist), steuerfrei im Monat der Leistung (#1312)", async () => {
     const rc = await specialInvoice("reverse_charge", "AT", "ATU12345678", "2026-10-15");
     const ch = await specialInvoice("drittland", "CH", "", "2026-10-01");
     await specialInvoice("steuerfrei", "DE", "", "2026-10-01");
@@ -302,9 +328,10 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     await bank.allocate(actor, { kind: "invoice", transactionId: tx!.id, invoiceId: ch.id, amount: 500_000 });
 
     const result = await figures.computeVatFigures(october);
-    expect(result).toMatchObject({ kz21: 500_000, kz45: 500_000, kz48: 0, kz81: 0, steuerfrei: 0 });
+    // Die unbezahlte steuerfreie Rechnung zählt auch bei Ist im Monat der Leistung (Anleitung zur UStVA 2026, Kz 48)
+    expect(result).toMatchObject({ kz21: 500_000, kz45: 500_000, kz48: 500_000, kz81: 0, steuerfrei: 0 });
     const draft = await vat.saveDraft(actor, october, { mode: "berechnet" });
-    expect(draft).toMatchObject({ kz21: 500_000, kz45: 500_000, kz83: 0 });
+    expect(draft).toMatchObject({ kz21: 500_000, kz45: 500_000, kz48: 500_000, kz83: 0 });
     let xml = "";
     const spy = {
       validate: async (body: string) => {
@@ -315,9 +342,10 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       fetchPostfach: new EricGeprueftClient().fetchPostfach,
       fetchBelege: new EricGeprueftClient().fetchBelege,
     };
-    await vat.submitReturn(actor, draft.id, spy, { kind: "validate" });
+    await vat.submitReturn(actor, draft.id, spy, { kind: "validate", herstellerId: "12345" });
     expect(xml).toContain("<Kz21>5000</Kz21>");
     expect(xml).toContain("<Kz45>5000</Kz45>");
+    expect(xml).toContain("<Kz48>5000</Kz48>");
   }, 30_000);
 
   // DATEV weist nicht steuerbare Umsätze ins Drittland auch bei Ist-Versteuerung mit der Rechnung aus, nicht mit der
@@ -336,6 +364,116 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
     },
     30_000,
   );
+
+  // § 13b Abs. 2 Nr. 4, Abs. 5 Satz 2 UStG (#1934): Der Kunde schuldet die Steuer, die Rechnung meldet Kz 60 (Zeile 34) im
+  // Monat der Rechnung, auch bei Ist: Beim Kunden entsteht die Steuer mit der Rechnung (§ 13b Abs. 2 UStG)
+  it.each([
+    ["SKR03", "ist", "8337"],
+    ["SKR03", "soll", "8337"],
+    ["SKR04", "ist", "4337"],
+    ["SKR04", "soll", "4337"],
+  ] as const)(
+    "Bauleistung im Inland (%s, %s): Erlös auf %s, Kz 60 im Monat der Rechnung, ohne eigene USt-IdNr.",
+    async (kontenrahmen, versteuerung, konto) => {
+      await sql`update company set kontenrahmen = ${kontenrahmen}, versteuerung = ${versteuerung}, ust_id = ''`;
+      const bau = await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-09-15");
+      const [line] = await sql`select l.account, l.tax_code from journal_lines l join journal_entries e on e.id = l.entry_id
+        where e.source_id = ${bau.id} and l.credit > 0`;
+      expect(line).toMatchObject({ account: konto, tax_code: "RC13bBau" });
+      await bank.importStatement(actor, { bytes: dkbCsv([row("02.10.26", "Beispielbau", `RE ${bau.number}`, "5.000,00")]), filename: "a.csv" }, null);
+      const [tx] = await sql`select id from bank_transactions`;
+      await bank.allocate(actor, { kind: "invoice", transactionId: tx!.id, invoiceId: bau.id, amount: 500_000 });
+
+      const september = await figures.computeVatFigures({ year: 2026, month: 9 });
+      expect(september).toMatchObject({ kz60: 500_000, kz81: 0, tax81: 0, kz21: 0, kz48: 0, steuerfrei: 0 });
+      expect(september.revenue.map((r) => r.treatment)).toEqual(["bauleistung_13b"]);
+      expect(await figures.computeVatFigures(october)).toMatchObject({ kz60: 0, kz81: 0 });
+    },
+    30_000,
+  );
+
+  // § 13b Abs. 2 UStG: Beim Kunden entsteht die Steuer mit der Rechnung, spätestens mit Ablauf des Monats nach der Leistung
+  it.each(["ist", "soll"] as const)(
+    "Bauleistung im Inland (%s): späte Rechnung meldet Kz 60 spätestens im Monat nach der Leistung",
+    async (versteuerung) => {
+      await sql`update company set versteuerung = ${versteuerung}`;
+      await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-10-20", "2026-07-10");
+      await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-09-05", "2026-09-01");
+      const kz60 = await Promise.all([7, 8, 9, 10].map(async (month) => (await figures.computeVatFigures({ year: 2026, month })).kz60));
+      expect(kz60).toEqual([0, 500_000, 500_000, 0]);
+    },
+    30_000,
+  );
+
+  it("Bauleistung im Inland: Storno mindert Kz 60 im Monat des Stornos, die ZM bleibt leer", async () => {
+    const bau = await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-09-15");
+    await invoices.cancelInvoice(actor, bau.id, "2026-10-02");
+    expect((await figures.computeVatFigures({ year: 2026, month: 9 })).kz60).toBe(500_000);
+    expect((await figures.computeVatFigures(october)).kz60).toBe(-500_000);
+    expect((await (await import("./zm.ts")).zmOverview({ year: 2026, month: 43 })).zeilen).toEqual([]);
+  }, 30_000);
+
+  it("Bauleistung im Inland: Kz 60 in der gespeicherten Anmeldung und im ELSTER-XML", async () => {
+    await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-10-15");
+    const draft = await vat.saveDraft(actor, october, { mode: "berechnet" });
+    expect(draft).toMatchObject({ kz60: 500_000, kz83: 0 });
+    let xml = "";
+    const spy = {
+      validate: async (body: string) => {
+        xml = body;
+        return new EricGeprueftClient().validate(body);
+      },
+      send: new EricGeprueftClient().send,
+      fetchPostfach: new EricGeprueftClient().fetchPostfach,
+      fetchBelege: new EricGeprueftClient().fetchBelege,
+    };
+    await vat.submitReturn(actor, draft.id, spy, { kind: "validate", herstellerId: "12345" });
+    expect(xml).toContain("<Kz60>5000</Kz60>");
+  }, 30_000);
+
+  it("Bauleistung im Inland: späte Rechnung erscheint auch in den Belegquellen (revenue) des Folgemonats", async () => {
+    const inv = await specialInvoice("bauleistung_13b", "DE", "DE123456788", "2026-10-20", "2026-07-10");
+    const august = await figures.computeVatFigures({ year: 2026, month: 8 });
+    expect(august.kz60).toBe(500_000);
+    expect(august.revenue).toMatchObject([{ type: "invoice", date: "2026-08-31", invoiceId: inv.id, base: 500_000, tax: 0 }]);
+  }, 30_000);
+
+  // § 13b Abs. 4 Satz 2 UStG: Bei Anzahlungen entsteht die Steuer des Kunden mit der Zahlung; das bildet Haben für Kz 60
+  // noch nicht ab, deshalb gehen Abschlags- und Schlussrechnungen mit dieser Behandlung nicht (#1934)
+  it("Bauleistung im Inland nicht als Abschlagsrechnung", async () => {
+    const contact = await contacts.createContact(actor, {
+      kundennummer: "",
+      name: "Beispielbau GmbH",
+      strasse: "Ring 1",
+      plz: "72070",
+      ort: "Tübingen",
+      land: "DE",
+      email: "a@b.example",
+      ustId: "DE123456788",
+      iban: "",
+      leitwegId: "",
+      defaultFormat: null,
+    });
+    const draft = await invoices.createDraft(actor, {
+      contactId: contact.id,
+      issueDate: "2026-10-15",
+      serviceFrom: null,
+      serviceTo: null,
+      paymentTermDays: 14,
+      format: "zugferd",
+      note: "",
+      variant: "abschlag",
+      advanceType: "anzahlung",
+      taxTreatment: "bauleistung_13b",
+      lines: [{ description: "Abschlag Dachstuhl", quantity: 1000, unit: "Psch." as const, unitPrice: 300_000, taxRate: 0 }],
+    });
+    await expect(invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand)).rejects.toThrow("Abschlags- und Schlussrechnungen");
+  }, 30_000);
+
+  it("Bauleistung im Inland nicht ohne USt-IdNr. des Kunden und nicht an Kunden im Ausland", async () => {
+    await expect(specialInvoice("bauleistung_13b", "DE", "", "2026-10-15")).rejects.toThrow("USt-IdNr. des Kunden");
+    await expect(specialInvoice("bauleistung_13b", "AT", "ATU12345678", "2026-10-15")).rejects.toThrow("nur an Kunden in Deutschland");
+  }, 30_000);
 
   it("Reverse Charge ohne USt-IdNr. des Kunden lässt sich nicht festschreiben", async () => {
     await expect(specialInvoice("reverse_charge", "AT", "", "2026-10-15")).rejects.toThrow("USt-IdNr. des Kunden");
@@ -403,18 +541,19 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
       fetchPostfach: new EricGeprueftClient().fetchPostfach,
       fetchBelege: new EricGeprueftClient().fetchBelege,
     };
-    await vat.submitReturn(actor, draft.id, spy, { kind: "validate" });
+    await vat.submitReturn(actor, draft.id, spy, { kind: "validate", herstellerId: "12345" });
     expect(xml).toMatch(/<Kz46>100<\/Kz46>\s*<Kz47>19.00<\/Kz47>/);
     expect(xml).toContain("<Kz67>28.50</Kz67>");
     expect(xml).toMatch(/<Kz84>50<\/Kz84>\s*<Kz85>9.50<\/Kz85>/);
 
     // EÜR: Ausgabe ist der gezahlte Nettobetrag, keine Vorsteuer aus § 13b
     const reports = await import("../auswertungen/reports.ts");
-    const payments = (await reports.euerPayments(2026)).filter((p) => p.kind === "document");
-    expect(payments).toEqual([expect.objectContaining({ paid: 5_000, totals: expect.objectContaining({ tax: 0, gross: 5_000 }) })]);
-    // Die Jahreserklärung kann § 13b noch nicht übermitteln und sagt das
+    const euer = await reports.euerForYear(2026);
+    expect(euer.ausgaben.filter((l) => l.amount !== 0).map((l) => [l.key, l.amount])).toEqual([["ausgabe:software", 5_000]]);
+    expect(euer.monthly.ausgaben[9]).toBe(5_000);
+    // Die Jahreserklärung summiert § 13b über die Monate und übermittelt ihn
     const annual = await import("../jahreserklaerung/annual.ts");
-    expect((await annual.ustYear(2026)).reverseChargeTax).toBe(2_850);
+    expect((await annual.ustYear(2026)).figures).toMatchObject({ kz46: 10_000, kz47: 1_900, kz84: 5_000, kz85: 950, kz67: 2_850 });
   }, 30_000);
 
   it("§ 13b als Kleinunternehmer: Steuer schulden, keine Vorsteuer", async () => {
@@ -464,7 +603,7 @@ describe.skipIf(!testDatabaseUrl)("Voranmeldung aus Buchungen (Postgres)", () =>
   }, 30_000);
 
   it("Kontenrahmen, Versteuerung und Kleinunternehmer sind nach Buchungen im Jahr gesperrt", async () => {
-    const guard = await import("../stammdaten/settings-guard.ts");
+    const guard = await import("../auswertungen/settings-guard.ts");
     const { loadCompany } = await import("../stammdaten/company.ts");
     expect(await guard.settingsLocks("2026-10-02")).toEqual({ kontenrahmen: null, versteuerung: null, kleinunternehmer: null, rechtsform: null });
 

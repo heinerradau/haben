@@ -12,6 +12,7 @@ import {
   type DarlehenTeil,
   type Kontenrahmen,
   type PostingLine,
+  inCents,
 } from "@haben/core";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -34,7 +35,7 @@ export const loanSchema = z.object({
   term: z.enum(DARLEHEN_LAUFZEIT_KEYS),
   purpose: z.enum(DARLEHEN_ZWECK_KEYS),
   /** Restschuld eines laufenden Darlehens am Stichtag; 0 bei einem neuen, das im Bankabgleich ausgezahlt wird */
-  openingBalance: z.number().int().min(0),
+  openingBalance: inCents(z.number().int().min(0)),
   openingDate: z.iso.date().nullable(),
 });
 
@@ -49,7 +50,7 @@ export async function createLoan(actor: string, input: z.input<typeof loanSchema
 }
 
 /** Bestand je Darlehen: Restschuld beim Anlegen plus Auszahlungen, minus Tilgungen (Vorzeichen wie auf dem Konto) */
-async function bestaende(ids: string[], q: Db | Tx): Promise<Map<string, Cents>> {
+export async function bestaende(ids: string[], q: Db | Tx): Promise<Map<string, Cents>> {
   if (ids.length === 0) return new Map();
   const rows = await q
     .select({ loanId: schema.allocations.loanId, summe: sql<number>`coalesce(sum(${schema.allocations.amount}), 0)`.mapWith(Number) })
@@ -70,6 +71,26 @@ export async function listLoans(q: Db | Tx = db) {
     ...l,
     account: darlehenKonto({ geber: l.lender, laufzeit: l.term }, kontenrahmen),
     balance: l.openingBalance + (bewegt.get(l.id) ?? 0),
+  }));
+}
+
+/**
+ * Darlehen mit Bestand und den zugeordneten Zahlungen für die Liquiditätsvorschau (#1381): je Zahlung Buchungstag,
+ * Teil und Betrag mit dem Vorzeichen des Bankumsatzes. Der Buchungstag, nicht der Wirktag einer Wiederzuordnung: Der Rhythmus
+ * der Raten ist der der Abbuchungen. Aufgehobene Zuordnungen und ihre Gegenzeilen zählen nicht.
+ */
+export async function darlehenZahlungen(q: Db | Tx = db) {
+  const loans = await listLoans(q);
+  const rows = await q.execute<{ loan_id: string; loan_part: DarlehenTeil; amount: number; datum: string }>(sql`
+    select a.loan_id, a.loan_part, a.amount, t.booking_date::text as datum
+    from allocations a join bank_transactions t on t.id = a.transaction_id
+    where a.kind = 'darlehen' and a.reverses_id is null and not exists (select 1 from allocations r where r.reverses_id = a.id)
+    order by t.booking_date, a.created_at`);
+  return loans.map((l) => ({
+    id: l.id,
+    name: l.name,
+    bestand: l.balance,
+    zahlungen: [...rows].filter((r) => r.loan_id === l.id).map((r) => ({ datum: r.datum, teil: r.loan_part, betrag: Number(r.amount) })),
   }));
 }
 

@@ -1,3 +1,4 @@
+import { ebilanzPruefen } from "@haben/elster";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
@@ -13,7 +14,7 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
   let manual: typeof import("../buchhaltung/manual.ts");
   let ledger: typeof import("../buchhaltung/ledger.ts");
   let assets: typeof import("../buchhaltung/assets.ts");
-  let abschluss: typeof import("../buchhaltung/abschluss.ts");
+  let abschluss: typeof import("../jahresabschluss/abschluss.ts");
   let stammdaten: typeof import("../stammdaten/index.ts");
   let crypto: typeof import("../../crypto.ts");
   let documents: typeof import("../belege/documents.ts");
@@ -26,7 +27,7 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
     manual = await import("../buchhaltung/manual.ts");
     ledger = await import("../buchhaltung/ledger.ts");
     assets = await import("../buchhaltung/assets.ts");
-    abschluss = await import("../buchhaltung/abschluss.ts");
+    abschluss = await import("../jahresabschluss/abschluss.ts");
     stammdaten = await import("../stammdaten/index.ts");
     crypto = await import("../../crypto.ts");
     documents = await import("../belege/documents.ts");
@@ -37,8 +38,8 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
   });
 
   async function setup(kontenrahmen: "SKR03" | "SKR04", versteuerung: "ist" | "soll") {
-    await leeren(sql)`truncate journal_lines, journal_entries, document_amounts, documents, asset_depreciations, assets, annual_submissions,
-      elster_certificates, residual_terms, company cascade`;
+    await leeren(sql)`truncate journal_lines, journal_entries, document_amounts, documents, asset_depreciations, assets, iab_abzuege, annual_submissions,
+      elster_certificates, residual_terms, abschluss_vermerke, company cascade`;
     await sql.begin(async (tx) => {
       for (const table of ["year_closings", "annual_submissions"]) {
         await tx.unsafe(`alter table ${table} disable trigger ${table}_append_only`);
@@ -63,6 +64,80 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
       }),
     );
   }
+
+  it.each(["gmbh", "ug"] as const)(
+    "uebernimmt die IAB-Herabsetzung bei %s in Steuerbilanz, GuV, BVV und Anlagenspiegel",
+    async (rechtsform) => {
+      await setup("SKR03", "soll");
+      await sql`update company set rechtsform = ${rechtsform}`;
+      await manual.createManualEntry(
+        actor,
+        {
+          kind: "eroeffnung",
+          date: "2026-01-01",
+          description: "Eroeffnungsbilanz",
+          lines: [
+            { account: "1200", debit: 5_000_000, credit: 0 },
+            { account: "0800", debit: 0, credit: 5_000_000 },
+          ],
+        },
+        today,
+      );
+      await book("2026-01-02", [
+        ["0490", 3_000_000, 0],
+        ["1200", 0, 3_000_000],
+      ]);
+      await book("2026-02-01", [
+        ["1200", 4_000_000, 0],
+        ["8400", 0, 4_000_000],
+      ]);
+      const [anlage] = await sql`insert into assets (name, kind, method, account, acquisition_date, cost, useful_life_months)
+      values ('IAB Maschine', 'sonstiges', 'linear', '0490', '2026-01-01', 3000000, 120) returning id`;
+      await assets.bookDepreciation(actor, 2026, today);
+      const { iabErfassen, iabZuordnen, iabZuordnungZuruecknehmen } = await import("../buchhaltung/iab.ts");
+      const iab = await iabErfassen(actor, { jahr: 2025, betrag: 2_000_000, art: "altbestand" });
+      await iabZuordnen(actor, anlage!.id, { iabId: iab.id, hinzurechnung: 1_500_000, herabsetzung: 1_500_000, nutzungBestaetigt: true });
+      const company = await stammdaten.loadCompany();
+      const { daten, issues } = await ebilanz.ebilanzDaten(2026, company);
+      expect(issues).toEqual([]);
+      expect(daten.anlagen).toEqual([expect.objectContaining({ zugaenge: 1_500_000, afaJahr: 150_000 })]);
+      const summen = ebilanzPruefen({ year: 2026, ...daten });
+      expect(summen.get("bs.ass.fixAss")).toBe(1_350_000);
+      expect(summen.get("is.netIncome")).toBe(2_350_000);
+      expect(summen.get("BVV.profitLoss")).toBe(2_350_000);
+      expect(await assets.listAssets(2026)).toEqual([expect.objectContaining({ year: expect.objectContaining({ depreciation: 300_000 }) })]);
+      const result = await ebilanz.submitEbilanz(actor, 2026, new EricGeprueftClient(), { kind: "validate", today });
+      expect(result.ok).toBe(true);
+      await sql`insert into annual_submissions (form, year, kind, ok, code, message, figures, request_xml, response_xml, server_response_xml)
+        select form, year, 'send', ok, code, message, figures, request_xml, response_xml, server_response_xml
+        from annual_submissions where kind = 'validate'`;
+      const berichtigung = { kind: "validate" as const, today, berichtigung: true };
+      await expect(ebilanz.submitEbilanz(actor, 2026, new EricGeprueftClient(), berichtigung)).rejects.toThrow(/keine Änderung durch IAB oder Sonder-AfA/);
+      await iabZuordnungZuruecknehmen(actor, anlage!.id, iab.id);
+      expect((await ebilanz.submitEbilanz(actor, 2026, new EricGeprueftClient(), berichtigung)).ok).toBe(true);
+      const [berichtigt] = await sql`select request_xml from annual_submissions where corrects_id is not null`;
+      expect(berichtigt?.request_xml).toContain("revisionStatus.revisionStatus.B");
+    },
+    30_000,
+  );
+
+  it("ordnet beim Abgang einer IAB-Anlage AfA und Restbuchwert getrennt zu", async () => {
+    await setup("SKR03", "soll");
+    await book("2025-01-01", [
+      ["0490", 3_000_000, 0],
+      ["1200", 0, 3_000_000],
+    ]);
+    const [anlage] = await sql<{ id: string }[]>`insert into assets (name, kind, method, account, acquisition_date, cost, useful_life_months, disposal_date)
+      values ('Abgang', 'sonstiges', 'linear', '0490', '2025-01-01', 3000000, 120, '2027-12-31') returning id`;
+    const { iabErfassen, iabZuordnen } = await import("../buchhaltung/iab.ts");
+    const iab = await iabErfassen(actor, { jahr: 2024, betrag: 1_500_000, art: "altbestand" });
+    await iabZuordnen(actor, anlage!.id, { iabId: iab.id, hinzurechnung: 1_500_000, herabsetzung: 1_500_000, nutzungBestaetigt: true });
+    for (const jahr of [2025, 2026, 2027]) await assets.bookDepreciation(actor, jahr, "2028-01-10");
+    const { ebilanzPosition } = await import("@haben/core");
+    const { daten } = await ebilanz.ebilanzDaten(2027, await stammdaten.loadCompany());
+    expect(daten.werte[ebilanzPosition("SKR03", "4830", 1)!]).toBe(150_000);
+    expect(daten.werte[ebilanzPosition("SKR03", "2310", 1)!]).toBe(1_050_000);
+  }, 30_000);
 
   describe.each([
     ["SKR03", { bank: "1200", kapital: "0800", vortrag: "0860", gesellschafter: "0730", erloes: "8400", ust: "1776", aufwand: "4900", fremd: "0010" }],
@@ -149,7 +224,7 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
         ]);
         expect(Object.keys(daten.werte).some((p) => p.endsWith("1year"))).toBe(false);
         // Restlaufzeiten bestätigt: 1.000 € des Gesellschafters laufen länger als ein Jahr (§ 268 Abs. 5 HGB)
-        const { saveRestlaufzeiten } = await import("../buchhaltung/restlaufzeiten.ts");
+        const { saveRestlaufzeiten } = await import("./restlaufzeiten.ts");
         await saveRestlaufzeiten(actor, 2026, {
           jahr: [
             { account: k.gesellschafter, ueber1Jahr: 100_000 },
@@ -193,9 +268,16 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
         await expect(send()).rejects.toThrow("Das Jahr 2026 ist noch nicht abgeschlossen.");
         await abschluss.closeYear(actor, 2026, today);
         expect((await ebilanz.ebilanzOverview(2026, today))?.issues).toEqual([]);
+        // Als außerhalb übermittelt vermerkt (#2174), sendet Haben nicht; nach dem Rückzug wieder
+        const vermerke = await import("./abschluss-vermerke.ts");
+        await vermerke.vermerkeAbschluss(actor, 2026, "ebilanz", { datum: today }, today);
+        expect((await ebilanz.ebilanzOverview(2026, today))?.vermerk).toMatchObject({ datum: today });
+        await expect(send()).rejects.toThrow("außerhalb von Haben übermittelt");
+        await vermerke.nimmAbschlussVermerkZurueck(actor, 2026, "ebilanz");
         expect((await send()).ok).toBe(true);
         await expect(send()).rejects.toThrow("schon übermittelt");
         expect((await ebilanz.ebilanzOverview(2026, today))?.sent).toMatchObject({ kind: "send", ok: true });
+        await expect(vermerke.vermerkeAbschluss(actor, 2026, "ebilanz", { datum: today }, today)).rejects.toThrow("schon über Haben übermittelt");
       },
       60_000,
     );
@@ -338,6 +420,51 @@ describe.skipIf(!testDatabaseUrl)("E-Bilanz (Postgres)", () => {
       },
       60_000,
     );
+
+    // Gesetzliche Rücklage der UG (§ 5a Abs. 3 GmbHG): Gewinnrücklage nach § 266 Abs. 3 A. III. 1. HGB, keine Auffangposition
+    it("UG mit gesetzlicher Rücklage", async () => {
+      const ruecklage = kontenrahmen === "SKR03" ? "0846" : "2930";
+      await setup(kontenrahmen, "ist");
+      await sql`update company set name = 'Nordlicht UG (haftungsbeschränkt)', rechtsform = 'ug'`;
+      await manual.createManualEntry(
+        actor,
+        {
+          kind: "eroeffnung",
+          date: "2026-01-01",
+          description: "Eröffnungsbilanz",
+          lines: [
+            { account: k.bank, debit: 400_000, credit: 0 },
+            { account: k.kapital, debit: 0, credit: 100_000 },
+            { account: ruecklage, debit: 0, credit: 25_000 },
+            { account: k.vortrag, debit: 0, credit: 275_000 },
+          ],
+        },
+        today,
+      );
+      await book("2026-03-01", [
+        [k.bank, 119_000, 0],
+        [k.erloes, 0, 100_000],
+        [k.ust, 0, 19_000],
+      ]);
+
+      const company = await stammdaten.loadCompany();
+      const { daten, issues } = await ebilanz.ebilanzDaten(2026, company);
+      expect(issues).toEqual([]);
+      expect(daten.werte).toMatchObject({
+        "bs.eqLiab.equity.subscribed.corp": 100_000,
+        "bs.eqLiab.equity.revenueRes.legal": 25_000,
+        "bs.eqLiab.equity.retainedEarnings": 275_000,
+        "bs.eqLiab.equity.netIncome": 100_000,
+      });
+      expect(daten.bvv).toEqual({ eigenkapitalVorjahr: 400_000, einlagen: 0, ausschuettungen: 0 });
+      const summen = ebilanzPruefen({ year: 2026, ...daten });
+      expect(summen.get("bs.eqLiab.equity.revenueRes")).toBe(25_000);
+      expect(summen.get("bs.eqLiab.equity")).toBe(500_000);
+      expect(summen.get("bs.ass")).toBe(519_000);
+      expect(summen.get("bs.eqLiab")).toBe(519_000);
+      const validated = await ebilanz.submitEbilanz(actor, 2026, new EricGeprueftClient(), { kind: "validate", today });
+      expect(validated.ok, validated.message).toBe(true);
+    });
 
     it("Konten ohne Position hindern die E-Bilanz", async () => {
       await setup(kontenrahmen, "ist");

@@ -1,9 +1,13 @@
-import { normalizeUstId, ustIdProblem } from "./zm.ts";
+import type { BasisPoints } from "./money.ts";
+import type { OutgoingTaxDetails } from "./outgoing-tax.ts";
+import { vatTerritory } from "./vat-territories.ts";
+import { isValidGermanUstId, normalizeUstId, ustIdAufbauProblem, ustIdProblem } from "./zm.ts";
 
 /**
  * Umsatzsteuerliche Behandlung einer Ausgangsrechnung. Außer „regulaer“ stehen alle Positionen
  * auf 0 %; die Behandlung bestimmt Erlöskonto, Kennzahl der Voranmeldung, die Steuerkategorie
- * der E-Rechnung und den Pflichthinweis auf der Rechnung.
+ * der E-Rechnung und den Pflichthinweis auf der Rechnung. Der Name (`label`) steht in der Auswahl und bleibt kurz, damit er am
+ * Handy nicht abgeschnitten wird; Paragrafen stehen im Hinweis unter der Auswahl (`OutgoingTaxFields.tsx`).
  */
 export const TAX_TREATMENTS = {
   regulaer: {
@@ -13,21 +17,46 @@ export const TAX_TREATMENTS = {
     note: null,
   },
   reverse_charge: {
-    label: "Reverse Charge: Leistung an Unternehmen im EU-Ausland",
+    label: "EU, Reverse Charge: Dienstleistung oder Nutzungsrecht",
     category: "AE",
     reasonCode: "VATEX-EU-AE",
     note: "Steuerschuldnerschaft des Leistungsempfängers (Reverse Charge, Art. 196 MwStSystRL).",
   },
+  // Bauleistung an einen Unternehmer, der selbst Bauleistungen erbringt (§ 13b Abs. 2 Nr. 4, Abs. 5 Satz 2 UStG): Der
+  // Kunde im Inland schuldet die Steuer, die Rechnung trägt den Hinweis nach § 14a Abs. 5 UStG, der Umsatz steht in
+  // Kz 60 (Anleitung zur UStVA 2026, Zeile 34). In der E-Rechnung Kategorie AE wie beim EU-Reverse-Charge (#1934).
+  // https://www.gesetze-im-internet.de/ustg_1980/__13b.html
+  bauleistung_13b: {
+    label: "Inland, Bauleistung: Kunde schuldet die Steuer",
+    category: "AE",
+    reasonCode: "VATEX-EU-AE",
+    note: "Steuerschuldnerschaft des Leistungsempfängers.",
+  },
   drittland: {
-    label: "Leistung ins Nicht-EU-Ausland (im Inland nicht steuerbar)",
+    label: "Nicht-EU-Ausland: Dienstleistung oder Nutzungsrecht",
     category: "O",
     reasonCode: "VATEX-EU-O",
     note: "Im Inland nicht steuerbare Leistung (Leistungsort im Drittland).",
   },
+  nicht_steuerbar: {
+    label: "Nicht steuerbar: Schadensersatz/Mahnkosten",
+    category: "O",
+    reasonCode: "VATEX-EU-O",
+    note: "Kein Leistungsaustausch, etwa echter Schadensersatz oder nachgewiesene Mahnkosten (Abschn. 1.3 UStAE).",
+  },
+  // § 3a UStG: bestätigter ausländischer Leistungsort, keine Ableitung aus der Kundenanschrift.
+  // Nur ohne auszuweisende ausländische Umsatzsteuer; EU-B2C ist kein B2B-Reverse-Charge.
+  // https://www.gesetze-im-internet.de/ustg_1980/__3a.html
+  eu_sonstige: {
+    label: "Leistungsort EU: Dienstleistung oder Nutzungsrecht",
+    category: "O",
+    reasonCode: "VATEX-EU-O",
+    note: "Im Inland nicht steuerbare sonstige Leistung (Leistungsort im EU-Ausland).",
+  },
   // Lieferung eines Gegenstands an einen Unternehmer in einem anderen EU-Mitgliedstaat (§ 4 Nr. 1 Buchst. b, § 6a UStG):
   // Steuerkategorie K „Intra-community supply“ mit Befreiungscode VATEX-EU-IC (EN 16931, Codeliste VATEX)
   ig_lieferung: {
-    label: "Innergemeinschaftliche Lieferung (steuerfrei, § 4 Nr. 1 Buchst. b UStG)",
+    label: "Warenlieferung in die EU (innergemeinschaftliche Lieferung)",
     category: "K",
     reasonCode: "VATEX-EU-IC",
     note: "Steuerfreie innergemeinschaftliche Lieferung (§ 4 Nr. 1 Buchst. b, § 6a UStG).",
@@ -35,19 +64,19 @@ export const TAX_TREATMENTS = {
   // Lieferung eines Gegenstands ins Drittland (§ 4 Nr. 1 Buchst. a, § 6 UStG): Kategorie G „Free export item, VAT not
   // charged“ mit VATEX-EU-G. Sonstige Leistungen ins Drittland sind nicht steuerbar, siehe „drittland“.
   ausfuhr: {
-    label: "Ausfuhrlieferung ins Drittland (steuerfrei, § 4 Nr. 1 Buchst. a UStG)",
+    label: "Warenlieferung ins Nicht-EU-Ausland (Ausfuhrlieferung)",
     category: "G",
     reasonCode: "VATEX-EU-G",
     note: "Steuerfreie Ausfuhrlieferung (§ 4 Nr. 1 Buchst. a, § 6 UStG).",
   },
   steuerfrei: {
-    label: "Steuerfrei nach § 4 UStG",
+    label: "Steuerfreie Leistung, z. B. Heilbehandlung oder Unterricht",
     category: "E",
     reasonCode: null,
     note: "Steuerfreie Leistung nach § 4 UStG.",
   },
   kleinunternehmer: {
-    label: "Kleinunternehmer nach § 19 UStG",
+    label: "Kleinunternehmer: ohne Umsatzsteuer",
     category: "E",
     reasonCode: null,
     note: "Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.",
@@ -87,6 +116,15 @@ export const EU_COUNTRIES: ReadonlySet<string> = new Set([
   "SK",
 ]);
 
+/**
+ * Liegt die Anschrift im Gemeinschaftsgebiet (§ 1 Abs. 2a UStG)? Die Mitgliedstaaten und Monaco, das als Gebiet
+ * Frankreichs gilt; Unternehmen dort haben eine französische USt-IdNr. Ohne Land: nein.
+ */
+export function inEuVatArea(country: string): boolean {
+  const code = country.toUpperCase();
+  return EU_COUNTRIES.has(code) || code === "MC";
+}
+
 export const TAX_TREATMENT_KEYS = Object.keys(TAX_TREATMENTS) as [TaxTreatment, ...TaxTreatment[]];
 
 /** Hinweis auf der Rechnung: eigener Text (z. B. die genaue Befreiungsvorschrift) oder der Standardtext */
@@ -95,33 +133,81 @@ export function treatmentNote(treatment: TaxTreatment, exemptionReason?: string 
   return exemptionReason?.trim() || TAX_TREATMENTS[treatment].note;
 }
 
+/**
+ * Was an der USt-IdNr. des Kunden das Festschreiben einer Rechnung mit Reverse Charge (#1433) oder innergemeinschaftlicher
+ * Lieferung (#1413) sperrt, für eine vorhandene, normalisierte Nummer; null = nichts. Prüfung wie in der Zusammenfassenden
+ * Meldung (Art S bzw. L) und nach dem Aufbau je Mitgliedstaat. Storno und Korrektur übernehmen die Nummer einer
+ * festgeschriebenen Rechnung: bei Reverse Charge ohne Prüfung, bei der Lieferung ohne den Aufbau. Auch die Rückfrage zum
+ * Festschreiben nennt damit die Sperre statt eines Hinweises (ustIdVorFestschreiben).
+ */
+export function kundenUstIdSperre(treatment: "reverse_charge" | "ig_lieferung", buyerUstId: string, correctsInvoice = false): string | null {
+  if (treatment === "reverse_charge") return correctsInvoice ? null : (ustIdProblem(buyerUstId, "S") ?? ustIdAufbauProblem(buyerUstId));
+  return ustIdProblem(buyerUstId, "L") ?? (correctsInvoice ? null : ustIdAufbauProblem(buyerUstId));
+}
+
 /** Was an einer Rechnung mit dieser Behandlung fehlt oder nicht passt; leer = in Ordnung. */
 export function treatmentIssues(
   treatment: TaxTreatment,
-  input: { rates: number[]; sellerUstId?: string; buyerUstId?: string; buyerCountry?: string; exemptionReason?: string | null },
+  input: {
+    rates: BasisPoints[];
+    sellerUstId?: string;
+    buyerUstId?: string;
+    buyerCountry?: string;
+    buyerPostalCode?: string;
+    foreignPlace?: OutgoingTaxDetails["foreignPlace"];
+    exemptionReason?: string | null;
+    /** Storno oder Korrektur: übernimmt die USt-IdNr. der festgeschriebenen Rechnung, die sich nicht mehr berichtigen lässt */
+    correctsInvoice?: boolean;
+  },
 ): string[] {
   if (treatment === "regulaer") return [];
   const issues: string[] = [];
-  if (input.rates.some((rate) => rate !== 0)) issues.push(`${TAX_TREATMENTS[treatment].label}: alle Positionen müssen 0 % haben`);
+  if (input.rates.some((rate) => rate !== 0)) issues.push("Bei der gewählten Umsatzsteuer müssen alle Positionen 0 % haben");
   const country = input.buyerCountry?.toUpperCase();
+  // Die Sondergebiets-PLZ öffnet den Drittlandweg. Für EU-Behandlungen gelten die bisherigen Länderprüfungen.
+  // Der unverbindliche Hinweis steht getrennt von diesen Pflichtprüfungen im Kontakt und im Entwurf.
+  const territory = vatTerritory(country, input.buyerPostalCode);
   if (treatment === "reverse_charge") {
     if (!input.sellerUstId?.trim()) issues.push("Reverse Charge braucht deine USt-IdNr. in den Firmendaten");
-    if (!input.buyerUstId?.trim()) issues.push("Reverse Charge braucht die USt-IdNr. des Kunden");
+    // § 14a Abs. 1 Satz 3 UStG: die USt-IdNr. des Leistungsempfängers auf der Rechnung; die Leistung geht mit Art S und der
+    // ihm in einem anderen Mitgliedstaat erteilten Nummer in die Zusammenfassende Meldung (§ 18a Abs. 7 Satz 1 Nr. 3 Buchst. a),
+    // eine nordirische gilt nur im Warenverkehr (UStAE 1.10 Abs. 3). Geprüft wie dort und nach dem Aufbau je Mitgliedstaat
+    // (#1433), solange sich die Nummer noch berichtigen lässt. Storno und Korrektur nur, ob sie da ist: Vor #1433 ließ sich
+    // jede Nummer festschreiben.
+    const buyerUstId = normalizeUstId(input.buyerUstId ?? "");
+    if (!buyerUstId) issues.push("Reverse Charge braucht die USt-IdNr. des Kunden");
+    else {
+      const problem = kundenUstIdSperre(treatment, buyerUstId, input.correctsInvoice);
+      if (problem) issues.push(problem);
+    }
     if (country === "DE") issues.push("Reverse Charge gilt nur für Kunden im EU-Ausland");
+  }
+  if (treatment === "bauleistung_13b") {
+    // EN 16931 BR-AE-02: Kategorie AE braucht beim Käufer die USt-IdNr. (BT-48) oder eine Registernummer (BT-47), die Haben
+    // am Kontakt nicht führt. Auf der Rechnung selbst ist sie keine Pflichtangabe; beim Verkäufer genügt die Steuernummer
+    // (BT-32), deshalb hier keine Prüfung der eigenen USt-IdNr. (KoSIT-Validator, #1934)
+    const buyerUstId = normalizeUstId(input.buyerUstId ?? "");
+    if (!buyerUstId) issues.push("Bauleistung im Inland braucht die USt-IdNr. des Kunden (für die E-Rechnung)");
+    else if (!input.correctsInvoice && !isValidGermanUstId(buyerUstId)) {
+      issues.push(`${buyerUstId}: keine gültige deutsche USt-IdNr. (DE und neun Ziffern mit Prüfziffer)`);
+    }
+    if (country && country !== "DE") issues.push("Bauleistung im Inland nur an Kunden in Deutschland");
   }
   if (treatment === "ig_lieferung") {
     // § 14a Abs. 3 UStG: auf der Rechnung die USt-IdNr. von Lieferer und Abnehmer; § 6a Abs. 1 Satz 1 Nr. 4: der Abnehmer
-    // verwendet eine ihm von einem anderen Mitgliedstaat erteilte USt-IdNr. Geprüft wie in der Zusammenfassenden Meldung.
+    // verwendet eine ihm von einem anderen Mitgliedstaat erteilte USt-IdNr. Geprüft wie in der Zusammenfassenden Meldung, dazu
+    // der Aufbau je Mitgliedstaat (#1413): Nach dem Festschreiben ließe sich die Nummer nicht mehr berichtigen. Storno und
+    // Korrektur nicht, sie nehmen eine festgeschriebene Rechnung zurück, auch eine von vor #1413.
     if (!input.sellerUstId?.trim()) issues.push("Innergemeinschaftliche Lieferung braucht deine USt-IdNr. in den Firmendaten (§ 14a Abs. 3 UStG)");
     const buyerUstId = normalizeUstId(input.buyerUstId ?? "");
     if (!buyerUstId) issues.push("Innergemeinschaftliche Lieferung braucht die USt-IdNr. des Kunden (§ 6a Abs. 1 Nr. 4 UStG)");
     else {
-      const problem = ustIdProblem(buyerUstId, "L");
+      const problem = kundenUstIdSperre(treatment, buyerUstId, input.correctsInvoice);
       if (problem) issues.push(problem);
     }
     // Nordirland gehört für Waren weiter zum Gemeinschaftsgebiet (XI-Nummer bei Ländercode GB)
     const nordirland = country === "GB" && buyerUstId.startsWith("XI");
-    if (country && (country === "DE" || !(EU_COUNTRIES.has(country) || nordirland))) {
+    if (country && (country === "DE" || !(inEuVatArea(country) || nordirland))) {
       issues.push("Innergemeinschaftliche Lieferung nur an Kunden in einem anderen EU-Mitgliedstaat");
     }
   }
@@ -129,11 +215,16 @@ export function treatmentIssues(
     // EN 16931 BR-G-02: Kategorie G verlangt die USt-IdNr. des Verkäufers (BT-31) oder seines Steuervertreters
     if (!input.sellerUstId?.trim()) issues.push("Ausfuhrlieferung braucht deine USt-IdNr. in den Firmendaten (EN 16931 BR-G-02)");
     // Haben nimmt die Anschrift des Kunden als Bestimmungsort; liegt sie in der EU, passt die Ausfuhr nicht
-    if (country && EU_COUNTRIES.has(country)) {
+    if (country && !territory && inEuVatArea(country)) {
       issues.push("Ausfuhrlieferung nur an Kunden außerhalb der EU; im Gemeinschaftsgebiet ist es eine innergemeinschaftliche Lieferung");
     }
   }
-  if (treatment === "drittland" && country === "DE") issues.push("Der Kunde sitzt in Deutschland; die Leistung ist im Inland steuerbar");
+  const place = input.foreignPlace;
+  const actualForeignPlace =
+    place?.noForeignVat && /^[A-Z]{2}$/.test(place.country) && (!inEuVatArea(place.country) || vatTerritory(place.country, place.postalCode));
+  if (treatment === "drittland" && country === "DE" && !territory && !actualForeignPlace) {
+    issues.push("Der Kunde sitzt in Deutschland; die Leistung ist im Inland steuerbar");
+  }
   if (treatment === "steuerfrei" && !input.exemptionReason?.trim()) {
     issues.push("Bei steuerfreien Umsätzen bitte die Vorschrift angeben, z. B. „Steuerfrei nach § 4 Nr. 14 UStG“");
   }

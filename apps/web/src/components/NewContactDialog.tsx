@@ -1,15 +1,19 @@
 import { useRouter } from "@tanstack/react-router";
 import type { ContactInput } from "../server/modules/stammdaten/index.ts";
-import { ContactForm, type IbanSuggestion, type SavedContact } from "./ContactForm.tsx";
+import { ContactForm, type SavedContact } from "./ContactForm.tsx";
+import type { IbanSuggestion } from "./ContactFormTeile.tsx";
 import { FormDialog } from "./FormDialog.tsx";
 
 const TITLE = { kunde: "Neuen Kunden anlegen", lieferant: "Neuen Lieferanten anlegen" } as const;
+/** Der Knopf nimmt den Titel auf, damit er sagt, was er anlegt (#2108) */
+const ANLEGEN = { kunde: "Kunden anlegen", lieferant: "Lieferanten anlegen" } as const;
 
 /**
  * Neuen Kontakt anlegen, wo er gebraucht wird (Rechnungsentwurf, wiederkehrende Rechnung, Beleg, Dauerbeleg, #330): Kunde
  * oder Lieferant ist nur die Vorbelegung der Rolle, im Formular gehen beide. Abbrechen und Fehler lassen die Eingaben
- * draußen stehen. Gehört neben das Formular, nicht hinein: Das Formular im Dialog schickte sonst auch das äußere ab.
- * Gibt es die USt-IdNr. schon, weist das Formular darauf hin (UstIdHinweis).
+ * draußen stehen. Darf im Formular der Seite stehen (Beleg prüfen): FormDialog hängt am body, und Redact reicht das Absenden
+ * wie der Browser nur im DOM weiter. React DOM gäbe es über das Portal an das äußere Formular weiter, und das speicherte mit
+ * (e2e zu #1835). Gibt es die USt-IdNr. schon, weist das Formular darauf hin (UstIdHinweis).
  */
 export function NewContactDialog({
   rolle,
@@ -36,6 +40,7 @@ export function NewContactDialog({
     <FormDialog open={name !== null} title={TITLE[rolle]} onClose={onClose}>
       <ContactForm
         contact={null}
+        anlegenText={ANLEGEN[rolle]}
         prefill={{ ...prefill, ...(name ? { name } : {}), isCustomer: rolle === "kunde", isSupplier: rolle === "lieferant" }}
         ibanSuggestion={ibanSuggestion}
         onSaved={(saved) => {

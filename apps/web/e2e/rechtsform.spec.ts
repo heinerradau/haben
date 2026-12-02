@@ -17,19 +17,27 @@ test("Einzelunternehmen: Lohn ohne Gesellschafter-Geschäftsführer, Journal ohn
   await expect(art).toHaveValue("minijob");
   await expect(page.getByLabel("Statusfeststellung (§ 7a SGB IV)")).toHaveCount(0);
 
-  // Manuelle Buchungen, Eröffnung und Ausschüttung entstehen nur in GmbH und UG
+  // Eröffnung und Ausschüttung entstehen nur in GmbH und UG; die Auswahl der Herkunft bietet nur, was im Monat vorkommt (#1974)
   await page.goto("/buchungen");
   await page.waitForLoadState("networkidle");
-  const herkunft = page.getByRole("group", { name: "Herkunft" });
-  await expect(herkunft.getByRole("button", { name: /^Pauschale/ })).toBeVisible();
-  for (const name of [/^Manuell/, /^Eröffnung/, /^Ausschüttung/]) await expect(herkunft.getByRole("button", { name })).toHaveCount(0);
+  const herkunft = page.getByRole("search", { name: "Buchungen filtern" }).getByLabel("Herkunft").locator("option");
+  for (const option of await herkunft.allInnerTexts()) expect(option).not.toMatch(/· 0$/);
+  for (const text of [/^Eröffnung/, /^Ausschüttung/]) await expect(herkunft.filter({ hasText: text })).toHaveCount(0);
 });
 
 test("Einzelunternehmen: was nur ein Einzelunternehmen hat, bleibt sichtbar", async ({ page }) => {
   await page.goto("/finanzamt");
   await page.waitForLoadState("networkidle");
-  await expect(page.getByRole("button", { name: "Vorauszahlungen herabsetzen" })).toBeVisible();
+  await expect(page.getByRole("radio", { name: "Vorauszahlungen herabsetzen" })).toBeVisible();
   await expect(page.getByRole("heading", { name: `Einkommensteuer-Vorauszahlungen ${currentYear()}` })).toBeVisible();
+  // Die Schätzrechnung steht zugeklappt, öffnet sich per Klick und per Sprung auf #schaetzung (#1253)
+  const schaetzung = page.locator("details#schaetzung");
+  await expect(schaetzung).not.toHaveAttribute("open");
+  await schaetzung.locator("summary").click();
+  await expect(schaetzung.getByText("Hochgerechnet auf")).toBeVisible();
+  await page.goto("/");
+  await page.goto("/finanzamt#schaetzung");
+  await expect(page.locator("details#schaetzung")).toHaveAttribute("open");
 
   await page.goto(`/jahreserklaerung/${YEAR}`);
   await page.waitForLoadState("networkidle");
@@ -39,6 +47,8 @@ test("Einzelunternehmen: was nur ein Einzelunternehmen hat, bleibt sichtbar", as
   await page.waitForLoadState("networkidle");
   await expect(page.getByRole("link", { name: "EÜR als CSV" })).toBeVisible();
   await expect(page.getByRole("heading", { name: `Einnahmen-Überschuss-Rechnung ${YEAR}` })).toBeVisible();
+  // Der Gewinn ist nicht netto minus netto: Die Karte nennt die Bruttosummen, aus denen er sich ergibt (in der GmbH steht dort etwas anderes, gmbh.spec.ts)
+  await expect(page.getByText(/Brutto: .+ Einnahmen minus .+ Ausgaben \(EÜR\)/)).toBeVisible();
 
   await page.goto("/dauerbelege/neu");
   await page.waitForLoadState("networkidle");

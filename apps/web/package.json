@@ -11,17 +11,20 @@
     "typecheck": "bun --bun tsc -p .",
     "db:generate": "bun --bun drizzle-kit generate",
     "db:migrate": "bun src/server/db/migrate.ts",
+    "db:umstellung": "bun src/server/modules/umstellung/cli.ts",
     "e2e": "bun --bun playwright test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.0.0",
     "@azure/msal-node": "^7.2.1",
     "@better-auth/passkey": "^1.7.14",
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@firsttris/gobd-kern": "workspace:*",
     "@haben/core": "workspace:*",
-    "@haben/einvoice": "workspace:*",
+    "@haben/dokumente": "workspace:*",
     "@haben/elster": "workspace:*",
     "@haben/import": "workspace:*",
-    "@modelcontextprotocol/sdk": "1.32.2",
     "@myriaddreamin/typst-ts-node-compiler": "0.7.0",
     "@tanstack/react-router": "^1.170.41",
     "@tanstack/react-start": "^1.168.60",
@@ -41,15 +44,14 @@
     "@axe-core/playwright": "^4.14.0",
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/ibm-plex-sans": "^5.3.0",
-    "@playwright/test": "1.64.1",
-    "@types/mailparser": "^3.9.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@playwright/test": "1.65.1",
     "@types/node": "^26.6.4",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
     "drizzle-kit": "^0.31.11",
     "nitro": "3.0.260903-beta",
-    "vite": "^8.3.2",
-    "vite-tsconfig-paths": "^6.1.1"
+    "vite": "^8.3.2"
   }
 }

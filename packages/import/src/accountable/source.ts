@@ -1,8 +1,9 @@
+import type { BasisPoints, Cents } from "@haben/core";
 import { XMLParser } from "fast-xml-parser";
-import { unzipSync } from "fflate";
+import { entpackBudget, unzipBegrenzt } from "../entpack-grenze.ts";
 import { parseDatevBuchungsstapel, type DatevStack } from "../datev.ts";
 import type { AccountableBankMovement, AccountableExpenseRow, AccountableReceipt, AccountableRevenue } from "./types.ts";
-import { readXlsxSheet } from "./xlsx.ts";
+import { readXlsxSheet, type XlsxFiles } from "./xlsx.ts";
 
 /**
  * Liest einen Accountable-DATEV-Export (`Accountable_<Name>_skr03_<Datum>_…zip`) aus dem Speicher.
@@ -69,7 +70,9 @@ const COLUMNS = {
  */
 export function readAccountableExport(archive: Uint8Array): AccountableExport {
   const warnings: string[] = [];
-  const outer = unzipSync(archive);
+  // Ein Budget für den Export, Belege.zip und Daten.xlsx darin zusammen
+  const budget = entpackBudget(archive.length);
+  const outer = unzipBegrenzt(archive, budget);
 
   const stackName = Object.keys(outer).find((name) => /(^|\/)EXTF.*\.csv$/i.test(name));
   if (!stackName) throw new Error("Kein DATEV-Buchungsstapel (EXTF…csv) im Export gefunden.");
@@ -85,7 +88,7 @@ export function readAccountableExport(archive: Uint8Array): AccountableExport {
   if (!belegeName) {
     warnings.push("Belege.zip fehlt; der Umzug übernimmt nur die Buchungen.");
   } else {
-    const inner = unzipSync(outer[belegeName]!);
+    const inner = unzipBegrenzt(outer[belegeName]!, budget);
     const xmlName = Object.keys(inner).find((name) => base(name).toLowerCase() === "document.xml");
     if (!xmlName) {
       warnings.push("document.xml fehlt in Belege.zip; Zuordnung Buchung → Beleg nicht möglich.");
@@ -108,9 +111,11 @@ export function readAccountableExport(archive: Uint8Array): AccountableExport {
   }
 
   const expenseFile = Object.keys(outer).find((name) => base(name).toLowerCase() === "daten.xlsx");
-  const expenses = expenseFile ? expensesOf(outer[expenseFile]!) : [];
-  const bankMovements = expenseFile ? bankMovementsOf(outer[expenseFile]!) : [];
-  const revenues = expenseFile ? revenuesOf(outer[expenseFile]!) : [];
+  // Daten.xlsx einmal entpacken: die drei Sheets lesen aus denselben Dateien und belasten das Budget einmal
+  const sheets = expenseFile ? unzipBegrenzt(outer[expenseFile]!, budget) : null;
+  const expenses = sheets ? expensesOf(sheets) : [];
+  const bankMovements = sheets ? bankMovementsOf(sheets) : [];
+  const revenues = sheets ? revenuesOf(sheets) : [];
 
   const receiptByGuid = new Map(receipts.map((receipt) => [receipt.guid, receipt]));
 
@@ -122,7 +127,7 @@ export function readAccountableExport(archive: Uint8Array): AccountableExport {
 }
 
 /** Die Zeilen des Sheets „Ausgaben“ in die Form, mit der `map.ts` arbeitet */
-function expensesOf(xlsx: Uint8Array): AccountableExpenseRow[] {
+function expensesOf(xlsx: XlsxFiles): AccountableExpenseRow[] {
   return readXlsxSheet(xlsx, "Ausgaben").map((row, index) => ({
     bookingDate: isoDate(row[COLUMNS.bookingDate]),
     supplierName: textOrNull(row[COLUMNS.supplierName]),
@@ -155,7 +160,7 @@ const MOVEMENT_COLUMNS = {
 } as const;
 
 /** Die Zeilen des Sheets „Kontobewegungen“: die Umsätze des Bankkontos, mit Vorzeichen */
-function bankMovementsOf(xlsx: Uint8Array): AccountableBankMovement[] {
+function bankMovementsOf(xlsx: XlsxFiles): AccountableBankMovement[] {
   return readXlsxSheet(xlsx, "Kontobewegungen").map((row, index) => ({
     date: isoDate(row[MOVEMENT_COLUMNS.date]),
     account: (row[MOVEMENT_COLUMNS.account] ?? "").trim(),
@@ -185,7 +190,7 @@ const REVENUE_COLUMNS = {
 } as const;
 
 /** Die Zeilen des Sheets „Rechnungen“: Ausgangsrechnungen und sonstige Einnahmen */
-function revenuesOf(xlsx: Uint8Array): AccountableRevenue[] {
+function revenuesOf(xlsx: XlsxFiles): AccountableRevenue[] {
   return readXlsxSheet(xlsx, "Rechnungen").map((row, index) => ({
     number: (row[REVENUE_COLUMNS.number] ?? "").trim(),
     kind: (row[REVENUE_COLUMNS.kind] ?? "").trim(),
@@ -207,7 +212,7 @@ function revenuesOf(xlsx: Uint8Array): AccountableRevenue[] {
  * Betrag mit Vorzeichen in Cent: „-44.99“ → −4499. `euros` nimmt nur Beträge ohne Vorzeichen,
  * hier ist das Minus die Richtung der Zahlung und darf nicht verloren gehen.
  */
-function signedEuros(value: string | undefined): number | null {
+function signedEuros(value: string | undefined): Cents | null {
   const raw = (value ?? "").trim().replace(/\s/g, "");
   if (raw === "") return null;
   const negative = raw.startsWith("-");
@@ -230,7 +235,7 @@ function isoDate(value: string | undefined): string | null {
 }
 
 /** „45,49“ oder „1.234,56“ → Cent; leer → null */
-function euros(value: string | undefined): number | null {
+function euros(value: string | undefined): Cents | null {
   const amount = decimal(value);
   return amount === null ? null : Math.round(amount * 100);
 }
@@ -239,7 +244,7 @@ function euros(value: string | undefined): number | null {
  * „0,19“ bzw. „0.19“ → 1900 Basispunkte. Ein Wert über 1 ist schon Prozent (19 → 1900), denn die
  * Spalte ist in der echten Datei ein Bruchteil, in von Hand gepflegten Tabellen aber Prozent.
  */
-function basisPoints(value: string | undefined): number | null {
+function basisPoints(value: string | undefined): BasisPoints | null {
   const rate = decimal(value);
   if (rate === null) return null;
   return Math.round(rate > 1 ? rate * 100 : rate * 10000);

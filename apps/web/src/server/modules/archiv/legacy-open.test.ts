@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
 import { today as heute } from "../../today.ts";
 import { addDays } from "@haben/core";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 function dkbCsv(rows: string[][]) {
   const header = `"Girokonto";"DE12 1203 0000 1234 5678 90"\n""\n`;
@@ -15,8 +16,9 @@ const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7]);
 
 describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () => {
   let legacy: typeof import("./legacy-open.ts");
-  let bank: typeof import("../bank/bank.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let cutoffReader: typeof import("../auswertungen/altbestand-stichtag.ts");
+  let bank: typeof import("../bank/index.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let figures: typeof import("../umsatzsteuer/vat-figures.ts");
   let reports: typeof import("../auswertungen/reports.ts");
   let storage: typeof import("../../storage.ts");
@@ -26,8 +28,9 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
   beforeAll(async () => {
     sql = await setupTestDb();
     legacy = await import("./legacy-open.ts");
-    bank = await import("../bank/bank.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    cutoffReader = await import("../auswertungen/altbestand-stichtag.ts");
+    bank = await import("../bank/index.ts");
+    invoices = await import("../rechnungen/index.ts");
     figures = await import("../umsatzsteuer/vat-figures.ts");
     reports = await import("../auswertungen/reports.ts");
     storage = await import("../../storage.ts");
@@ -38,6 +41,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
   });
 
   async function legacyVoucher(values: {
+    source?: "lexoffice" | "sevdesk" | "buchhaltungsbutler" | "accountable" | "wiso" | "import";
     type: string;
     direction: "einnahme" | "ausgabe";
     number: string;
@@ -53,6 +57,8 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
     mime?: string;
     contact?: string;
     category?: string;
+    /** Kennung im Quellprogramm; ohne Nummer bildet Haben daraus die Ersatznummer (SD-, FB-, LX-) */
+    lexofficeId?: string;
   }) {
     const rate = values.rate ?? 1900;
     const gross = values.net + values.tax;
@@ -63,14 +69,18 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
         ? null
         : { status: paid >= gross ? "balanced" : "openRevenue", openAmount: values.openAmount ?? gross - paid, paidDate: null, items };
     const [contact] = values.contact ? await sql`select id from contacts where name = ${values.contact}` : [];
-    const [row] = await sql`insert into lexoffice_vouchers (lexoffice_id, import_id, type, direction, number, date, due_date, status, contact_id,
+    const [row] = await sql`insert into lexoffice_vouchers (source, lexoffice_id, import_id, type, direction, number, date, due_date, status, contact_id,
         contact_name, net, tax, gross, taxes, categories, payment, raw)
-      values (${crypto.randomUUID()}, (select id from lexoffice_imports limit 1), ${values.type}, ${values.direction}, ${values.number},
+      values (${values.source ?? "lexoffice"}, ${values.lexofficeId ?? crypto.randomUUID()}, (select id from lexoffice_imports limit 1), ${values.type}, ${values.direction}, ${values.number},
         ${values.date}, ${values.date}, ${values.status ?? "open"}, ${contact?.id ?? null}, ${values.contact ?? "Bürobedarf Schmidt KG"},
         ${values.net}, ${values.tax}, ${gross}, ${JSON.stringify([{ rate, net: values.net, tax: values.tax }])}::jsonb,
         ${JSON.stringify(values.direction === "ausgabe" ? [{ categoryId: "x", name: values.category ?? "Bürobedarf", rate, net: values.net, tax: values.tax }] : [])}::jsonb,
-        ${payment ? JSON.stringify(payment) : null}::jsonb, ${JSON.stringify({ address: { name: values.contact ?? "" } })}::jsonb)
+        ${payment ? JSON.stringify(payment) : null}::jsonb, ${JSON.stringify({ address: { name: values.contact ?? "" }, ...(values.source === "import" ? { sourceName: "Beispiel-App" } : {}) })}::jsonb)
       returning id`;
+    if (values.source === "import") {
+      await sql`insert into external_imports (source, external_id, kind, payload_hash, voucher_id, payload)
+        values ('Beispiel-App', ${row!.id}, 'invoice', ${"0".repeat(64)}, ${row!.id}, '{}'::jsonb)`;
+    }
     if (values.file) {
       const sha = await storage.storeFile(values.file);
       await sql`insert into lexoffice_voucher_files (voucher_id, role, filename, mime_type, sha256, size)
@@ -88,6 +98,70 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
               'DE123456789', 'BY', 'DE89370400440532013000', 'ist', 'SKR03')`;
     await sql`insert into contacts (name, strasse, plz, ort) values ('Nordwerk Software GmbH', 'Hafenstraße 5', '20457', 'Hamburg')`;
     await sql`insert into lexoffice_imports (status, progress) values ('fertig', ${JSON.stringify({ phase: "fertig" })}::jsonb)`;
+  });
+
+  it.each(["lexoffice", "sevdesk", "buchhaltungsbutler", "accountable", "wiso", "import"] as const)(
+    "liefert bei einer übernommenen Rechnung die gespeicherte Herkunft %s statt sie aus der Nummer zu erraten",
+    async (source) => {
+      const id = await legacyVoucher({
+        source,
+        type: "invoice",
+        direction: "einnahme",
+        number: "LX-2026-1",
+        date: "2026-09-20",
+        net: 10_000,
+        tax: 1_900,
+        file: PDF,
+        contact: "Nordwerk Software GmbH",
+      });
+      const result = await legacy.takeOverLegacyItem(actor, id);
+      const detail = await invoices.getInvoice(result.id);
+      expect(detail).toMatchObject({ importSource: { source, sourceName: source === "import" ? "Beispiel-App" : null } });
+      expect(Buffer.from(detail!.invoice.pdf!).toString()).toBe(new TextDecoder().decode(PDF));
+    },
+  );
+
+  it("lehnt eine Nummer ab, die es in Haben schon gibt: keine zweite Rechnung, kein neuer Kontakt", async () => {
+    const first = await legacyVoucher({ type: "invoice", direction: "einnahme", number: "RE1019", date: "2026-09-20", net: 10_000, tax: 1_900, file: PDF });
+    await legacy.takeOverLegacyItem(actor, first);
+    const contacts = await sql`select count(*)::int as n from contacts`;
+    const second = await legacyVoucher({ type: "invoice", direction: "einnahme", number: "RE1019", date: "2026-09-21", net: 20_000, tax: 3_800, file: PDF });
+    const error = await legacy.takeOverLegacyItem(actor, second).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf((await import("../auswertungen/index.ts")).TakeoverError);
+    expect(error).toHaveProperty("message", "Die Rechnungsnummer RE1019 gibt es in Haben schon.");
+    expect(await sql`select number, gross from invoices`).toEqual([{ number: "RE1019", gross: 11_900 }]);
+    expect(await sql`select count(*)::int as n from contacts`).toEqual(contacts);
+  });
+
+  it.each([
+    ["sevdesk", "abc/77", "def/77", "SD-77"],
+    ["lexoffice", "a1b2c3d4-0001", "a1b2c3d4-0002", "LX-a1b2c3d4"],
+  ] as const)("meldet bei %s ohne Nummer eine schon vergebene Ersatznummer klar", async (source, a, b, number) => {
+    const first = await legacyVoucher({
+      source,
+      lexofficeId: a,
+      type: "invoice",
+      direction: "einnahme",
+      number: "",
+      date: "2026-09-20",
+      net: 10_000,
+      tax: 1_900,
+      file: PDF,
+    });
+    await legacy.takeOverLegacyItem(actor, first);
+    const second = await legacyVoucher({
+      source,
+      lexofficeId: b,
+      type: "invoice",
+      direction: "einnahme",
+      number: "",
+      date: "2026-09-21",
+      net: 10_000,
+      tax: 1_900,
+      file: PDF,
+    });
+    await expect(legacy.takeOverLegacyItem(actor, second)).rejects.toThrow(`Die Rechnungsnummer ${number} gibt es in Haben schon.`);
+    expect(await sql`select number from invoices`).toEqual([{ number }]);
   });
 
   it("listet offene Posten mit Gründen, wenn etwas nicht geht", async () => {
@@ -131,6 +205,46 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
       ["RE1021", 116_000, "Steuersatz, den Haben nicht kennt"],
       ["B-77", 11_900, "keine Datei aus Lexoffice"],
     ]);
+  });
+
+  // #1317: Nach der Rücknahme einer Bestätigung „ohne Datei“ gilt der Beleg wieder als offen; der Grund beim Übernehmen
+  // kommt aus takeoverFileIssue und nennt den Weg über die Belegansicht. Eine stehende Bestätigung behält ihren eigenen
+  // Satz, ein Beleg ohne Stand bleibt bei „keine Datei aus …“.
+  it("nennt nach der Rücknahme einer Bestätigung wieder den Weg über die Belegansicht (#1317)", async () => {
+    const zurueckgenommen = await legacyVoucher({
+      source: "sevdesk",
+      type: "purchaseinvoice",
+      direction: "ausgabe",
+      number: "B-80",
+      date: "2026-09-25",
+      net: 10_000,
+      tax: 1_900,
+    });
+    // Verlauf wie nach Bestätigung und Rücknahme: die ältere Zeile bestätigt, die jüngere nimmt zurück
+    await sql`insert into legacy_file_states (voucher_id, state, message, created_by, created_at)
+      values (${zurueckgenommen}, 'bestaetigt_ohne_datei', 'In sevDesk geprüft: keine Datei hinterlegt.', 'test-user', now() - interval '1 day')`;
+    await sql`insert into legacy_file_states (voucher_id, state, message, created_by)
+      values (${zurueckgenommen}, 'bestaetigung_zurueckgenommen', 'Bestätigung zurückgenommen: falscher Beleg geprüft', 'test-user')`;
+    // Gegenprobe: wo die Bestätigung steht, bleibt der bisherige Satz
+    const bestaetigt = await legacyVoucher({
+      source: "sevdesk",
+      type: "purchaseinvoice",
+      direction: "ausgabe",
+      number: "B-81",
+      date: "2026-09-26",
+      net: 10_000,
+      tax: 1_900,
+    });
+    await sql`insert into legacy_file_states (voucher_id, state, message, created_by)
+      values (${bestaetigt}, 'bestaetigt_ohne_datei', 'In sevDesk geprüft: keine Datei hinterlegt.', 'test-user')`;
+
+    expect((await legacy.openLegacyItems()).map((i) => [i.number, i.blocker])).toEqual([
+      ["B-80", "ohne Datei, Bestätigung zurückgenommen – prüfen, dann erneut bestätigen und in Haben von Hand erfassen"],
+      ["B-81", "ohne Datei (bestätigt) – in Haben von Hand erfassen"],
+    ]);
+    // Ohne Datei gibt es nichts zu übernehmen; die Übernahme nennt denselben Grund
+    await expect(legacy.takeOverLegacyItem(actor, zurueckgenommen)).rejects.toThrow(/Bestätigung zurückgenommen/);
+    expect(await sql`select 1 from documents where lexoffice_voucher_id = ${zurueckgenommen}`).toHaveLength(0);
   });
 
   it("übernimmt eine offene Rechnung; Zahlung im Bankabgleich macht die Umsatzsteuer fällig (Ist)", async () => {
@@ -180,17 +294,15 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
     const september = await figures.computeVatFigures({ year: 2026, month: 9 });
     expect(september.kz81).toBe(0);
     // EÜR aus dem Journal (#542): Die übernommene Rechnung steht gegen den Saldenvortrag ohne Erlöszeile; die Zahlung
-    // verteilt sich auf die Zeilen, die Haben für die Rechnung gebucht hätte, und wird je Zeile abgeglichen
+    // verteilt sich auf die Zeilen, die Haben für die Rechnung gebucht hätte. Der Gewinn nach der DATEV-Formel stimmt damit
+    const { euerForYear } = await import("../auswertungen/reports.ts");
+    const zeilen = await euerForYear(2026);
+    const zeile = (key: string) => [...zeilen.einnahmen, ...zeilen.ausgaben].find((l) => l.key === key)?.amount;
+    expect([zeile("einnahmenSteuerpflichtig"), zeile("vereinnahmteUst"), zeilen.gewinn]).toEqual([400_000, 76_000, 476_000]);
     const abgleich = await import("../auswertungen/abgleich.ts");
     const euer = await abgleich.euerAbgleich(2026);
     expect(euer.hinweise).toEqual([]);
-    expect(euer.zeilen.filter((z) => z.posten.startsWith("EÜR:")).map((z) => [z.posten, z.journal, z.quelle])).toEqual(
-      expect.arrayContaining([
-        ["EÜR: Umsatzsteuerpflichtige Betriebseinnahmen (netto)", 400_000, 400_000],
-        ["EÜR: Vereinnahmte Umsatzsteuer", 76_000, 76_000],
-        ["EÜR: Gewinn nach der DATEV-Formel", 476_000, 476_000],
-      ]),
-    );
+    expect(euer.zeilen.find((z) => z.posten === "EÜR: Gewinn nach der DATEV-Formel")).toMatchObject({ journal: 476_000, quelle: 476_000 });
     expect(abgleich.abweichungen(euer.zeilen)).toEqual([]);
   });
 
@@ -215,6 +327,28 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
     ]);
     expect(await bank.openItems()).toEqual([]);
   });
+
+  // Gefunden im TDD-Review von #1144: Bei Ist steht das Netto des Stornos ohne Steuerschlüssel auf dem Saldenvortrag; der
+  // Abgleich Beleg gegen Buchung darf das nicht als abweichendes Netto der Rechnung melden
+  for (const versteuerung of ["ist", "soll"] as const)
+    it(`Storno einer übernommenen Rechnung: Abgleich Rechnung gegen Buchung ohne Abweichung (${versteuerung})`, async () => {
+      await sql`update company set versteuerung = ${versteuerung}`;
+      const id = await legacyVoucher({
+        type: "invoice",
+        direction: "einnahme",
+        number: `RE1040-${versteuerung}`,
+        date: "2026-09-20",
+        net: 400_000,
+        tax: 76_000,
+        file: PDF,
+        contact: "Nordwerk Software GmbH",
+      });
+      const { id: invoiceId } = await legacy.takeOverLegacyItem(actor, id);
+      await invoices.cancelInvoice(actor, invoiceId, "2026-10-10");
+      const abgleich = await import("../auswertungen/abgleich.ts");
+      const jahr = await abgleich.abgleichJahr(2026, "2026-11-15");
+      expect(abgleich.abweichungen(jahr.zeilen.filter((z) => z.bereich === "beleg"))).toEqual([]);
+    });
 
   it("übernimmt eine in Lexoffice brutto gerechnete Rechnung centgenau, das Storno hebt sie exakt auf", async () => {
     // 9,80 € brutto: 8,24 € netto, 1,56 € Steuer; netto nachgerechnet wären es 1,57 €
@@ -322,7 +456,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
             taxRate: l.taxRate,
           })),
         } as never);
-        await invoices.finalizeInvoice(actor, draft.id);
+        await invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
         await invoices.cancelInvoice(actor, invoiceId, "2026-11-03");
         // Kein Erlöskonto: Korrektur, Storno und Storno der Korrektur gehen gegen den Saldenvortrag
         const erloese = await sql`select l.account, sum(l.credit) - sum(l.debit) as saldo from journal_lines l
@@ -365,7 +499,8 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
       mime: "image/jpeg",
     });
     await legacy.takeOverAll(actor);
-    const [doc] = await sql`select category from documents where lexoffice_voucher_id = ${id}`;
+    // Die Kategorie steht in der Position je Satz (#1975)
+    const [doc] = await sql`select s.category from document_splits s join documents d on d.id = s.document_id where d.lexoffice_voucher_id = ${id}`;
     expect(doc!.category).toBe(expected);
   });
 
@@ -382,7 +517,8 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
     });
     const results = await legacy.takeOverAll(actor);
     expect(results).toEqual([{ number: "B-77" }]);
-    const [doc] = await sql`select id, status, category, gross, locked_at from documents where lexoffice_voucher_id = ${id}`;
+    const [doc] = await sql`select id, status, (select s.category from document_splits s where s.document_id = d.id) as category, gross, locked_at
+      from documents d where lexoffice_voucher_id = ${id}`;
     expect(doc).toMatchObject({ status: "gebucht", category: "buero", gross: 11_900 });
     expect(doc!.locked_at).not.toBeNull();
     expect((await figures.computeVatFigures({ year: 2026, month: 9 })).kz66).toBe(0);
@@ -531,9 +667,9 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
           await legacy.takeOverLegacyItem(actor, juni, a);
 
           const fixed = { date: a, bookingDate: `${alt}-07-01`, fixed: expect.stringMatching(/übernommen/) };
-          expect(await legacy.legacyTakeoverCutoff()).toEqual(fixed);
-          expect(await legacy.legacyTakeoverCutoff(a)).toEqual(fixed);
-          await expect(legacy.legacyTakeoverCutoff(b)).rejects.toThrow(/Stichtag/);
+          expect(await cutoffReader.legacyTakeoverCutoff()).toEqual(fixed);
+          expect(await cutoffReader.legacyTakeoverCutoff(a)).toEqual(fixed);
+          await expect(cutoffReader.legacyTakeoverCutoff(b)).rejects.toThrow(/Stichtag/);
           await expect(legacy.takeOverLegacyItem(actor, mai, b)).rejects.toThrow(/Stichtag/);
           await expect(legacy.takeOverAll(actor, b)).rejects.toThrow(/Stichtag/);
           expect(await legacy.openItemsOverview(b)).toMatchObject({ cutoff: fixed, cutoffError: expect.stringMatching(/Stichtag/) });
@@ -649,7 +785,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
       });
       await legacyVoucher({ type: "invoice", direction: "einnahme", number: "RE-N", date: `${year}-01-10`, net: 100_000, tax: 19_000, file: PDF });
       // Reicht die alte Buchhaltung ins neue Jahr, schlägt Haben den Tag vor heute vor; hier endet sie am 31.12.
-      expect((await legacy.legacyTakeoverCutoff()).date).toBe(addDays(heute(), -1));
+      expect((await cutoffReader.legacyTakeoverCutoff()).date).toBe(addDays(heute(), -1));
       const cutoff = `${alt}-12-31`;
       expect((await legacy.openLegacyItems(cutoff)).map((i) => [i.number, i.open, i.paidAfter, i.blocker])).toEqual([
         ["RE-T1", 69_000, 0, expect.stringMatching(/^bis zum Stichtag teilweise bezahlt/)],
@@ -674,7 +810,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
         file: PDF,
       });
       expect(await legacy.openLegacyItems()).toEqual([]);
-      const cutoff = await legacy.legacyTakeoverCutoff(`${alt}-06-30`);
+      const cutoff = await cutoffReader.legacyTakeoverCutoff(`${alt}-06-30`);
       expect(cutoff).toEqual({ date: `${alt}-06-30`, bookingDate: `${alt}-07-01`, fixed: null });
       expect((await legacy.openLegacyItems(`${alt}-06-30`)).map((i) => [i.number, i.blocker])).toEqual([["RE-M", null]]);
       await expect(legacy.openLegacyItems(heute())).rejects.toThrow(/vor heute/);
@@ -687,7 +823,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
 
     it("GmbH: der Stichtag ist ein 31.12.; mit gebuchter Eröffnung steht er fest", async () => {
       await sql`update company set rechtsform = 'gmbh'`;
-      await expect(legacy.legacyTakeoverCutoff(`${alt}-06-30`)).rejects.toThrow(/31\. Dezember/);
+      await expect(cutoffReader.legacyTakeoverCutoff(`${alt}-06-30`)).rejects.toThrow(/31\. Dezember/);
       const manual = await import("../buchhaltung/manual.ts");
       await manual.createManualEntry(
         actor,
@@ -702,7 +838,7 @@ describe.skipIf(!testDatabaseUrl)("Offene Posten aus Lexoffice (Postgres)", () =
         },
         heute(),
       );
-      expect(await legacy.legacyTakeoverCutoff(`${alt}-06-30`)).toEqual({
+      expect(await cutoffReader.legacyTakeoverCutoff(`${alt}-06-30`)).toEqual({
         date: `${alt}-12-31`,
         bookingDate: `${year}-01-01`,
         fixed: expect.stringMatching(/Eröffnung am 01\.01\./),

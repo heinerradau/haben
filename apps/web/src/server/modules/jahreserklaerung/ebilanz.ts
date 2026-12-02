@@ -1,8 +1,11 @@
+import { abgabeNichtErsetzt } from "./abgabe-stand.ts";
 import {
   anlagenspiegelZeile,
+  depreciationAccount,
   ebilanzPosition,
   ebilanzZuordnung,
   isKapitalgesellschaft,
+  restbuchwertKonto,
   toElsterSteuernummer,
   type AnlagenspiegelZeile,
   type Cents,
@@ -20,11 +23,14 @@ import {
   type ElsterClient,
   type ElsterResult,
 } from "@haben/elster";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
 import { UserError } from "../../errors.ts";
-import { accountName, ebilanzDavon, jahresabschluss, ledgerRange, listAssets, saldenliste } from "../buchhaltung/index.ts";
+import { accountName, iabAnlagenUeberleitungen, ledgerRange, listAssets, saldenliste } from "../buchhaltung/index.ts";
+import { jahresabschluss } from "../jahresabschluss/index.ts";
+import { abschlussVermerke } from "./abschluss-vermerke.ts";
+import { ebilanzDavon } from "./restlaufzeiten.ts";
 import { ericKennt, PRODUKT_VERSION, uebermitteln } from "../elster/index.ts";
 import { companyIssues, loadCompany, type Company } from "../stammdaten/index.ts";
 
@@ -73,9 +79,9 @@ function betriebsvermoegen(
 }
 
 /** Werte, BVV und Anlagenspiegel des Jahres und was die Übermittlung hindert */
-export async function ebilanzDaten(year: number, company: Company): Promise<{ daten: EbilanzDaten; issues: EbilanzHinweis[] }> {
+export async function ebilanzDaten(year: number, company: Company): Promise<{ daten: EbilanzDaten; issues: EbilanzHinweis[]; iabStand: string }> {
   const kontenrahmen = company.kontenrahmen;
-  const rows = (await saldenliste(ledgerRange(year))).filter((r) => r.kontenrahmen === kontenrahmen);
+  const rows = (await saldenliste(ledgerRange(year), { aufgeloest: true })).filter((r) => r.kontenrahmen === kontenrahmen);
   const { zuordnung, fehlend } = ebilanzZuordnung(kontenrahmen, rows);
   const konto = (account: string) => `${account}${accountName(kontenrahmen, account) ? ` ${accountName(kontenrahmen, account)}` : ""}`;
   const issues: EbilanzHinweis[] = fehlend.map(({ account }) => ({
@@ -84,39 +90,72 @@ export async function ebilanzDaten(year: number, company: Company): Promise<{ da
       ? `Konto ${konto(account)} ist nicht ausgeglichen; die E-Bilanz braucht eine vollständige Eröffnung.`
       : `Konto ${konto(account)} hat keine Position in der E-Bilanz; umbuchen oder die E-Bilanz von der Steuerberatung senden lassen.`,
   }));
+  const ueberleitungen = await iabAnlagenUeberleitungen(year);
+  const steueranlagen = new Map(ueberleitungen.map((row) => [row.asset.id, row]));
   const anlagen: AnlagenspiegelZeile[] = [];
   for (const asset of await listAssets(year)) {
+    const steuer = steueranlagen.get(asset.id);
     const zeile = anlagenspiegelZeile(
       kontenrahmen,
       {
         account: asset.account,
         acquisitionDate: asset.acquisitionDate,
-        cost: asset.cost,
+        cost: steuer?.steuerlicheAnschaffungskosten ?? asset.cost,
         method: asset.method,
         usefulLifeMonths: asset.usefulLifeMonths,
         opening: asset.openingDate && asset.openingBookValue !== null ? { date: asset.openingDate, bookValue: asset.openingBookValue } : null,
         disposalDate: asset.disposalDate,
       },
-      asset.schedule,
+      steuer?.steuerplan ?? asset.schedule,
       year,
     );
     if (zeile) anlagen.push(zeile);
   }
   const davon = (await ebilanzDavon(year, kontenrahmen)) ?? {};
   const taxonomie = ebilanzTaxonomie(year);
+  const werte = { ...ebilanzWerte(zuordnung, taxonomie), ...davon };
+  const bvv = betriebsvermoegen(kontenrahmen, rows);
+  const aendern = (position: string, betrag: Cents) => {
+    if (betrag !== 0) werte[position] = (werte[position] ?? 0) + betrag;
+  };
+  for (const { asset, differenz, sonderAfa } of ueberleitungen) {
+    const position = ebilanzPosition(kontenrahmen, asset.account, 1);
+    const aufwand = ebilanzPosition(kontenrahmen, depreciationAccount(asset.kind, asset.method, kontenrahmen), 1);
+    if (!position || !aufwand) throw new EbilanzError("Kontenzuordnung der Anlage im steuerlichen Abschreibungsplan fehlt.");
+    aendern(position, differenz.ende);
+    aendern(aufwand, differenz.afa - differenz.zugang - sonderAfa);
+    aendern("is.netIncome.regular.operatingTC.deprAmort.fixAss.specific.impairment", sonderAfa);
+    if (differenz.abgang !== 0) {
+      const konto = restbuchwertKonto(kontenrahmen, null, 0);
+      const restbuchwert = ebilanzPosition(kontenrahmen, konto, 1);
+      if (!restbuchwert) throw new EbilanzError("Kontenzuordnung des Anlagenabgangs im steuerlichen Abschreibungsplan fehlt.");
+      aendern(restbuchwert, differenz.abgang);
+    }
+    aendern("bs.eqLiab.equity.retainedEarnings", differenz.anfang);
+    aendern("bs.eqLiab.equity.netIncome", differenz.gewinn);
+    bvv.eigenkapitalVorjahr += differenz.anfang;
+  }
   return {
     daten: {
       taxonomie,
-      werte: { ...ebilanzWerte(zuordnung, taxonomie), ...davon },
+      werte,
       konten: ebilanzKontensalden(zuordnung, (account) => accountName(kontenrahmen, account), taxonomie),
-      bvv: betriebsvermoegen(kontenrahmen, rows),
+      bvv,
       anlagen,
     },
     issues,
+    iabStand: JSON.stringify(
+      ueberleitungen
+        .flatMap(({ asset, differenz: d, sonderAfa }) => {
+          if (!sonderAfa && !d.anfang && !d.zugang && !d.afa && !d.abgang && !d.ende) return [];
+          return [[asset.id, d.anfang, d.zugang, d.afa, d.abgang, d.ende, ...(sonderAfa ? [sonderAfa] : [])]];
+        })
+        .sort(([a], [b]) => String(a).localeCompare(String(b))),
+    ),
   };
 }
 
-function xmlFor(year: number, company: Company, daten: EbilanzDaten, test: boolean, herstellerId: string, erstellt: string): string {
+function xmlFor(year: number, company: Company, daten: EbilanzDaten, test: boolean, herstellerId: string, erstellt: string, berichtigt = false): string {
   return buildEbilanzXml({
     year,
     steuernummer13: toElsterSteuernummer(company.steuernummer, company.bundesland!),
@@ -126,24 +165,38 @@ function xmlFor(year: number, company: Company, daten: EbilanzDaten, test: boole
     produktVersion: PRODUKT_VERSION,
     test,
     erstellt,
+    berichtigt,
   });
 }
 
 export async function ebilanzSubmissions(year: number) {
-  return db
-    .select({
-      id: schema.annualSubmissions.id,
-      kind: schema.annualSubmissions.kind,
-      ok: schema.annualSubmissions.ok,
-      code: schema.annualSubmissions.code,
-      message: schema.annualSubmissions.message,
-      transferTicket: schema.annualSubmissions.transferTicket,
-      hasPdf: sql<boolean>`${schema.annualSubmissions.protocolPdf} is not null`,
-      createdAt: schema.annualSubmissions.createdAt,
-    })
-    .from(schema.annualSubmissions)
-    .where(and(eq(schema.annualSubmissions.form, "ebilanz"), eq(schema.annualSubmissions.year, year)))
-    .orderBy(desc(schema.annualSubmissions.createdAt));
+  return (
+    db
+      .select({
+        id: schema.annualSubmissions.id,
+        kind: schema.annualSubmissions.kind,
+        ok: schema.annualSubmissions.ok,
+        aktuell: abgabeNichtErsetzt,
+        iabStand: sql<string | null>`${schema.annualSubmissions.figures}->>'iabStand'`,
+        correctsId: schema.annualSubmissions.correctsId,
+        code: schema.annualSubmissions.code,
+        message: schema.annualSubmissions.message,
+        transferTicket: schema.annualSubmissions.transferTicket,
+        hasPdf: sql<boolean>`${schema.annualSubmissions.protocolPdf} is not null`,
+        createdAt: schema.annualSubmissions.createdAt,
+      })
+      .from(schema.annualSubmissions)
+      // Die E-Bilanz kennt hier nur Prüfung, Test und Sendung; ihr Vermerk steht in abschluss_vermerke (#2174). Der Filter
+      // bleibt, damit später ergänzte Arten nicht im Verlauf der E-Bilanz auftauchen; er verengt den Typ nicht.
+      .where(
+        and(
+          eq(schema.annualSubmissions.form, "ebilanz"),
+          eq(schema.annualSubmissions.year, year),
+          inArray(schema.annualSubmissions.kind, ["validate", "test", "send"]),
+        ),
+      )
+      .orderBy(desc(schema.annualSubmissions.createdAt))
+  );
 }
 
 /** Stand der E-Bilanz eines Jahres für die Abschluss-Seite; null für Einzelunternehmen */
@@ -151,8 +204,10 @@ export async function ebilanzOverview(year: number, today: string) {
   const company = await loadCompany();
   if (!isKapitalgesellschaft(company.rechtsform)) return null;
   const issues = await ebilanzIssues(year, today, company);
-  const history = await ebilanzSubmissions(year);
-  return { taxonomie: ebilanzTaxonomie(year), issues, history, sent: history.find((h) => h.kind === "send" && h.ok) ?? null };
+  const [history, vermerke] = await Promise.all([ebilanzSubmissions(year), abschlussVermerke(year)]);
+  const sent = history.find((h) => h.kind === "send" && h.ok && h.aktuell) ?? null;
+  const iabBerichtigung = Boolean(sent?.iabStand && !issues.some((i) => i.tone === "fehler") && sent.iabStand !== (await ebilanzDaten(year, company)).iabStand);
+  return { taxonomie: ebilanzTaxonomie(year), issues, history, sent, iabBerichtigung, vermerk: vermerke.ebilanz };
 }
 
 /**
@@ -170,7 +225,7 @@ async function ebilanzIssues(year: number, today: string, company: Company): Pro
           {
             tone: "fehler" as const,
             // BMF-Schreiben vom 8. Juni 2026; das Plugin bringt erst ERiC 45 mit (ERiC-Releasenotes 45.1, Kap. 3.1.8)
-            text: `Für ${year} gilt die HGB-Taxonomie ${taxonomie}, die das installierte ERiC nicht prüfen kann. Unter Einstellungen › ERiC eine Version ab 45 installieren.`,
+            text: `Für ${year} gilt die HGB-Taxonomie ${taxonomie}, die das installierte ERiC nicht prüfen kann. Unter Einstellungen › ELSTER › ERiC eine Version ab 45 installieren.`,
           },
         ]),
     ...(abschluss.kapitalgesellschaft ? abschluss.issues.filter((i) => i.tone === "fehler") : []),
@@ -196,6 +251,7 @@ async function ebilanzIssues(year: number, today: string, company: Company): Pro
 export interface EbilanzSubmitOptions {
   kind: "validate" | "test" | "send";
   pin?: string;
+  berichtigung?: boolean;
   herstellerId?: string;
   today: string;
 }
@@ -212,17 +268,31 @@ export function submitEbilanz(actor: string, year: number, client: ElsterClient,
       if (!isKapitalgesellschaft(company.rechtsform)) throw new EbilanzSubmitError("Eine E-Bilanz übermittelt Haben nur für GmbH und UG.");
       const blocking = (await ebilanzIssues(year, options.today, company)).filter((i) => i.tone === "fehler");
       if (blocking.length > 0) throw new EbilanzSubmitError(blocking.map((i) => i.text).join(" "));
-      if (options.kind === "send") {
+      const { daten, iabStand } = await ebilanzDaten(year, company);
+      let correctsId: string | null = null;
+      if (options.kind === "send" || options.berichtigung) {
         const abschluss = await jahresabschluss(year, options.today);
-        if (!abschluss.kapitalgesellschaft || !abschluss.status) throw new EbilanzSubmitError(`Das Jahr ${year} ist noch nicht abgeschlossen.`);
-        if ((await ebilanzSubmissions(year)).some((h) => h.kind === "send" && h.ok)) {
+        if (options.kind === "send" && (!abschluss.kapitalgesellschaft || !abschluss.status))
+          throw new EbilanzSubmitError(`Das Jahr ${year} ist noch nicht abgeschlossen.`);
+        const zuletzt = (await ebilanzSubmissions(year)).find((h) => h.kind === "send" && h.ok && h.aktuell);
+        if (options.berichtigung) {
+          if (!zuletzt?.iabStand || zuletzt.iabStand === iabStand)
+            throw new EbilanzSubmitError("Seit der letzten Abgabe ist keine Änderung durch IAB oder Sonder-AfA in der E-Bilanz nachweisbar.");
+          correctsId = zuletzt.id;
+        } else if (zuletzt) {
           throw new EbilanzSubmitError("Diese E-Bilanz ist schon übermittelt. Eine berichtigte geht über die Steuerberatung oder das ELSTER-Portal.");
         }
+        // Außerhalb von Haben übermittelt (#2174): eine zweite Sendung wäre eine doppelte Abgabe
+        if ((await abschlussVermerke(year)).ebilanz) {
+          throw new EbilanzSubmitError("Die E-Bilanz ist als außerhalb von Haben übermittelt vermerkt; eine Übermittlung aus Haben ist nicht vorgesehen.");
+        }
       }
-      const { daten } = await ebilanzDaten(year, company);
-      return { xml: xmlFor(year, company, daten, test, herstellerId, options.today), daten };
+      return {
+        xml: xmlFor(year, company, daten, test, herstellerId, options.today, Boolean(correctsId)),
+        daten: { figures: { ...daten, iabStand }, correctsId },
+      };
     },
-    protokollieren: (result, xml, daten) =>
+    protokollieren: (result, xml, { figures, correctsId }) =>
       withActor(actor, (tx) =>
         tx.insert(schema.annualSubmissions).values({
           form: "ebilanz",
@@ -232,7 +302,8 @@ export function submitEbilanz(actor: string, year: number, client: ElsterClient,
           code: result.code,
           message: result.message,
           transferTicket: result.transferTicket ?? null,
-          figures: { ...daten },
+          figures,
+          correctsId,
           requestXml: xml,
           responseXml: result.responseXml,
           serverResponseXml: result.serverResponseXml,

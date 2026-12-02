@@ -1,32 +1,26 @@
-import { formatEuro, periodKey, periodLabel } from "@haben/core";
+import { formatEuro, lastMonthOfPeriod, periodKey, periodLabel } from "@haben/core";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { daysUntil, formatDate, formatDateTime, formatLongDate } from "../../lib/format.ts";
+import { daysUntil, formatDate, formatDateTime, formatLongDate, relativeDays } from "../../lib/format.ts";
 import { InvoiceStatus } from "../../components/InvoiceStatus.tsx";
+import { EricHinweis } from "../../components/EricHinweis.tsx";
+import { KleinunternehmerHinweise } from "../../components/KleinunternehmerHinweise.tsx";
+import { UebersichtAufgaben, ZUERST, fristAufgaben, mindestbestandAufgaben, ordneAufgaben, type Todo } from "../../components/UebersichtAufgaben.tsx";
+import { UebersichtKennzahlen, ohneKennzahlen, type UebersichtDaten } from "../../components/UebersichtKennzahlen.tsx";
 import { getBackupStatus } from "../../server/functions/backup.ts";
 import { getInvoiceSummary } from "../../server/functions/invoices.ts";
+import { getMindestbestandWarnung } from "../../server/functions/liquiditaet.ts";
 import { getOverview } from "../../server/functions/vat.ts";
-import type { SettingsArea } from "../../lib/settings-areas.ts";
+import { einrichtungsAufgaben } from "../../lib/einrichtung.ts";
+import { useBereichAktiv } from "../../lib/use-bereich.ts";
 
 export const Route = createFileRoute("/_app/")({
   loader: async () => {
-    const [vat, invoices, backup] = await Promise.all([getOverview(), getInvoiceSummary(), getBackupStatus()]);
-    return { ...vat, invoices, backup };
+    const [vat, invoices, backup, mindestbestand] = await Promise.all([getOverview(), getInvoiceSummary(), getBackupStatus(), getMindestbestandWarnung()]);
+    return { ...vat, invoices, backup, mindestbestand };
   },
   head: () => ({ meta: [{ title: "Übersicht · Haben" }] }),
   component: OverviewPage,
 });
-
-interface Todo {
-  /** Nur bei Einträgen aus Listen nötig; sonst ist der Titel eindeutig */
-  id?: string;
-  title: string;
-  detail: string;
-  action: string;
-  tone: "info" | "warn" | "neutral";
-  to: "/umsatzsteuer/$zeitraum" | "/einstellungen" | "/rechnungen" | "/bank" | "/anlagen" | "/rechnungen/mahnwesen" | "/finanzamt";
-  /** Bereich der Einstellungen, wenn to „/einstellungen“ ist */
-  bereich?: SettingsArea;
-}
 
 const BESCHEID_LABEL: Record<string, string> = {
   ESB: "Steuerbescheid",
@@ -38,56 +32,102 @@ const BESCHEID_LABEL: Record<string, string> = {
   DivaSonstigerVA: "Bescheid",
 };
 
-const DOT = { info: "var(--info-ink)", warn: "var(--warn-dot)", neutral: "var(--muted)" };
+type Konto = UebersichtDaten["invoices"]["bank"][number];
 
-function OverviewPage() {
-  const data = Route.useLoaderData();
-  const key = periodKey(data.period);
+/** Vor der nächsten Leistung klären: Reverse Charge und die steuerfreie Lieferung brauchen eine gültige Nummer (#1489) */
+function ustIdAufgaben(ungueltig: { contactId: string; kontakt: string; nummer: string; meldung: string }[]): Todo[] {
+  return ungueltig.map((u) => ({
+    id: `ustid-${u.nummer}`,
+    title: `USt-IdNr. von ${u.kontakt} laut BZSt nicht gültig`,
+    detail: `${u.nummer}: ${u.meldung}`,
+    action: "Ansehen",
+    tone: "warn",
+    to: "/kontakte/$id",
+    kontakt: u.contactId,
+  }));
+}
+
+/** Stand der Voranmeldung des Zeitraums und des Steuerkontos für die Übersicht */
+function voranmeldungStand(data: UebersichtDaten) {
   const sent = data.current?.status === "sent";
-  const certificateDays = data.certificate?.validUntil ? daysUntil(data.certificate.validUntil) : null;
+  const vatRequired = !data.kleinunternehmer && !data.exempt;
+  // Vor dem ersten Buchungsmonat ist nichts fällig (wie bei den Fristen); ein gespeicherter Entwurf zeigt, dass es dennoch bearbeitet wird
+  const vorStart = data.current === null && periodKey(lastMonthOfPeriod(data.period)) < data.ersterBuchungsmonat;
+  // Steuerkonto: reicht der Stand für die Zahllast, die das Finanzamt per Lastschrift einzieht?
+  const zahllast = data.current?.status === "sent" ? data.current.kz83 : vorStart ? 0 : data.computedKz83;
+  const taxAccount = data.invoices.bank.find((a) => a.purpose === "steuer");
+  // Abgegebene Voranmeldungen: was je Posten noch offen ist; der Zeitraum ohne Abgabe nach den Buchungen, abzüglich
+  // schon eingezogener Lastschriften ohne Bezug (dann ist der Kontostand bereits um sie gesunken)
+  const periodOpen = data.vatOpen.filter((p) => p.year === data.period.year && p.month === data.period.month).reduce((sum, p) => sum + p.offen, 0);
+  // Bestehende Anmeldungen und ihre offenen Beträge bleiben auch ohne reguläre Abgabepflicht erreichbar.
+  const showVatPeriod = data.current !== null || periodOpen !== 0 || (!vorStart && (vatRequired || data.computedKz83 !== 0));
+  const postenOffen = data.vatOpen.filter((p) => p.offen > 0).reduce((sum, p) => sum + p.offen, 0);
+  const zahllastOffen = postenOffen + (sent || vorStart ? 0 : Math.max(0, data.computedKz83 - data.vatPaid));
+  const taxShortfall = taxAccount && taxAccount.balance !== null && zahllastOffen > 0 ? zahllastOffen - taxAccount.balance : 0;
+  // Nach der Frist sagen Aufgabe und Kennzahl „überfällig“ wie die Seite der Voranmeldung, nicht nur über die Farbe. Eine
+  // offene Berichtigung nicht: Der Zeitraum ist schon fristgerecht abgegeben (wie bei den Fristen, abgegebeneZeitraeume)
+  const ueberfaellig = !sent && vatRequired && !vorStart && !data.current?.berichtigt && daysUntil(data.dueDate) < 0;
+  return { sent, vatRequired, vorStart, ueberfaellig, zahllast, periodOpen, showVatPeriod, zahllastOffen, taxAccount, taxShortfall };
+}
 
+/** Umsatzsteuer: die Voranmeldung des Zeitraums, unbezahlte Voranmeldungen und ein zu knappes Steuerkonto */
+function umsatzsteuerAufgaben(
+  data: UebersichtDaten,
+  {
+    sent,
+    vatRequired,
+    vorStart,
+    ueberfaellig,
+    taxAccount,
+    taxShortfall,
+  }: { sent: boolean; vatRequired: boolean; vorStart: boolean; ueberfaellig: boolean; taxAccount: Konto | undefined; taxShortfall: number },
+): Todo[] {
   const todos: Todo[] = [];
-  if (!sent && !data.kleinunternehmer && !data.exempt) {
+  if (!sent && vatRequired && !vorStart) {
     todos.push({
       title: `Voranmeldung ${periodLabel(data.period)} senden`,
-      detail: `Fällig ${formatLongDate(data.dueDate)}`,
+      detail: ueberfaellig ? `Überfällig ${relativeDays(daysUntil(data.dueDate))} (${formatLongDate(data.dueDate)})` : `Fällig ${formatLongDate(data.dueDate)}`,
+      frist: data.dueDate,
       action: "Öffnen",
       tone: daysUntil(data.dueDate) <= 3 ? "warn" : "info",
       to: "/umsatzsteuer/$zeitraum",
     });
   }
-  // Steuerkonto: reicht der Stand für die Zahllast, die das Finanzamt per Lastschrift einzieht?
-  const zahllast = data.current?.status === "sent" ? data.current.kz83 : data.computedKz83;
-  const taxAccount = data.invoices.bank.find((a) => a.purpose === "steuer");
-  // Abgegebene Voranmeldungen: was je Posten noch offen ist; der Zeitraum ohne Abgabe nach den Buchungen, abzüglich
-  // schon eingezogener Lastschriften ohne Bezug (dann ist der Kontostand bereits um sie gesunken)
-  const periodOpen = data.vatOpen.filter((p) => p.year === data.period.year && p.month === data.period.month).reduce((sum, p) => sum + p.offen, 0);
-  const postenOffen = data.vatOpen.filter((p) => p.offen > 0).reduce((sum, p) => sum + p.offen, 0);
-  const zahllastOffen = postenOffen + (sent ? 0 : Math.max(0, data.computedKz83 - data.vatPaid));
   for (const posten of data.vatOpen.filter((p) => p.offen > 0 && daysUntil(p.faellig) < 0)) {
     todos.push({
       id: `ustva-${posten.vatReturnId}`,
       title: `Umsatzsteuer ${periodLabel(posten)}${posten.berichtigt ? " (Berichtigung)" : ""} nicht bezahlt`,
       detail: `${formatEuro(posten.offen)} offen, fällig seit ${formatLongDate(posten.faellig)}; Lastschrift im Bankabgleich der Voranmeldung zuordnen`,
+      frist: posten.faellig,
       action: "Zur Bank",
       tone: "warn",
       to: "/bank",
     });
   }
-  const taxShortfall = taxAccount && taxAccount.balance !== null && zahllastOffen > 0 ? zahllastOffen - taxAccount.balance : 0;
-  if (taxAccount && taxShortfall > 0 && !data.kleinunternehmer && !data.exempt) {
+  if (taxAccount && taxShortfall > 0 && vatRequired) {
     todos.push({
       title: `Steuerkonto ${taxAccount.name} deckt die Zahllast nicht`,
-      detail: `Es fehlen ${formatEuro(taxShortfall)} für ${periodLabel(data.period)}, fällig ${formatLongDate(data.dueDate)}`,
+      // Vor dem Start enthält der Fehlbetrag nur offene Voranmeldungen früherer Zeiträume, nicht den der Seite
+      detail: vorStart
+        ? `Es fehlen ${formatEuro(taxShortfall)} für offene Voranmeldungen`
+        : `Es fehlen ${formatEuro(taxShortfall)} für ${periodLabel(data.period)}, fällig ${formatLongDate(data.dueDate)}`,
+      // Platzt die Lastschrift, gilt die Steuer nicht als am Fälligkeitstag entrichtet (§ 224 Abs. 2 Nr. 3 AO): Säumniszuschläge (§ 240 AO)
+      frist: vorStart ? undefined : data.dueDate,
       action: "Zur Bank",
       tone: "warn",
       to: "/bank",
     });
   }
+  return todos;
+}
+
+/** Was im Bankabgleich zu tun ist: Geldtransit und offene Umsätze */
+function bankAufgaben(data: UebersichtDaten): Todo[] {
+  const todos: Todo[] = [];
   if (data.transit !== 0) {
     todos.push({
       title: "Geldtransit nicht ausgeglichen",
-      detail: `${formatEuro(Math.abs(data.transit))} ${data.transit > 0 ? "abgegangen, aber auf keinem eigenen Konto angekommen" : "angekommen ohne Abgang"}: zu einem Übertrag fehlt die Gegenseite`,
+      detail: `${formatEuro(Math.abs(data.transit))} ${data.transit > 0 ? "abgegangen, aber auf keinem deiner Konten angekommen" : "angekommen, ohne dass es woanders abgegangen ist"}: Beim Geldtransit, dem Geld zwischen deinen eigenen Konten, fehlt die Gegenbuchung`,
       action: "Zur Bank",
       tone: "warn",
       to: "/bank",
@@ -116,53 +156,16 @@ function OverviewPage() {
       to: "/bank",
     });
   }
-  if (data.invoices.overdueCount > 0) {
-    todos.push({
-      title: `${data.invoices.overdueCount} ${data.invoices.overdueCount === 1 ? "Rechnung" : "Rechnungen"} überfällig`,
-      detail: "Zahlungseingang prüfen oder erinnern",
-      action: "Mahnen",
-      tone: "warn",
-      to: "/rechnungen/mahnwesen",
-    });
-  }
-  for (const appeal of data.appeals) {
-    const days = daysUntil(appeal.fristende);
-    todos.push({
-      id: `bescheid-${appeal.id}`,
-      title: `Bescheid ${appeal.veranlagungszeitraum ? `${appeal.veranlagungszeitraum} ` : ""}prüfen`,
-      detail: `${BESCHEID_LABEL[appeal.datenart] ?? "Bescheid"} · Einspruch bis ${formatDate(appeal.fristende)}`,
-      action: "Ansehen",
-      tone: days <= 7 ? "warn" : "info",
-      to: "/finanzamt",
-    });
-  }
-  for (const afa of data.afaPending) {
-    todos.push({
-      id: `afa-${afa.year}`,
-      title: `AfA ${afa.year} buchen`,
-      detail: `${afa.count} ${afa.count === 1 ? "Anlage" : "Anlagen"} im Anlagenverzeichnis`,
-      action: "Öffnen",
-      tone: "info",
-      to: "/anlagen",
-    });
-  }
-  if (data.invoices.drafts > 0) {
-    todos.push({
-      title: `${data.invoices.drafts} ${data.invoices.drafts === 1 ? "Rechnungsentwurf" : "Rechnungsentwürfe"}`,
-      detail: "Noch nicht festgeschrieben",
-      action: "Öffnen",
-      tone: "neutral",
-      to: "/rechnungen",
-    });
-  }
+  return todos;
+}
+
+/** Was in den Einstellungen fehlt: Firmendaten, ELSTER-Zertifikat und Backup */
+function einstellungsAufgaben(data: UebersichtDaten, backup: Awaited<ReturnType<typeof getBackupStatus>>): Todo[] {
+  const todos: Todo[] = [];
+  const certificateDays = data.certificate?.validUntil ? daysUntil(data.certificate.validUntil) : null;
   if (data.companyIssues.length > 0 && !data.kleinunternehmer) {
-    todos.push({
-      title: "Firmendaten vervollständigen",
-      detail: data.companyIssues.join(" · "),
-      action: "Ergänzen",
-      tone: "warn",
-      to: "/einstellungen",
-    });
+    const detail = data.companyIssues.join(" · ");
+    todos.push({ title: "Firmendaten vervollständigen", detail, action: "Ergänzen", tone: "warn", to: "/einstellungen", bereich: "firma" });
   }
   if (!data.certificate) {
     if (!data.kleinunternehmer)
@@ -178,6 +181,7 @@ function OverviewPage() {
     todos.push({
       title: certificateDays < 0 ? "ELSTER-Zertifikat abgelaufen" : "ELSTER-Zertifikat läuft bald ab",
       detail: `Gültig bis ${formatDate(data.certificate.validUntil!)}`,
+      frist: data.certificate.validUntil!,
       action: "Erneuern",
       tone: "warn",
       to: "/einstellungen",
@@ -185,7 +189,6 @@ function OverviewPage() {
     });
   }
 
-  const { backup } = data;
   for (const { kind, run } of backup.failed) {
     todos.push({
       title: kind === "backup" ? "Backup fehlgeschlagen" : "Test-Restore fehlgeschlagen",
@@ -193,7 +196,7 @@ function OverviewPage() {
       action: "Ansehen",
       tone: "warn",
       to: "/einstellungen",
-      bereich: "export",
+      bereich: "betrieb",
     });
   }
   if (backup.overdue) {
@@ -203,7 +206,7 @@ function OverviewPage() {
       action: "Ansehen",
       tone: "warn",
       to: "/einstellungen",
-      bereich: "export",
+      bereich: "betrieb",
     });
   } else if (backup.state === "keins") {
     todos.push({
@@ -212,9 +215,72 @@ function OverviewPage() {
       action: "Ansehen",
       tone: "neutral",
       to: "/einstellungen",
-      bereich: "export",
+      bereich: "betrieb",
     });
   }
+  return todos;
+}
+
+function OverviewPage() {
+  const data = Route.useLoaderData();
+  const key = periodKey(data.period);
+  const { sent, vatRequired, vorStart, ueberfaellig, zahllast, periodOpen, showVatPeriod, zahllastOffen, taxAccount, taxShortfall } = voranmeldungStand(data);
+
+  const schreiben = useBereichAktiv("rechnungserstellung");
+  const mahnwesen = useBereichAktiv("mahnwesen");
+  const todos: Todo[] = [...einrichtungsAufgaben(Route.useRouteContext().einrichtung), ...ustIdAufgaben(data.ustIdUngueltig)];
+  todos.push(
+    ...fristAufgaben(data.fristenUeberfaellig, ueberfaellig),
+    ...umsatzsteuerAufgaben(data, { sent, vatRequired, vorStart, ueberfaellig, taxAccount, taxShortfall }),
+    ...mindestbestandAufgaben(data.mindestbestand),
+    ...bankAufgaben(data),
+  );
+  if (data.invoices.overdueCount > 0) {
+    todos.push({
+      title: `${data.invoices.overdueCount} ${data.invoices.overdueCount === 1 ? "Rechnung" : "Rechnungen"} überfällig`,
+      detail: "Zahlungseingang prüfen oder erinnern",
+      action: mahnwesen ? "Mahnen" : "Ansehen",
+      tone: "warn",
+      to: mahnwesen ? "/rechnungen/mahnwesen" : "/rechnungen",
+    });
+  }
+  for (const appeal of data.appeals) {
+    const days = daysUntil(appeal.fristende);
+    todos.push({
+      id: `bescheid-${appeal.id}`,
+      title: `Bescheid ${appeal.veranlagungszeitraum ? `${appeal.veranlagungszeitraum} ` : ""}prüfen`,
+      detail: `${BESCHEID_LABEL[appeal.datenart] ?? "Bescheid"} · Einspruch bis ${formatDate(appeal.fristende)}`,
+      frist: appeal.fristende,
+      action: "Ansehen",
+      tone: days <= 7 ? "warn" : "info",
+      to: "/finanzamt",
+      erledigen: { id: appeal.id },
+    });
+  }
+  for (const afa of data.afaPending) {
+    todos.push({
+      id: `afa-${afa.year}`,
+      title: `Abschreibung (AfA) ${afa.year} buchen`,
+      detail: `Für ${afa.count} ${afa.count === 1 ? "Anlage" : "Anlagen"} im Anlagenverzeichnis ist sie noch nicht gebucht`,
+      action: "Öffnen",
+      tone: "info",
+      to: "/anlagen",
+    });
+  }
+  if (data.invoices.drafts > 0) {
+    todos.push({
+      title: `${data.invoices.drafts} ${data.invoices.drafts === 1 ? "Rechnungsentwurf" : "Rechnungsentwürfe"}`,
+      detail: "Noch nicht festgeschrieben",
+      action: "Öffnen",
+      tone: "neutral",
+      to: "/rechnungen",
+    });
+  }
+  todos.push(...einstellungsAufgaben(data, data.backup));
+
+  const geordnet = ordneAufgaben(todos);
+  // Steht die Voranmeldung nicht unter den offenen Aufgaben (gesendet, keine Pflicht oder unter „Weitere“), bleibt der Weg hier
+  const voranmeldungOffen = geordnet.slice(0, ZUERST).some((todo) => todo.to === "/umsatzsteuer/$zeitraum");
 
   return (
     <>
@@ -224,115 +290,43 @@ function OverviewPage() {
           <h1>Übersicht</h1>
         </div>
         <div className="actions">
-          {!data.exempt && (
-            <Link to="/umsatzsteuer/$zeitraum" params={{ zeitraum: key }} className="btn">
+          {showVatPeriod && !voranmeldungOffen && (
+            <Link to="/umsatzsteuer/$zeitraum" params={{ zeitraum: key }} className="btn btn-ghost">
               Voranmeldung {periodLabel(data.period)}
+              {sent && " · abgegeben"}
             </Link>
           )}
-          <Link to="/rechnungen/neu" className="btn btn-primary">
-            Neue Rechnung
-          </Link>
+          {schreiben && (
+            <Link to="/rechnungen/neu" className="btn btn-primary">
+              Neue Rechnung
+            </Link>
+          )}
         </div>
       </div>
 
-      {data.mode === "simuliert" && (
-        <div className="banner banner-info" role="status">
-          ERiC ist nicht eingerichtet (Einstellungen › ERiC). Prüfen und Senden laufen simuliert, nichts geht an das Finanzamt.
-        </div>
+      {data.mode === "simuliert" && vatRequired && <EricHinweis />}
+
+      {data.kleinunternehmerStand && <KleinunternehmerHinweise stand={data.kleinunternehmerStand} />}
+
+      <UebersichtAufgaben geordnet={geordnet} zeitraum={key} />
+
+      {!ohneKennzahlen(data, vorStart) && (
+        <UebersichtKennzahlen
+          data={data}
+          showVatPeriod={showVatPeriod}
+          sent={sent}
+          vatRequired={vatRequired}
+          ueberfaellig={ueberfaellig}
+          periodOpen={periodOpen}
+          zahllast={zahllast}
+          zahllastOffen={zahllastOffen}
+          taxShortfall={taxShortfall}
+          taxAccount={taxAccount}
+        />
       )}
 
-      <div className="grid-4">
-        <Link to="/auswertungen" hash="receivables" className="card card-link">
-          <div className="kpi-label">Offene Forderungen</div>
-          <div className="kpi-value">{formatEuro(data.invoices.openTotal)}</div>
-          <div className="small" style={{ color: data.invoices.overdueCount ? "var(--warn-ink)" : "var(--muted)" }}>
-            {data.invoices.openCount} {data.invoices.openCount === 1 ? "Rechnung" : "Rechnungen"}
-            {data.invoices.overdueCount ? ` · ${data.invoices.overdueCount} überfällig` : ""}
-          </div>
-        </Link>
-        <Link to="/auswertungen" hash="payables" className="card card-link">
-          <div className="kpi-label">Offene Verbindlichkeiten</div>
-          <div className="kpi-value">{formatEuro(data.invoices.payables.total)}</div>
-          <div className="small" style={{ color: data.invoices.payables.overdueCount ? "var(--warn-ink)" : "var(--muted)" }}>
-            {data.invoices.payables.count} {data.invoices.payables.count === 1 ? "Beleg" : "Belege"}
-            {data.invoices.payables.overdueCount
-              ? ` · ${data.invoices.payables.overdueCount} überfällig`
-              : data.invoices.payables.nextDue
-                ? ` · nächste fällig ${formatDate(data.invoices.payables.nextDue)}`
-                : ""}
-          </div>
-        </Link>
-        <div className="card">
-          <div className="kpi-label">Umsatz {periodLabel(data.previousMonth).split(" ")[0]} (netto)</div>
-          <div className="kpi-value">{formatEuro(data.invoices.revenuePreviousMonth.net)}</div>
-          <div className="small muted">nach Rechnungsdatum</div>
-        </div>
-        <div className="card">
-          <div className="kpi-label">USt-Zahllast {periodLabel(data.period)}</div>
-          <div className="kpi-value">{formatEuro(data.current?.status === "sent" ? data.current.kz83 : data.computedKz83)}</div>
-          <div className="small muted">
-            {sent
-              ? `gesendet ${formatDate(data.current!.sentAt!)} · ${periodOpen === 0 ? "ausgeglichen" : `${periodOpen > 0 ? "offen" : "Erstattung offen"} ${formatEuro(Math.abs(periodOpen))}`}`
-              : data.exempt
-                ? "keine Voranmeldung"
-                : `Voranmeldung fällig ${formatDate(data.dueDate)}`}
-          </div>
-        </div>
-        {taxAccount && taxAccount.balance !== null && !data.kleinunternehmer && (
-          <div className="card">
-            <div className="kpi-label">{taxAccount.name}</div>
-            <div className="kpi-value">{formatEuro(taxAccount.balance)}</div>
-            <div className="small" style={{ color: taxShortfall > 0 ? "var(--warn-ink)" : "var(--muted)" }}>
-              Steuerkonto ·{" "}
-              {zahllast <= 0 && zahllastOffen === 0
-                ? "keine Zahllast offen"
-                : zahllastOffen === 0
-                  ? `Zahllast ${formatEuro(zahllast)} bezahlt`
-                  : taxShortfall > 0
-                    ? `Zahllast ${formatEuro(zahllastOffen)} – es fehlen ${formatEuro(taxShortfall)}`
-                    : `Zahllast ${formatEuro(zahllastOffen)} – gedeckt`}
-            </div>
-          </div>
-        )}
-        {[
-          ...data.invoices.bank.filter((a) => a.balance !== null && a.purpose === "geschaeft"),
-          ...data.invoices.bank.filter((a) => a.balance !== null && a.purpose !== "geschaeft" && a.purpose !== "steuer"),
-        ]
-          .slice(0, 1)
-          .map((a) => (
-            <div className="card" key={a.id}>
-              <div className="kpi-label">Kontostand {a.name}</div>
-              <div className="kpi-value">{formatEuro(a.balance!)}</div>
-              <div className="small muted">{a.balanceDate ? `Stand letzter Import ${formatDate(a.balanceDate)}` : "Stand letzter Import"}</div>
-            </div>
-          ))}
-      </div>
-
-      <div className="grid-main">
-        <div className="stack">
-          <section className="card" aria-labelledby="todo-heading">
-            <h2 id="todo-heading">Zu erledigen</h2>
-            {todos.length === 0 ? (
-              <p className="muted">Alles erledigt.</p>
-            ) : (
-              todos.map((todo) => (
-                <Link
-                  key={todo.id ?? todo.title}
-                  to={todo.to}
-                  params={{ zeitraum: key }}
-                  search={todo.bereich ? { bereich: todo.bereich } : {}}
-                  className="todo"
-                >
-                  <span className="todo-dot" style={{ background: DOT[todo.tone] }} />
-                  <span className="todo-body">
-                    <span className="todo-title">{todo.title}</span>
-                    <span className="small muted">{todo.detail}</span>
-                  </span>
-                  <span className="todo-action">{todo.action}</span>
-                </Link>
-              ))
-            )}
-          </section>
+      <div className="grid-main uebersicht-listen">
+        {(vatRequired || data.recent.length > 0) && (
           <section className="card" aria-labelledby="recent-heading">
             <h2 id="recent-heading">Letzte Voranmeldungen</h2>
             {data.recent.length === 0 ? (
@@ -347,7 +341,7 @@ function OverviewPage() {
                     </Link>
                     <span className="small muted">gesendet {formatDate(entry.sentAt!)}</span>
                   </div>
-                  <span className="mono">{formatEuro(entry.kz83)}</span>
+                  <span className="amount">{formatEuro(entry.kz83)}</span>
                 </div>
               ))
             )}
@@ -357,34 +351,49 @@ function OverviewPage() {
               {data.certificate && (data.certificate.validUntil ? ` · gültig bis ${formatDate(data.certificate.validUntil)}` : " · Ablaufdatum unbekannt")}
             </p>
           </section>
-        </div>
-        <section className="card" aria-labelledby="invoices-heading">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h2 id="invoices-heading">Letzte Rechnungen</h2>
-            <Link to="/rechnungen" className="small">
-              Alle anzeigen
-            </Link>
-          </div>
-          {data.invoices.recent.length === 0 ? (
-            <p className="muted" style={{ margin: 0 }}>
-              Noch keine festgeschriebene Rechnung.
-            </p>
-          ) : (
-            <div className="table">
-              {data.invoices.recent.map((invoice) => (
-                <Link key={invoice.id} to="/rechnungen/$id" params={{ id: invoice.id }} className="table-row invoice-cols-compact">
-                  <div className="mono small">{invoice.number}</div>
-                  <div title={invoice.customer}>{invoice.customer}</div>
-                  <div className="num">{formatEuro(invoice.gross)}</div>
-                  <div>
-                    <InvoiceStatus status={invoice.listStatus} />
-                  </div>
-                </Link>
-              ))}
-            </div>
-          )}
-        </section>
+        )}
+        <LetzteRechnungen recent={data.invoices.recent} schreiben={schreiben} />
       </div>
     </>
+  );
+}
+
+type Rechnungen = Awaited<ReturnType<typeof getInvoiceSummary>>["recent"];
+
+function LetzteRechnungen({ recent, schreiben }: { recent: Rechnungen; schreiben: boolean }) {
+  return (
+    <section className="card" aria-labelledby="invoices-heading">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h2 id="invoices-heading">Letzte Rechnungen</h2>
+        <Link to="/rechnungen" className="small">
+          Alle anzeigen
+        </Link>
+      </div>
+      {recent.length === 0 ? (
+        <>
+          <p className="muted" style={{ margin: 0 }}>
+            Noch keine festgeschriebene Rechnung.
+          </p>
+          {schreiben && (
+            <Link to="/rechnungen/neu" className="btn" style={{ alignSelf: "flex-start" }}>
+              Erste Rechnung schreiben
+            </Link>
+          )}
+        </>
+      ) : (
+        <div className="table">
+          {recent.map((invoice) => (
+            <Link key={invoice.id} to="/rechnungen/$id" params={{ id: invoice.id }} className="table-row invoice-cols-compact">
+              <div className="mono small">{invoice.number}</div>
+              <div title={invoice.customer}>{invoice.customer}</div>
+              <div className="num">{formatEuro(invoice.gross)}</div>
+              <div>
+                <InvoiceStatus invoice={invoice} />
+              </div>
+            </Link>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }

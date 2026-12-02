@@ -1,11 +1,22 @@
 import AxeBuilder from "@axe-core/playwright";
-import { type Browser, expect, type Page } from "@playwright/test";
+import { type Browser, expect, type Locator, type Page } from "@playwright/test";
+import { footerAction } from "./pick-option.ts";
 import { day, USER, vorschauAnheften } from "./daten.ts";
 
 /**
  * Was die Durchläufe app.spec.ts, rechnungen.spec.ts und belege-steuern.spec.ts gemeinsam brauchen (e2e/durchlaeufe.ts):
  * jeder fängt mit einer leeren Datenbank an und richtet sich dasselbe Unternehmen ein.
  */
+
+/** Formular-Dialoge setzen den Rand selbst (FormDialog, DESIGN.md): Felder und Knöpfe halten links und rechts mindestens 16 px Abstand */
+export async function randImDialog(dialog: Locator, elemente: Locator[]): Promise<void> {
+  const rahmen = (await dialog.boundingBox())!;
+  for (const element of elemente) {
+    const box = (await element.boundingBox())!;
+    expect(box.x - rahmen.x, "Abstand links").toBeGreaterThanOrEqual(16);
+    expect(rahmen.x + rahmen.width - (box.x + box.width), "Abstand rechts").toBeGreaterThanOrEqual(16);
+  }
+}
 
 /** Wie HABEN_SETUP_CODE in playwright.config.ts */
 export const SETUP_CODE = "e2e-einrichtungscode";
@@ -41,10 +52,10 @@ const WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-prac
 
 /**
  * Die eine Seite, mit der ein Durchlauf nacheinander arbeitet, und die Fehler, die der Browser dabei meldet. Ein eigener
- * Kontext statt browser.newPage(), sonst lehnt axe die Seite ab.
+ * Kontext statt browser.newPage(), sonst lehnt axe die Seite ab. `storageState`: die Sitzung aus einem Abzug (e2e/abzug.ts).
  */
-export async function durchlaufSeite(browser: Browser): Promise<{ page: Page; pageErrors: string[] }> {
-  const context = await browser.newContext();
+export async function durchlaufSeite(browser: Browser, storageState?: string): Promise<{ page: Page; pageErrors: string[] }> {
+  const context = await browser.newContext(storageState ? { storageState } : {});
   await vorschauAnheften(context);
   const page = await context.newPage();
   const pageErrors: string[] = [];
@@ -61,8 +72,21 @@ export async function gehe(page: Page, path: string): Promise<void> {
   await page.waitForLoadState("networkidle");
 }
 
+/**
+ * Nach dem Konto die Fragen zur Einrichtung (#266) mit „Später“ überspringen und zu den Firmendaten wie vorher; die
+ * Fragen selbst prüft einrichtung.spec.ts
+ */
+export async function fragenUeberspringen(page: Page): Promise<void> {
+  await page.waitForURL("**/einrichtung");
+  // Die Adresse wechselt vor dem Inhalt, und das Passkey-Angebot davor hat auch einen Link „Später“
+  await expect(page.getByRole("group", { name: "Wie bist du selbständig?" })).toBeVisible();
+  await page.getByRole("link", { name: "Später" }).click();
+  await page.waitForURL((url) => url.pathname === "/");
+  await gehe(page, "/einstellungen");
+}
+
 /** Konto anlegen und die Firmendaten speichern; danach steht der Durchlauf in den Einstellungen */
-export async function einrichten(page: Page): Promise<void> {
+export async function einrichten(page: Page, kleinunternehmer = false): Promise<void> {
   await gehe(page, "/");
   await expect(page).toHaveURL(/\/setup/);
   await page.getByLabel("Einrichtungscode").fill(SETUP_CODE);
@@ -70,19 +94,19 @@ export async function einrichten(page: Page): Promise<void> {
   await page.getByLabel("E-Mail").fill(USER.email);
   await page.getByLabel(/Passwort/).fill(USER.password);
   await page.getByRole("button", { name: "Konto anlegen" }).click();
-  await page.getByRole("button", { name: "Später" }).click();
-  await page.waitForURL("**/einstellungen");
-  await page.waitForLoadState("networkidle");
+  await page.getByRole("link", { name: "Später" }).click();
+  await fragenUeberspringen(page);
 
   const firma = page.getByRole("form", { name: "Firmendaten" });
   await firma.getByLabel("Name", { exact: true }).fill("Mustermann IT · Max Mustermann");
   await firma.getByLabel("E-Mail", { exact: true }).fill("rechnung@mustermann.example");
-  await firma.getByLabel("Straße und Hausnummer").fill("Musterstraße 12");
-  await firma.getByLabel("PLZ").fill("93047");
-  await firma.getByLabel("Ort").fill("Regensburg");
+  await firma.getByRole("region", { name: "Anschrift", exact: true }).getByLabel("Straße und Hausnummer").fill("Musterstraße 12");
+  await firma.getByRole("region", { name: "Anschrift", exact: true }).getByLabel("PLZ").fill("93047");
+  await firma.getByRole("region", { name: "Anschrift", exact: true }).getByLabel("Ort").fill("Regensburg");
   await firma.getByLabel("Bundesland").selectOption("BY");
   await firma.getByLabel(/^Steuernummer/).fill("198/113/10010");
   await firma.getByLabel("IBAN").fill("DE89370400440532013000");
+  if (kleinunternehmer) await firma.getByLabel("Kleinunternehmer nach § 19 UStG").check();
   await firma.getByRole("button", { name: "Speichern" }).click();
   await expect(page.getByText("Firmendaten gespeichert.")).toBeVisible();
 }
@@ -102,42 +126,109 @@ export async function kontaktAnlegen(page: Page, kontakt: Kontakt): Promise<void
 /** Die Trefferliste eines Suchfelds (Combobox.tsx) */
 export const trefferliste = (page: Page) => page.getByRole("listbox", { name: "Treffer" });
 
-/** Kunden im Editor über die Suche wählen, Text wie im Feld: „Name · Ort“; ohne Text den ersten der Liste */
+/**
+ * Text in ein Suchfeld (Combobox.tsx) tippen wie `fill`. Am Handy öffnet das Feld ein Blatt (OptionSheet) und bleibt
+ * selbst ohne Tastatur; getippt wird dann ins Suchfeld oben im Blatt.
+ */
+export async function searchCombobox(field: Locator, text: string): Promise<void> {
+  if ((await field.getAttribute("aria-haspopup")) !== "dialog") return field.fill(text);
+  if ((await field.getAttribute("aria-expanded")) !== "true") await field.click();
+  // Das offene Blatt heißt wie das Feld; über `field` fände getByLabel jetzt beide, darum das eine offene Blatt
+  await field.page().locator("dialog.option-sheet[open]").getByRole("combobox").fill(text);
+}
+
+/**
+ * Freien Text in ein Suchfeld mit `freeText` schreiben (etwa die Beschreibung einer Position) wie `fill`; am Handy im Blatt,
+ * das danach mit Esc schließt und den Text stehen lässt
+ */
+export async function enterFreeText(field: Locator, text: string): Promise<void> {
+  const inSheet = (await field.getAttribute("aria-haspopup")) === "dialog";
+  await searchCombobox(field, text);
+  if (inSheet) {
+    await field.page().keyboard.press("Escape");
+    await expect(field.page().locator("dialog.option-sheet[open]")).toHaveCount(0);
+  }
+  await expect(field).toHaveValue(text);
+}
+
+/** Kunden im Editor über die Suche wählen, Text wie im Feld: „Name · Ort“; ohne Text den ersten von A bis Z */
 export async function kundeWaehlen(page: Page, kunde?: string): Promise<void> {
   const feld = page.getByRole("combobox", { name: "Kunde", exact: true });
   if (kunde === undefined) {
     await feld.click();
-    await trefferliste(page).getByRole("option").first().click();
+    // Unter „Zuletzt verwendet“ steht die ganze Liste unter eigener Überschrift; ohne zuletzt verwendete ohne Überschrift
+    await expect(trefferliste(page).getByRole("option").first()).toBeVisible();
+    const all = trefferliste(page).getByRole("group", { name: "Alle Kunden, A bis Z" });
+    await ((await all.count()) > 0 ? all : trefferliste(page)).getByRole("option").first().click();
     return;
   }
-  await feld.fill(kunde.split(" · ")[0]!);
+  await searchCombobox(feld, kunde.split(" · ")[0]!);
   await trefferliste(page).getByRole("option").first().click();
   await expect(feld).toHaveValue(kunde);
 }
 
-/** Dialog für einen neuen Kunden über den letzten Eintrag der Trefferliste öffnen */
-export async function neuenKontaktOeffnen(page: Page): Promise<void> {
-  await page.getByRole("combobox", { name: "Kunde", exact: true }).click();
-  await trefferliste(page).getByRole("option", { name: "Neuen Kontakt anlegen" }).click();
+/** Land der Anschrift wählen (#914): den Code tippen, der genau passende Treffer steht vorn */
+export async function landWaehlen(page: Page, code: string): Promise<void> {
+  await searchCombobox(page.getByRole("combobox", { name: "Land", exact: true }), code);
+  await trefferliste(page).getByRole("option").first().click();
+  await expect(page.locator('input[name="land"]')).toHaveValue(code);
 }
 
-/** Lieferanten am Beleg oder im Dauerbeleg über die Suche „Aus den Kontakten“ wählen; name wie in der Liste, auch „Name · USt-IdNr.“ */
+/** Dialog für einen neuen Kunden über die Aktion in der Fußzeile der Liste öffnen */
+export async function neuenKontaktOeffnen(page: Page): Promise<void> {
+  await page.getByRole("combobox", { name: "Kunde", exact: true }).click();
+  await footerAction(page, "Neuen Kunden anlegen").click();
+}
+
+/** Das Feld für den Lieferanten: am Beleg das eine Feld „Lieferant“, im Dauerbeleg die Suche „Aus den Kontakten“ */
+const lieferantFeld = (page: Page) => page.getByRole("combobox", { name: /^(Lieferant|Aus den Kontakten)$/ });
+
+/** Lieferanten am Beleg oder im Dauerbeleg über die Suche wählen; name wie in der Liste, auch „Name · USt-IdNr.“ */
 export async function lieferantWaehlen(page: Page, name: string): Promise<void> {
-  const feld = page.getByRole("combobox", { name: "Aus den Kontakten" });
+  const feld = lieferantFeld(page);
   const gesucht = name.split(" · ")[0]!;
-  await feld.fill(gesucht);
+  await searchCombobox(feld, gesucht);
   await trefferliste(page).getByRole("option").filter({ hasText: gesucht }).first().click();
   await expect(feld).toHaveValue(new RegExp(`^${gesucht.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 }
 
-/** Dialog für einen neuen Lieferanten über den letzten Eintrag der Trefferliste öffnen; mit text als getipptem Namen */
+/**
+ * Dialog für einen neuen Lieferanten über die Aktion in der Fußzeile der Liste öffnen; mit text als getipptem Namen. Ohne
+ * text bleibt stehen, was im Feld steht: am Beleg der Name („„Name“ als neuen Lieferanten anlegen“), sonst „Neuen Lieferanten anlegen“.
+ */
 export async function neuenLieferantenOeffnen(page: Page, text?: string): Promise<void> {
-  const feld = page.getByRole("combobox", { name: "Aus den Kontakten" });
+  const feld = lieferantFeld(page);
   if (text === undefined) await feld.click();
-  else await feld.fill(text);
-  await trefferliste(page)
-    .getByRole("option", { name: text === undefined ? "Neuen Lieferanten anlegen" : `„${text}“ als neuen Lieferanten anlegen` })
-    .click();
+  else await searchCombobox(feld, text);
+  await footerAction(page, text === undefined ? /neuen Lieferanten anlegen/i : `„${text}“ als neuen Lieferanten anlegen`).click();
+}
+
+/** Klappt „Weitere Angaben“ am Beleg (USt-IdNr., Fällig am, Leistung, Währung, Notiz) oder am Kontakt (DATEV-Konten, Skonto, …) auf, wenn sie zu sind */
+export async function weitereAngabenOeffnen(page: Page): Promise<void> {
+  const bereich = page.locator("details.weitere-angaben");
+  if (await bereich.evaluate((el) => (el as HTMLDetailsElement).open)) return;
+  await bereich.locator("summary").click();
+  await expect(bereich).toHaveJSProperty("open", true);
+}
+
+/** Klappt „Fristen und Zeitraum ändern“ auf der Voranmeldung (Voranmeldungszeitraum, Dauerfristverlängerung) auf, wenn sie zu sind */
+export async function fristenOeffnen(page: Page): Promise<void> {
+  // Erst nach der Hydration klicken, sonst klappt React den Bereich danach wieder zu
+  await page.waitForLoadState("networkidle");
+  const bereich = page.locator('section[aria-labelledby="ust-fristen"] > details');
+  if (await bereich.evaluate((el) => (el as HTMLDetailsElement).open)) return;
+  // Nur die eigene Zeile: Die Dauerfristverlängerung darin hat ohne ERiC ihr eigenes „Über ERiC senden“ (#2114)
+  await bereich.locator(":scope > summary").click();
+  await expect(bereich).toHaveJSProperty("open", true);
+}
+
+/** Über die Schnellsuche (Strg+K) zum Treffer, ohne Neuladen: der Wechsel zwischen zwei Einträgen derselben Art, ohne dass der Browser die Seite neu lädt */
+export async function ueberSchnellsuche(page: Page, suche: string, treffer: RegExp): Promise<void> {
+  await page.keyboard.press("Control+k");
+  const palette = page.getByRole("dialog", { name: "Befehlspalette" });
+  await palette.getByRole("combobox").fill(suche);
+  await palette.getByRole("option", { name: treffer }).click();
+  await expect(palette).toBeHidden();
 }
 
 /** Artikel aus der Trefferliste einer Position übernehmen */
@@ -158,7 +249,7 @@ export async function rechnungFestschreiben(page: Page, rechnung: Rechnung): Pro
   await page.getByLabel("Rechnungsdatum").fill(rechnung.date);
   for (const [i, [description, quantity, price]] of rechnung.lines.entries()) {
     if (i > 0) await page.getByRole("button", { name: "Position hinzufügen" }).click();
-    await page.getByLabel(`Beschreibung Position ${i + 1}`).fill(description);
+    await enterFreeText(page.getByLabel(`Beschreibung Position ${i + 1}`, { exact: true }), description);
     await page.getByLabel(`Menge Position ${i + 1}`).fill(quantity);
     await page.getByLabel(new RegExp(`Einzelpreis Position ${i + 1}`)).fill(price);
   }
@@ -171,9 +262,38 @@ export async function rechnungFestschreiben(page: Page, rechnung: Rechnung): Pro
   await expect(page.getByText(`${rechnung.gross} €`).first()).toBeVisible();
 }
 
-/** Die Rückfrage im ConfirmDialog mit dem Knopf der Aktion bestätigen */
+/** Bankseite: ein Punkt im Menü „Konto verbinden“ (#1951), etwa „Konto ohne Abruf anlegen“ oder „Bank hinzufügen“ */
+export async function kontoVerbinden(page: Page, punkt: string): Promise<void> {
+  await page.getByRole("button", { name: "Konto verbinden" }).click();
+  await page.getByRole("menu", { name: "Konto verbinden" }).getByRole("menuitem", { name: punkt }).click();
+}
+
+/** Bankseite: „Bank hinzufügen“ und im Dialog „Wie verbinden?“ einen Weg, etwa „FinTS (PIN/TAN)“ */
+export async function bankVerbinden(page: Page, weg: string): Promise<void> {
+  await kontoVerbinden(page, "Bank hinzufügen");
+  const dialog = page.getByRole("dialog", { name: "Wie verbinden?" });
+  await dialog.getByRole("radio", { name: weg }).check();
+  await dialog.getByRole("button", { name: "Weiter" }).click();
+  await expect(dialog).toHaveCount(0);
+}
+
 export async function bestaetigen(page: Page, aktion: string): Promise<void> {
   await page.getByRole("dialog").getByRole("button", { name: aktion, exact: true }).click();
+}
+
+/**
+ * Einen Punkt im Menü `⋯` der Belegansicht wählen: im Seitenkopf, am Handy in der Leiste unten (#1975). Dort stehen
+ * Original, Duplizieren, neu Auslesen und Löschen
+ */
+export async function belegMenue(page: Page, punkt: string): Promise<void> {
+  await page.locator(".page-head, .action-bar").getByRole("button", { name: "Weitere Aktionen" }).filter({ visible: true }).click();
+  await page.getByRole("menuitem", { name: punkt, exact: true }).click();
+}
+
+/** Den offenen Beleg über `⋯` löschen und bestätigen */
+export async function belegLoeschen(page: Page): Promise<void> {
+  await belegMenue(page, "Löschen");
+  await bestaetigen(page, "Beleg löschen");
 }
 
 /** Die Zeilen über den Folgen im offenen ConfirmDialog, in dieser Reihenfolge (weitere dürfen dazwischen stehen) */
@@ -185,7 +305,8 @@ export async function faktenZeigen(page: Page, ...zeilen: string[]): Promise<voi
 const DESKTOP = { width: 1440, height: 900 };
 const HANDY_AXE = { width: 320, height: 720 };
 const HANDY_BREITE = { width: 390, height: 844 };
-const THEMES = ["ozean", "pflaume", "graphit", "nacht", "tiefsee"];
+/** Die Farben außer Wald hell, als „Farbe“ oder „Farbe:dunkel“ wie in barrierefreiheit.spec.ts */
+const THEMES = ["ozean", "pflaume", "graphit", "wald:dunkel", "ozean:dunkel", "pflaume:dunkel", "graphit:dunkel"];
 
 export async function axeVerstoesse(page: Page, rules?: string[]): Promise<string[]> {
   const builder = new AxeBuilder({ page }).withTags(WCAG);
@@ -222,25 +343,53 @@ export async function ohneAxeVerstoesse(page: Page, paths: string[]): Promise<vo
 /** Farbkontraste in den übrigen Themes wie die THEME_PAGES in barrierefreiheit.spec.ts, für Seiten, deren Daten hier entstehen */
 export async function kontrasteInThemes(page: Page, paths: string[]): Promise<void> {
   for (const theme of THEMES) {
-    await page.evaluate((t) => localStorage.setItem("haben-theme", t), theme);
+    await page.evaluate((t) => {
+      const [farbe, modus = "hell"] = t.split(":");
+      localStorage.setItem("haben-theme", farbe!);
+      localStorage.setItem("haben-modus", modus);
+    }, theme);
     for (const path of paths) {
       await gehe(page, path);
       expect.soft(await axeVerstoesse(page, ["color-contrast", "link-in-text-block"]), `${theme} ${path}`).toEqual([]);
     }
   }
-  await page.evaluate(() => localStorage.removeItem("haben-theme"));
+  await page.evaluate(() => {
+    localStorage.removeItem("haben-theme");
+    localStorage.removeItem("haben-modus");
+  });
 }
 
-/** Erfundene Mobilfunkrechnung als JPEG, gerendert im Browser */
-export async function receiptJpeg(browser: Browser, title = "Funknetz Mobil GmbH"): Promise<Buffer> {
-  const p = await browser.newPage({ viewport: { width: 620, height: 640 } });
-  await p.setContent(`<body style="font: 14px sans-serif; padding: 40px">
-    <h2>${title}</h2><p>Hafenallee 10 · 28217 Bremen · USt-IdNr. DE298765432</p>
-    <h1>Mobilfunkrechnung</h1><p>Rechnungsnummer MF-0815 · Rechnungsdatum ${day(-9)}</p>
-    <table style="width:100%"><tr><td>Tarif Business M</td><td align="right">38,57 €</td></tr>
-    <tr><td>Umsatzsteuer 19 %</td><td align="right">7,33 €</td></tr><tr><th align="left">Rechnungsbetrag</th><th align="right">45,90 €</th></tr></table>
-  </body>`);
-  const jpeg = await p.screenshot({ type: "jpeg", quality: 80 });
-  await p.close();
-  return jpeg;
+/**
+ * Einrichtung eines Zahlungsdienstleisters bis zum Schritt „Konto“ (#2008): „Zahlungsdienstleister hinzufügen“, Anbieter
+ * wählen und, wo es mehrere Wege gibt, „Mit Exportdatei“. Gibt das Formular des Schritts zurück.
+ */
+export async function zahlungsdienstleisterKontoSchritt(page: Page, anbieter: string): Promise<Locator> {
+  await kontoVerbinden(page, "Zahlungsdienstleister hinzufügen");
+  const dialog = page.getByRole("dialog", { name: "Zahlungsdienstleister hinzufügen" });
+  await dialog.getByLabel(anbieter, { exact: true }).check();
+  await dialog.getByRole("button", { name: "Weiter" }).click();
+  const weg = page.getByRole("form", { name: "Weg" });
+  const konto = page.getByRole("form", { name: "Konto" });
+  await expect(weg.or(konto)).toBeVisible();
+  if (await weg.isVisible()) {
+    await weg.getByLabel("Mit Exportdatei").check();
+    await weg.getByRole("button", { name: "Weiter" }).click();
+  }
+  await expect(konto).toBeVisible();
+  return konto;
+}
+
+/**
+ * Konto eines Zahlungsdienstleisters ohne Datei anlegen (#2008), mit Marktplatz bei Amazon; endet auf der Bankseite mit
+ * dem neuen Konto
+ */
+export async function zahlungsdienstleisterKonto(page: Page, p: { anbieter: string; name: string; marktplatz?: string }): Promise<void> {
+  const konto = await zahlungsdienstleisterKontoSchritt(page, p.anbieter);
+  if (p.marktplatz) await konto.getByLabel("Marktplatz").selectOption(p.marktplatz);
+  await konto.getByLabel("Name", { exact: true }).fill(p.name);
+  await konto.getByRole("button", { name: "Weiter" }).click();
+  await page.getByRole("button", { name: "Nur Konto anlegen, Datei später" }).click();
+  await expect(page.getByText(`Konto „${p.name}“ angelegt.`)).toBeVisible();
+  await page.getByRole("link", { name: "Zum Konto" }).click();
+  await page.waitForURL(/\/bank\?konto=/);
 }

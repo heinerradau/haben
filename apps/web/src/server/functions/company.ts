@@ -1,9 +1,9 @@
-import { parseBmfRates, planTemplateSchema } from "@haben/core";
+import { PLAN_TEMPLATES_MAX, parseBmfRates, planTemplateSchema } from "@haben/core";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { UserError } from "../errors.ts";
 import { applyPublishedRates } from "../modules/belege/index.ts";
-import { applyPublishedRatesToDrafts } from "../modules/rechnungen/index.ts";
+import { applyPublishedRatesToDrafts, saveNumberFormats } from "../modules/rechnungen/index.ts";
 import {
   companyIssues,
   companySchema,
@@ -13,12 +13,14 @@ import {
   exchangeRateSchema,
   listExchangeRates,
   loadCompany,
+  navMarkSchema,
   refreshExchangeRates,
+  saveNavMark,
   storeExchangeRates,
 } from "../modules/stammdaten/index.ts";
 import { authMiddleware } from "../middleware.ts";
-import { saveCompany as saveCompanySettings, settingsLocks } from "../modules/stammdaten/index.ts";
-import { customerNumbering, saveCustomerNumbering, saveNumberFormats, savePlanTemplates, saveTaxpayer, taxpayerSchema } from "../modules/stammdaten/index.ts";
+import { saveCompany as saveCompanySettings, settingsLocks } from "../modules/auswertungen/index.ts";
+import { customerNumbering, saveCustomerNumbering, savePlanTemplates, saveTaxpayer, taxpayerSchema } from "../modules/stammdaten/index.ts";
 import { today } from "../today.ts";
 
 export const getCompany = createServerFn({ method: "GET" })
@@ -36,11 +38,27 @@ export const saveCompany = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/** Zeichen der Firma in der Navigation (#504): „H“ des Themes, eigene Farbe oder Logo der Belege; die Regeln prüft saveNavMark */
+export const saveNavMarkSetting = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(navMarkSchema)
+  .handler(async ({ data, context }) => {
+    await saveNavMark(context.user.id, data);
+    return { ok: true };
+  });
+
 /** Nummernformate für Rechnungen und Angebote; die Regeln prüft saveNumberFormats */
 export const saveNumberFormatSettings = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(
-    z.object({ invoice: z.string().max(100), quote: z.string().max(100), invoiceRunning: z.boolean().optional(), quoteRunning: z.boolean().optional() }),
+    z.object({
+      invoice: z.string().max(100),
+      quote: z.string().max(100),
+      invoiceRunning: z.boolean().optional(),
+      quoteRunning: z.boolean().optional(),
+      invoicePerCustomer: z.boolean().optional(),
+      quotePerCustomer: z.boolean().optional(),
+    }),
   )
   .handler(async ({ data, context }) => {
     await saveNumberFormats(context.user.id, data);
@@ -50,7 +68,7 @@ export const saveNumberFormatSettings = createServerFn({ method: "POST" })
 /** Vorlagen für den Zahlungsplan im Angebot; die Regeln prüft savePlanTemplates */
 export const savePlanTemplateSettings = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(z.array(planTemplateSchema).max(20))
+  .validator(z.array(planTemplateSchema).max(PLAN_TEMPLATES_MAX))
   .handler(async ({ data, context }) => {
     await savePlanTemplates(context.user.id, data);
     return { ok: true };

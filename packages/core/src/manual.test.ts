@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ledgerManagedAccounts, manualPosting, manualPostingIssues, reverseManualPosting } from "./manual.ts";
+import { ledgerManagedAccounts, manualFindingTexts, manualPosting, manualPostingFindings, manualPostingIssues, reverseManualPosting } from "./manual.ts";
 
 const line = (account: string, debit: number, credit: number) => ({ account, debit, credit });
 
@@ -51,6 +51,8 @@ describe("manuelle Buchung", () => {
     ["SKR03", "8400", "Rechnungen (Erlöse)"],
     ["SKR03", "0320", "Anlagen"],
     ["SKR03", "4830", "Anlagen"],
+    ["SKR03", "4851", "Anlagen"],
+    ["SKR03", "4852", "Anlagen"],
     ["SKR04", "1800", "Bank"],
     ["SKR04", "1600", "Kassenbuch"],
     ["SKR04", "1200", "Rechnungen (offene Posten)"],
@@ -59,9 +61,18 @@ describe("manuelle Buchung", () => {
     ["SKR04", "1406", "Umsatzsteuer"],
     ["SKR04", "4400", "Rechnungen (Erlöse)"],
     ["SKR04", "6220", "Anlagen"],
+    ["SKR04", "6241", "Anlagen"],
+    ["SKR04", "6242", "Anlagen"],
     // Entstandene Einfuhrumsatzsteuer: Kz 62 der Voranmeldung kommt aus den Belegen, eine Umbuchung daran vorbei bräche den Abgleich
     ["SKR03", "1588", "Umsatzsteuer"],
     ["SKR04", "1433", "Umsatzsteuer"],
+    // Zwischenkonto der Gutschrift „erstattet bereits Bezahltes“ (#786): Der Saldo muss der geparkten Vorsteuer folgen,
+    // eine Sachbuchung daran vorbei bräche den Ausgleich und den Abgleich
+    ["SKR03", "1548", "Umsatzsteuer"],
+    ["SKR04", "1434", "Umsatzsteuer"],
+    // Geparkte Umsatzsteuer nach § 13b (#2181): Der Saldo muss der geparkten Steuer folgen
+    ["SKR03", "1725", "Umsatzsteuer"],
+    ["SKR04", "3865", "Umsatzsteuer"],
   ] as const)("%s: Konto %s führt das Nebenbuch %s", (kr, account, ledger) => {
     expect(ledgerManagedAccounts(kr).get(account)).toBe(ledger);
     expect(manualPostingIssues([line(account, 100, 0), line("4900", 0, 100)], kr, "gmbh")).toContain(`Zeile 1: Konto ${account} führt das Nebenbuch ${ledger}`);
@@ -71,6 +82,22 @@ describe("manuelle Buchung", () => {
     expect(manualPostingIssues([line("9000", 100, 0), line("0730", 0, 100)], "SKR04", "gmbh")).toContain(
       "Zeile 1: Konto 9000 ist ein Vortrags- oder statistisches Konto",
     );
+  });
+
+  it.each([
+    ["SKR03", "1200"],
+    ["SKR04", "1800"],
+  ] as const)("%s: erklärt im Einzelunternehmen den Bank-Anfangsbestand", (kr, bank) => {
+    const lines = [line("9000", 100, 0), line(bank, 0, 100)];
+    const bisher = [`Zeile 1: Konto 9000 ist ein Vortrags- oder statistisches Konto`, `Zeile 2: Konto ${bank} führt das Nebenbuch Bank`];
+    const hinweis =
+      "Im Einzelunternehmen braucht der Bank-Anfangsbestand keine Buchung. Die EÜR erfasst Betriebseinnahmen und Betriebsausgaben. Enthält der letzte Import oder Abruf einen Endsaldo, siehst du ihn unter Bank";
+    expect(manualPostingIssues(lines, kr, "einzelunternehmen")).toEqual([...bisher, hinweis]);
+    expect(manualPostingIssues(lines, kr, "gmbh")).toEqual(bisher);
+    expect(manualPostingIssues(lines, kr, "ug")).toEqual(bisher);
+    expect(manualPostingIssues([line("9009", 100, 0), line("4900", 0, 100)], kr, "einzelunternehmen")).toContain(hinweis);
+    expect(manualPostingIssues([line(bank, 100, 0), line("4900", 0, 100)], kr, "einzelunternehmen")).toContain(hinweis);
+    expect(manualPostingIssues([line("9100", 100, 0), line("4900", 0, 100)], kr, "einzelunternehmen")).not.toContain(hinweis);
   });
 
   it.each([
@@ -110,4 +137,26 @@ describe("Eröffnungsbuchung", () => {
       expect(manualPostingIssues([line("9000", 100, 0), line(ust, 0, 100)], kr, "gmbh", "eroeffnung")[0]).toContain("Nebenbuch Umsatzsteuer");
     },
   );
+});
+
+// #1277: dieselben Meldungen mit Zeile und Feld, damit das Formular sie ans Feld setzt
+describe("Meldungen der manuellen Buchung je Zeile und Feld", () => {
+  it("ordnet Konto und Betrag ihrer Zeile und ihrem Feld zu, Summe und Seiten der ganzen Buchung", () => {
+    expect(manualPostingFindings([line("12", 300, 0), line("0730", 0, Number.NaN)], "SKR03", "gmbh")).toEqual([
+      { text: "Konto hat vier Ziffern", row: 0, field: "account" },
+      { text: "Betrag ungültig", row: 1, field: "credit" },
+      { text: "Soll und Haben sind nicht gleich", folge: true },
+      { text: "Es fehlt eine Seite", folge: true },
+    ]);
+    expect(manualPostingFindings([line("4900", -100, 0), line("0730", 0, 0)], "SKR03", "gmbh").slice(0, 2)).toEqual([
+      { text: "Betrag ungültig", row: 0, field: "debit" },
+      { text: "Betrag entweder im Soll oder im Haben", row: 1, field: "debit" },
+    ]);
+  });
+
+  it("ergibt als Sätze genau die Meldungen von manualPostingIssues", () => {
+    const lines = [line("1200", 100, 0), line("12", 0, 0), line("0730", 0, 50)];
+    expect(manualFindingTexts(manualPostingFindings(lines, "SKR03", "gmbh"))).toEqual(manualPostingIssues(lines, "SKR03", "gmbh"));
+    expect(manualPostingIssues(lines, "SKR03", "gmbh")[0]).toBe("Zeile 1: Konto 1200 führt das Nebenbuch Bank");
+  });
 });

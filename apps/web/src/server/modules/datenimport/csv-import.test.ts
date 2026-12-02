@@ -21,7 +21,9 @@ describe.skipIf(!testDatabaseUrl)("CSV-Import (Postgres)", () => {
   });
 
   async function company(kontenrahmen: "SKR03" | "SKR04", versteuerung: "ist" | "soll" = "ist") {
-    await leeren(sql)`truncate asset_depreciations, assets, journal_lines, journal_entries, year_closings, contacts, articles, company cascade`;
+    await leeren(
+      sql,
+    )`truncate asset_depreciations, assets, journal_lines, journal_entries, year_closings, reserved_ledger_accounts, contacts, articles, company cascade`;
     await sql`insert into company (id, name, versteuerung, kontenrahmen, bundesland, customer_number_format, customer_number_next)
       values (1, 'Testfirma', ${versteuerung}, ${kontenrahmen}, 'BY', 'K-{n}', 1)`;
   }
@@ -122,6 +124,19 @@ describe.skipIf(!testDatabaseUrl)("CSV-Import (Postgres)", () => {
     expect({ ...partner }).toEqual({ kundennummer: "K-42", debitor_nr: 10043, kreditor_nr: 70087, is_customer: true, is_supplier: true });
   });
 
+  it("Kontakte: eine freigehaltene Nummer wird ein Fehler, eine Dublette bleibt eine Dublette (Refs #2315)", async () => {
+    await sql`insert into contacts (name, land, kundennummer, kreditor_nr) values ('Bestand KG', 'DE', 'K-7', 70070)`;
+    await sql`insert into reserved_ledger_accounts (role, number, source, partner_name) values ('kreditor', 70070, 'sevdesk', 'Alte Firma KG'), ('kreditor', 70071, 'sevdesk', null)`;
+    const datei = ["Kundennummer;Kreditorennummer;Firmenname", "K-7;70070;Bestand KG", ";70071;Neu GmbH", ";70072;Frei GmbH"].join("\r\n");
+    const preview = await csv.previewCsvImport(bytes(datei), options("kontakte"));
+    expect(preview.rows.map((r) => [r.line, r.status, r.message])).toEqual([
+      [2, "dublette", "Gibt es schon (Kundennummer k-7)"],
+      [3, "fehler", "Kreditor 70071 ist freigehalten: In sevDesk gehörte sie einem gelöschten Kontakt."],
+      [4, "neu", null],
+    ]);
+    expect(await csv.runCsvImport(actor, bytes(datei), options("kontakte"))).toEqual({ created: 1, duplicates: 1, failed: 1 });
+  });
+
   it("Artikel: Windows-1252 mit Tabulator, eigene Zuordnung, Dubletten nach Artikelnummer", async () => {
     await sql`insert into articles (number, description, unit, unit_price, tax_rate) values ('A-1', 'Alt', 'Std.', 100, 1900)`;
     // Ü ist in Windows-1252 das Byte 0xDC, wie in Latin-1
@@ -147,12 +162,181 @@ describe.skipIf(!testDatabaseUrl)("CSV-Import (Postgres)", () => {
     ]);
   });
 
+  it("Artikel: aktualisiert nur eindeutige Artikelnummern und erhält nicht importierte Werte", async () => {
+    await sql`insert into articles (number, description, detail, unit, unit_price, tax_rate, note, arbeitskosten, archived_at)
+      values ('A-1', 'Beratung', 'Alt', 'Std.', 100, 1900, 'Alt', true, now()), ('BEHALTEN', 'Bleibt', '', 'Stk.', 300, 1900, '', false, null)`;
+    const file = bytes(
+      [
+        "Artikelnummer;Bezeichnung;Beschreibung;Einheit;Nettopreis;Steuersatz;Notiz",
+        "A-1;Beratung neu;Neu;Stunde;95,00;19;Importiert",
+        "A-2;Neu;Text;Stück;12,00;7;",
+      ].join("\n"),
+    );
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+
+    const preview = await csv.previewCsvImport(file, update);
+    expect(preview).toMatchObject({ counts: { neu: 1, geaendert: 1, unveraendert: 0, fehler: 0 } });
+    expect(preview.rows.map((row) => [row.status, row.message])).toEqual([
+      ["geaendert", "Ändert: Bezeichnung, Beschreibung, Preis, Notiz"],
+      ["neu", null],
+    ]);
+    expect(await csv.runCsvImport(actor, file, update)).toEqual({ created: 1, updated: 1, duplicates: 0, failed: 0 });
+    const rows =
+      await sql`select number, description, detail, unit, unit_price, tax_rate, note, arbeitskosten, archived_at is not null as archived from articles order by number`;
+    expect(rows.map((row) => ({ ...row }))).toEqual([
+      {
+        number: "A-1",
+        description: "Beratung neu",
+        detail: "Neu",
+        unit: "Std.",
+        unit_price: 9500,
+        tax_rate: 1900,
+        note: "Importiert",
+        arbeitskosten: true,
+        archived: true,
+      },
+      { number: "A-2", description: "Neu", detail: "Text", unit: "Stk.", unit_price: 1200, tax_rate: 700, note: "", arbeitskosten: false, archived: false },
+      { number: "BEHALTEN", description: "Bleibt", detail: "", unit: "Stk.", unit_price: 300, tax_rate: 1900, note: "", arbeitskosten: false, archived: false },
+    ]);
+    expect(await sql`select actor from audit_log where table_name = 'articles' and action = 'UPDATE'`).toEqual([{ actor }]);
+
+    expect((await csv.previewCsvImport(file, update)).counts).toMatchObject({ neu: 0, geaendert: 0, unveraendert: 2 });
+    await expect(csv.runCsvImport(actor, file, update)).rejects.toThrow("Alle Zeilen sind Dubletten oder fehlerhaft");
+  });
+
+  it("Artikel: Aktualisieren übernimmt die englischen Spalten und lässt sie ohne Spalte stehen (#2150)", async () => {
+    await sql`insert into articles (number, description, description_en, detail_en, unit, unit_price, tax_rate)
+      values ('A-1', 'Schulung', '', '', 'Std.', 9500, 1900), ('A-2', 'Beratung', 'Consulting', 'On site', 'Std.', 9500, 1900)`;
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+    const mitEnglisch = bytes(
+      ["Artikelnummer;Bezeichnung;Bezeichnung englisch;Beschreibung englisch;Nettopreis;Steuersatz", "A-1;Schulung;Training;One day;95,00;19"].join("\n"),
+    );
+    const preview = await csv.previewCsvImport(mitEnglisch, update);
+    expect(preview.rows.map((row) => row.status)).toEqual(["geaendert"]);
+    await csv.runCsvImport(actor, mitEnglisch, update);
+    // Eine Datei ohne die englischen Spalten ändert sie nicht
+    await csv.runCsvImport(actor, bytes("Artikelnummer;Bezeichnung;Nettopreis;Steuersatz\nA-2;Beratung;99,00;19\n"), update);
+    const rows = await sql`select number, description_en, detail_en from articles order by number`;
+    expect(rows.map((row) => ({ ...row }))).toEqual([
+      { number: "A-1", description_en: "Training", detail_en: "One day" },
+      { number: "A-2", description_en: "Consulting", detail_en: "On site" },
+    ]);
+  });
+
+  it("Artikel: ohne Nummer bleiben Dubletten, doppelte Nummern und fehlerhafte Zeilen unverändert", async () => {
+    await sql`insert into articles (number, description, unit, unit_price, tax_rate) values ('A-1', 'Beratung', 'Std.', 100, 1900)`;
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+    const withoutNumber = bytes("Artikelnummer;Bezeichnung;Nettopreis;Steuersatz\n;Beratung;95,00;19\n");
+    expect((await csv.previewCsvImport(withoutNumber, update)).rows[0]).toMatchObject({ status: "dublette" });
+    const conflicting = bytes(
+      ["Artikelnummer;Bezeichnung;Nettopreis;Steuersatz", "A-2;Erster;10,00;19", "a-2;Zweiter;11,00;19", "A-3;Fehler;kaputt;19"].join("\n"),
+    );
+    const preview = await csv.previewCsvImport(conflicting, update);
+    expect(preview.rows.map((row) => row.status)).toEqual(["fehler", "fehler", "fehler"]);
+    expect(await sql`select number, unit_price from articles order by number`).toEqual([{ number: "A-1", unit_price: 100 }]);
+    await expect(csv.runCsvImport(actor, conflicting, update)).rejects.toThrow("Nichts zu übernehmen");
+  });
+
+  it("Artikel: eine fehlerhafte doppelte Artikelnummer verhindert auch das andere Update", async () => {
+    await sql`insert into articles (number, description, unit, unit_price, tax_rate) values ('A-1', 'Alt', 'Std.', 100, 1900)`;
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+    const file = bytes(["Artikelnummer;Bezeichnung;Nettopreis;Steuersatz", "A-1;Neu;95,00;19", "a-1;Defekt;kein Preis;19"].join("\n"));
+
+    expect((await csv.previewCsvImport(file, update)).rows.map((row) => row.status)).toEqual(["fehler", "fehler"]);
+    await expect(csv.runCsvImport(actor, file, update)).rejects.toThrow("Nichts zu übernehmen");
+    expect(await sql`select description, unit_price from articles where number = 'A-1'`).toEqual([{ description: "Alt", unit_price: 100 }]);
+  });
+
+  it("Artikel: nicht zugeordnete optionale Spalten bleiben beim Aktualisieren erhalten", async () => {
+    await sql`insert into articles (number, description, detail, unit, unit_price, tax_rate, note, arbeitskosten)
+      values ('A-1', 'Beratung', 'Bleibt', 'Std.', 100, 1900, 'Intern', true)`;
+    const file = bytes("Artikelnummer;Bezeichnung;Nettopreis;Steuersatz\nA-1;Beratung;95,00;19\n");
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+    expect(await csv.runCsvImport(actor, file, update)).toEqual({ created: 0, updated: 1, duplicates: 0, failed: 0 });
+    expect(await sql`select detail, unit, note, arbeitskosten, unit_price from articles where number = 'A-1'`).toEqual([
+      { detail: "Bleibt", unit: "Std.", note: "Intern", arbeitskosten: true, unit_price: 9500 },
+    ]);
+  });
+
+  it("Artikel: lehnt mehrdeutige Artikelnummer im Bestand ab und erkennt Wechsel der Preisart", async () => {
+    await sql`insert into articles (number, description, unit, unit_price, tax_rate, price_includes_tax) values
+      ('DOPPELT', 'Erster', 'Std.', 1000, 1900, false),
+      ('doppelt', 'Zweiter', 'Std.', 2000, 1900, false),
+      ('BRUTTO-1', 'Endpreis', 'Stk.', 11900, 1900, false)`;
+    const update = options("artikel", { existingArticles: "aktualisieren" });
+    const file = bytes(
+      ["Artikelnummer;Bezeichnung;Einheit;Bruttopreis;Steuersatz", "DOPPELT;Geändert;Stunde;50,00;19", "BRUTTO-1;Endpreis;Stück;119,00;19"].join("\n"),
+    );
+
+    const preview = await csv.previewCsvImport(file, update);
+    expect(preview.rows.map((row) => [row.status, row.message])).toEqual([
+      ["fehler", "Artikelnummer DOPPELT ist nicht eindeutig"],
+      ["geaendert", "Ändert: Preisart"],
+    ]);
+    expect(await csv.runCsvImport(actor, file, update)).toEqual({ created: 0, updated: 1, duplicates: 0, failed: 1 });
+    expect(await sql`select number, unit_price, price_includes_tax from articles order by unit_price`).toEqual([
+      { number: "DOPPELT", unit_price: 1000, price_includes_tax: false },
+      { number: "doppelt", unit_price: 2000, price_includes_tax: false },
+      { number: "BRUTTO-1", unit_price: 11900, price_includes_tax: true },
+    ]);
+  });
+
   const ANLAGEN = [
     "Bezeichnung;Art;Anschaffungsdatum;Anschaffungskosten;Nutzungsdauer;Restbuchwert",
     "Pkw;Fahrzeug;15.03.2024;36.000,00;6;25.000,00",
     "Schreibtisch;Büromöbel;01.07.2023;1.300,00;13;1.050,00",
     "Laptop neu;Computer;10.01.2026;1.500,00;;1.500,00",
   ].join("\n");
+
+  it("Anlagen: acht baugleiche Stücke mit eigenen Inventarnummern einmal übernehmen", async () => {
+    const kopf = "Bezeichnung;Art;Anschaffungsdatum;Anschaffungskosten;Nutzungsdauer;Restbuchwert;Inventarnummer";
+    const stuhl = "Stuhl;Büromöbel;15.03.2024;300,00;13;250,00";
+    const nummern = Array.from({ length: 8 }, (_, i) => `INV-${i + 1}`);
+    const file = bytes([kopf, ...nummern.map((nummer) => `${stuhl};${nummer}`), `${stuhl}; inv-1 `].join("\n"));
+    const config = options("anlagen", { stichtag: "2026-01-01" });
+
+    expect((await csv.previewCsvImport(file, config)).counts).toEqual({ neu: 8, dublette: 1, fehler: 0 });
+    expect(await csv.runCsvImport(actor, file, config)).toEqual({ created: 8, duplicates: 1, failed: 0 });
+    expect((await sql`select note from assets order by note`).map(({ note }) => note)).toEqual(nummern);
+
+    const ohneNummer = bytes([kopf, `${stuhl};`, `${stuhl}; `].join("\n"));
+    expect((await csv.previewCsvImport(file, config)).counts).toEqual({ neu: 0, dublette: 9, fehler: 0 });
+    await expect(csv.runCsvImport(actor, file, config)).rejects.toThrow("Alle Zeilen sind Dubletten");
+    expect((await csv.previewCsvImport(ohneNummer, config)).counts).toEqual({ neu: 0, dublette: 2, fehler: 0 });
+  });
+
+  it.each([true, false])("Anlagen: nummerierte Zeilen haben Vorrang vor gleichartigen Leerzeilen (Leerzeile zuerst: %s)", async (leerZuerst) => {
+    const kopf = "Bezeichnung;Art;Anschaffungsdatum;Anschaffungskosten;Nutzungsdauer;Restbuchwert;Inventarnummer";
+    const stuhl = "Stuhl;Büromöbel;15.03.2024;300,00;13;250,00";
+    const nummeriert = [`${stuhl};INV-1`, `${stuhl};INV-2`];
+    const zeilen = leerZuerst ? [`${stuhl};`, ...nummeriert] : [...nummeriert, `${stuhl};`];
+    const file = bytes([kopf, ...zeilen].join("\n"));
+    const config = options("anlagen", { stichtag: "2026-01-01" });
+    const vorschau = await csv.previewCsvImport(file, config);
+    expect(vorschau.rows.map((row) => row.status)).toEqual(leerZuerst ? ["dublette", "neu", "neu"] : ["neu", "neu", "dublette"]);
+    expect(vorschau.rows[leerZuerst ? 0 : 2]!.message).toContain(`Wie Zeile ${leerZuerst ? 3 : 2}`);
+    expect(await csv.runCsvImport(actor, file, config)).toEqual({ created: 2, duplicates: 1, failed: 0 });
+  });
+
+  it("Anlagen: Trenner in Bezeichnung und Inventarnummer führen nicht zur gleichen Anlage", async () => {
+    const kopf = "Bezeichnung;Art;Anschaffungsdatum;Anschaffungskosten;Nutzungsdauer;Restbuchwert;Inventarnummer";
+    const anschaffung = "Büromöbel;15.03.2024;300,00;13;250,00";
+    const file = bytes([kopf, `Stuhl;${anschaffung};A · 15.03.2024 · 300,00 € · INV-1`, `Stuhl · 15.03.2024 · 300,00 € · A;${anschaffung};INV-1`].join("\n"));
+    const config = options("anlagen", { stichtag: "2026-01-01" });
+
+    expect((await csv.previewCsvImport(file, config)).counts).toEqual({ neu: 2, dublette: 0, fehler: 0 });
+    expect(await csv.runCsvImport(actor, file, config)).toEqual({ created: 2, duplicates: 0, failed: 0 });
+    expect((await csv.previewCsvImport(file, config)).counts).toEqual({ neu: 0, dublette: 2, fehler: 0 });
+  });
+
+  it("Anlagen: ohne Inventarnummer bleiben gleiche Zeilen Dubletten", async () => {
+    const kopf = "Bezeichnung;Art;Anschaffungsdatum;Anschaffungskosten;Nutzungsdauer;Restbuchwert";
+    const stuhl = "Stuhl;Büromöbel;15.03.2024;300,00;13;250,00";
+    const file = bytes([kopf, stuhl, stuhl].join("\n"));
+    const config = options("anlagen", { stichtag: "2026-01-01" });
+    expect(await csv.runCsvImport(actor, file, config)).toEqual({ created: 1, duplicates: 1, failed: 0 });
+    expect((await csv.previewCsvImport(file, config)).counts).toEqual({ neu: 0, dublette: 2, fehler: 0 });
+  });
 
   for (const [kontenrahmen, versteuerung, konto, vortrag] of [
     ["SKR03", "ist", "0320", "9000"],

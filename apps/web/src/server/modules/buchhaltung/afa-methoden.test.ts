@@ -34,7 +34,7 @@ describe.skipIf(!testDatabaseUrl)("Weitere AfA-Methoden (Postgres)", () => {
     SKR04: { bga: "0690", kfz: "0520", afa: "6220", afaKfz: "6222", restbuchwert: "6895", saldenvortrag: "9000" },
   } as const;
 
-  type Fall = readonly ["SKR03" | "SKR04", "ist" | "soll", "einzelunternehmen" | "gmbh"];
+  type Fall = readonly ["SKR03" | "SKR04", "ist" | "soll", "einzelunternehmen" | "gmbh" | "ug"];
   const FAELLE: Fall[] = (["SKR03", "SKR04"] as const).flatMap((kr) =>
     (["ist", "soll"] as const).flatMap((v) => (["einzelunternehmen", "gmbh"] as const).map((r) => [kr, v, r] as const)),
   );
@@ -50,7 +50,7 @@ describe.skipIf(!testDatabaseUrl)("Weitere AfA-Methoden (Postgres)", () => {
   async function buyByDocument(
     date: string,
     net: number,
-    asset: { name: string; kind: "kfz" | "sonstiges"; method: "degressiv" | "elektro"; usefulLifeMonths: number | null },
+    asset: { name: string; kind: "kfz" | "sonstiges"; method: "linear" | "degressiv" | "elektro"; usefulLifeMonths: number | null },
   ) {
     const { id } = await documents.uploadDocument(actor, { bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0, receipt++]), filename: `${asset.name}.jpg` });
     await documents.updateDocument(actor, id, {
@@ -75,6 +75,95 @@ describe.skipIf(!testDatabaseUrl)("Weitere AfA-Methoden (Postgres)", () => {
       await sql`select e.date::text as date, l.account, l.debit, l.credit from journal_lines l join journal_entries e on e.id = l.entry_id
       where e.source_id = ${assetId} and extract(year from e.date) = ${year} order by e.date, l.debit desc, l.credit desc`
     ).map((r) => ({ ...r }));
+
+  it.each([
+    ["SKR03", "ist", "4851"],
+    ["SKR04", "soll", "6241"],
+  ] as const)("%s, %s: Sonder-AfA aus dem Plan, dann gebucht und in der EÜR", async (kr, versteuerung, konto) => {
+    await setup([kr, versteuerung, "einzelunternehmen"]);
+    const id = await buyByDocument("2025-07-01", 1_000_000, {
+      name: "Maschine",
+      kind: "sonstiges",
+      method: "degressiv",
+      usefulLifeMonths: 120,
+    });
+    const specialDepreciation = [{ year: 2025, amount: 200_000 }];
+    await assets.updateAsset(actor, id, { name: "Maschine", specialDepreciation });
+    expect((await annual.euerYear(2025)).figures.sonderAfa).toBe(200_000);
+    await assets.bookDepreciation(actor, 2025, "2025-12-01");
+    expect(await linesOf(id, 2025)).toContainEqual({ date: "2025-12-31", account: konto, debit: 200_000, credit: 0 });
+    const year = await annual.euerYear(2025);
+    expect(year.figures).toMatchObject({ sonderAfa: 200_000, afaBeweglich: 150_000 });
+    expect(year.anlagen[0]).toMatchObject({ sonderAfa: 200_000, buchwertEnde: 650_000 });
+    await expect(assets.updateAsset(actor, id, { name: "Maschine", specialDepreciation: [] })).rejects.toThrow("bereits gebuchte");
+    await expect(sql`update assets set special_depreciation = '[]' where id = ${id}`).rejects.toMatchObject({ code: "23514" });
+    const future = [...specialDepreciation, { year: 2026, amount: 10_000 }];
+    await sql`update assets set special_depreciation = ${JSON.stringify(future)}::jsonb where id = ${id}`;
+    expect((await assets.getAsset(id))?.asset.specialDepreciation).toEqual(future);
+  });
+
+  it("übernimmt historische Sonder-AfA in den Buchwert und bucht sie nicht erneut", async () => {
+    await setup(["SKR03", "ist", "einzelunternehmen"]);
+    const asset = await assets.createAsset(actor, {
+      name: "Maschine",
+      kind: "sonstiges",
+      method: "linear",
+      acquisitionDate: "2024-01-01",
+      cost: 1_000_000,
+      usefulLifeMonths: 120,
+      openingDate: "2026-01-01",
+      openingBookValue: 400_000,
+      disposalDate: null,
+      note: "",
+    });
+    await assets.updateAsset(actor, asset.id, { name: asset.name, specialDepreciation: [{ year: 2024, amount: 400_000 }] });
+    await assets.bookDepreciation(actor, 2026, "2026-12-01");
+    const report = await annual.euerYear(2026);
+    expect(report.figures.sonderAfa ?? 0).toBe(0);
+    expect(report.anlagen[0]).toMatchObject({ buchwertBeginn: 400_000, afa: 100_000, buchwertEnde: 300_000 });
+    expect((await linesOf(asset.id, 2026)).some((line) => line.account === "4851")).toBe(false);
+  });
+
+  it("gleicht gebuchte Sonder-AfA mit dem Anlagenverzeichnis ab", async () => {
+    await setup(["SKR03", "ist", "einzelunternehmen"]);
+    const id = await buyByDocument("2025-07-01", 1_000_000, {
+      name: "Maschine",
+      kind: "sonstiges",
+      method: "degressiv",
+      usefulLifeMonths: 120,
+    });
+    await assets.updateAsset(actor, id, { name: "Maschine", specialDepreciation: [{ year: 2025, amount: 200_000 }] });
+    await assets.bookDepreciation(actor, 2025, "2025-12-01");
+    const { euerAbgleich } = await import("../auswertungen/abgleich.ts");
+    expect((await euerAbgleich(2025)).zeilen).toContainEqual(expect.objectContaining({ posten: "Sonder-AfA", journal: 200_000, quelle: 200_000 }));
+  });
+
+  it.each([
+    ["SKR03", "ist", "ug"],
+    ["SKR04", "soll", "gmbh"],
+  ] as const)("%s, %s, %s: Sonder-AfA verändert nur den steuerlichen Plan", async (kr, versteuerung, rechtsform) => {
+    await setup([kr, versteuerung, rechtsform]);
+    const id = await buyByDocument("2025-07-01", 1_000_000, {
+      name: "Maschine",
+      kind: "sonstiges",
+      method: "linear",
+      usefulLifeMonths: 120,
+    });
+    await assets.updateAsset(actor, id, {
+      name: "Maschine",
+      specialDepreciation: [{ year: 2025, amount: 200_000 }],
+    });
+    await assets.bookDepreciation(actor, 2025, "2025-12-31");
+    expect((await assets.listAssets(2025))[0]?.year).toMatchObject({ depreciation: 50_000, closing: 950_000 });
+    expect((await assets.listAssets(2025, undefined, "steuerlich"))[0]?.year).toMatchObject({ specialDepreciation: 200_000, closing: 750_000 });
+    const { iabAnlagenGewinn } = await import("./assets-auswertung.ts");
+    expect(await iabAnlagenGewinn(2025)).toBe(-200_000);
+    const { ebilanzDaten } = await import("../jahreserklaerung/ebilanz.ts");
+    const { loadCompany } = await import("../stammdaten/index.ts");
+    const { daten } = await ebilanzDaten(2025, await loadCompany());
+    expect(daten.anlagen).toEqual([expect.objectContaining({ afaJahr: 250_000, sonderAfa: 200_000 })]);
+    expect(daten.werte["is.netIncome.regular.operatingTC.deprAmort.fixAss.specific.impairment"]).toBe(200_000);
+  });
 
   it.each(FAELLE)("%s, %s, %s: degressiv und Elektrofahrzeug per Beleg, Wechsel zur linearen, Sperren", async (...fall) => {
     await setup(fall);

@@ -13,6 +13,8 @@ import {
   documentPaymentPosting,
   documentPosting,
   einfuhrumsatzsteuerIssues,
+  EXPENSE_CATEGORY_KEYS,
+  kategorieMitKonto,
   invoiceCashPaymentPosting,
   invoicePaymentPosting,
   invoicePosting,
@@ -20,10 +22,20 @@ import {
   openingDocumentPosting,
   openingInvoicePosting,
   paidTaxShares,
+  ohneSteueranteile,
   recordedTaxShares,
   settlementTaxShares,
   type TaxShare,
+  vatRate,
 } from "./posting.ts";
+
+describe("vatRate", () => {
+  it("lässt nur Sätze mit eigenem Umsatzsteuer- und Vorsteuerkonto durch", () => {
+    expect([vatRate(1900), vatRate(700)]).toEqual([1900, 700]);
+    expect(() => vatRate(0)).toThrow(new RangeError("Steuersatz 0 wird nicht unterstützt"));
+    expect(() => vatRate(1600)).toThrow(new RangeError("Steuersatz 1600 wird nicht unterstützt"));
+  });
+});
 
 const balanced = (lines: { debit: number; credit: number }[]) => lines.reduce((s, l) => s + l.debit, 0) === lines.reduce((s, l) => s + l.credit, 0);
 
@@ -69,7 +81,7 @@ describe("invoicePosting mit Steuerfällen", () => {
     ]);
     expect(invoicePosting(zero, "SKR04", "soll", "drittland")[1]).toMatchObject({ account: "4338", taxCode: "Drittland" });
     expect(invoicePosting(zero, "SKR03", "soll", "steuerfrei")[1]).toMatchObject({ account: "8100", taxCode: "Steuerfrei" });
-    expect(invoicePosting(zero, "SKR04", "ist", "kleinunternehmer")[1]).toMatchObject({ account: "4185", taxCode: "KU" });
+    expect(invoicePosting(zero, "SKR04", "ist", "kleinunternehmer")[1]).toMatchObject({ account: "4184", taxCode: "KU" });
   });
 
   it("lehnt Steuersätze über 0 % bei Sonderfällen ab", () => {
@@ -88,6 +100,24 @@ describe("documentPosting", () => {
       { account: "1800", debit: 952, credit: 0, taxCode: null },
       { account: "1600", debit: 0, credit: 4_760, taxCode: null },
     ]);
+  });
+
+  it("Leistung beim Buchen noch nicht ausgeführt: Vorsteuer aufs Zwischenkonto statt auf die Vorsteuer (#693)", () => {
+    const totals = computeInvoiceTotals([{ quantity: 1000, unitPrice: 3_240, taxRate: 1900 }]);
+    for (const kontenrahmen of ["SKR03", "SKR04"] as const) {
+      const lines = documentPosting(totals, "edv", kontenrahmen, "einzelunternehmen", "bank", true, undefined, 0, null, false, true);
+      expect(lines.find((l) => l.account === ACCOUNTS[kontenrahmen].vorsteuerNochNichtAbziehbar)).toEqual({
+        account: ACCOUNTS[kontenrahmen].vorsteuerNochNichtAbziehbar,
+        debit: 616,
+        credit: 0,
+        taxCode: "VSt19",
+      });
+      expect(lines.some((l) => l.account === ACCOUNTS[kontenrahmen].vorsteuer[1900])).toBe(false);
+      expect(balanced(lines)).toBe(true);
+    }
+    // § 13b aus dem Drittland, Erwerb und Einfuhrumsatzsteuer haben ihren eigenen Zeitpunkt; § 13b Abs. 1 parkt seit #2181
+    // auf eigenen Konten (document-13b-parken.test.ts)
+    expect(() => documentPosting(totals, "edv", "SKR03", "einzelunternehmen", "bank", true, undefined, 0, "drittland", false, true)).toThrow(RangeError);
   });
 
   it("§ 13b: Steuer selbst schulden und als Vorsteuer abziehen, gezahlt wird netto", () => {
@@ -431,6 +461,33 @@ describe("Rundung bei Storno", () => {
       expect(zurueck.map((r) => [r.base, r.tax])).toEqual(hin.map((r) => [-r.base, -r.tax]));
     }
   });
+
+  it("legt den Steuer-Rundungsrest nie auf einen 0-%-Satz ohne Steuer (#2026)", () => {
+    // 50 € zu 19 % (9,50 €), 30 € zu 7 % (2,10 €), 90 € zu 0 % (größter Basisposten): bei 11,00 € sind 70 ct Steuer gezahlt,
+    // einzeln gerundet 58 + 13 = 71 ct; der Rest von −1 ct muss in einen besteuerten Satz, nicht auf 0 %
+    const totals = computeInvoiceTotals([
+      { quantity: 1000, unitPrice: 5_000, taxRate: 1900 },
+      { quantity: 1000, unitPrice: 3_000, taxRate: 700 },
+      { quantity: 1000, unitPrice: 9_000, taxRate: 0 },
+    ]);
+    for (const paid of [1_100, -1_100, 500, 12_345]) {
+      const shares = paidTaxShares(totals, paid);
+      const nullSatz = shares.find((s) => s.rate === 0)!;
+      expect(nullSatz.tax, `paid=${paid}`).toBe(0);
+      expect(
+        shares.reduce((s, r) => s + r.base + r.tax, 0),
+        `paid=${paid}`,
+      ).toBe(paid);
+      expect(
+        shares.reduce((s, r) => s + r.tax, 0),
+        `paid=${paid}`,
+      ).toBe(Math.sign(paid) * Math.round((totals.tax * Math.abs(paid)) / totals.gross));
+    }
+    // Auch bei einer Ist-Rechnung mit 0-%-Posten: die umgebuchte Umsatzsteuer bei 11,00 € ist exakt 70 ct (nicht 71 ct)
+    const buchung = invoicePaymentPosting(totals, 1_100, "SKR03", "ist");
+    const ust = buchung.filter((l) => l.account === ACCOUNTS.SKR03.ust[1900] || l.account === ACCOUNTS.SKR03.ust[700]).reduce((s, l) => s + l.credit, 0);
+    expect(ust).toBe(70);
+  });
 });
 
 describe("settlementTaxShares", () => {
@@ -456,6 +513,21 @@ describe("settlementTaxShares", () => {
     ]);
     expect(settlementTaxShares(totals, 0, [], 595)).toEqual(paidTaxShares(totals, 595));
   });
+
+  it("berichtigt einen schon erfassten Satz, der im Mix nach einer Verrechnung fehlt (#877)", () => {
+    // Rechnung 100 € zu 19 % und 100 € zu 7 %, 50 € vor der Korrektur bezahlt; die Korrektur nimmt die 19-%-Position zurück
+    const voll = computeInvoiceTotals([
+      { quantity: 1000, unitPrice: 10_000, taxRate: 1900 },
+      { quantity: 1000, unitPrice: 10_000, taxRate: 700 },
+    ]);
+    const rest = ohneSteueranteile(voll, [{ rate: 1900, base: 10_000, tax: 1_900 }]);
+    const erste = paidTaxShares(voll, 5_000);
+    const zweite = settlementTaxShares(rest, 5_000, erste, 5_700);
+    expect(zweite.reduce((s, r) => s + r.base + r.tax, 0)).toBe(5_700);
+    const alle = [...erste, ...zweite];
+    const satz = (rate: number) => alle.filter((r) => r.rate === rate).reduce((s, r) => ({ base: s.base + r.base, tax: s.tax + r.tax }), { base: 0, tax: 0 });
+    expect({ s19: satz(1900), s7: satz(700) }).toEqual({ s19: { base: 0, tax: 0 }, s7: { base: 10_000, tax: 700 } });
+  });
 });
 
 describe("recordedTaxShares", () => {
@@ -473,6 +545,22 @@ describe("recordedTaxShares", () => {
     expect(recordedTaxShares(mixed, 10_000, [{ rate: 1900, base: 8_403, tax: 1_597 }])).toEqual(paidTaxShares(mixed, 10_000));
     expect(recordedTaxShares(totals, 3_966, [{ rate: 1900, base: 3_333, tax: 634 }])).toEqual(paidTaxShares(totals, 3_966));
     expect(recordedTaxShares(totals, 3_966, null)).toEqual(paidTaxShares(totals, 3_966));
+  });
+
+  it("nach einer Verrechnung: behält den vor ihr gespeicherten Anteil, neu gerechnet wird über den Rest (#877)", () => {
+    const rest = ohneSteueranteile(mixed, [{ rate: 1900, base: 5_000, tax: 950 }]);
+    const vorher = paidTaxShares(mixed, 5_000);
+    expect(recordedTaxShares(mixed, 5_000, vorher, rest)).toEqual(vorher);
+    expect(recordedTaxShares(mixed, 2_140, [{ rate: 700, base: 2_000, tax: 140 }], rest)).toEqual([{ rate: 700, base: 2_000, tax: 140 }]);
+    expect(recordedTaxShares(mixed, 2_140, null, rest)).toEqual(paidTaxShares(rest, 2_140));
+  });
+
+  it("nach der Aufhebung einer Verrechnung: behält den zum damaligen Rest gespeicherten Anteil (#877)", () => {
+    const damals = ohneSteueranteile(mixed, [{ rate: 1900, base: 5_000, tax: 950 }]);
+    const anteil = [{ rate: 700, base: 2_000, tax: 140 }];
+    expect(recordedTaxShares(mixed, 2_140, anteil, [mixed, damals])).toEqual(anteil);
+    expect(recordedTaxShares(mixed, 2_140, anteil, [mixed])).toEqual(paidTaxShares(mixed, 2_140));
+    expect(recordedTaxShares(mixed, 2_140, null, [mixed, damals])).toEqual(paidTaxShares(mixed, 2_140));
   });
 });
 
@@ -513,6 +601,14 @@ describe("Kapitalgesellschaft: Gesellschafter-Verrechnungskonto statt Privat", (
   });
 });
 
+describe("Kontennamen", () => {
+  // DATEV-Kontenrahmen 2026: SKR03 2150 S. 14, 2660 S. 17; SKR04 4840 S. 17, 6880 S. 24
+  it.each(["SKR03", "SKR04"] as const)("%s: Kursdifferenzen tragen die Namen aus DATEV 2026", (kr) => {
+    expect(ACCOUNT_NAMES[kr][ACCOUNTS[kr].kursAufwand]).toBe("Aufwendungen aus der Währungsumrechnung");
+    expect(ACCOUNT_NAMES[kr][ACCOUNTS[kr].kursErtrag]).toBe("Erträge aus der Währungsumrechnung");
+  });
+});
+
 describe("Beschriftung nach Rechtsform", () => {
   it("Bank und Kasse", () => {
     expect(directBookingLabel("privat", "einzelunternehmen")).toBe("Privat (Entnahme oder Einlage)");
@@ -543,5 +639,44 @@ describe("Einfuhrumsatzsteuer (Bescheid des Zolls, Kz 62)", () => {
     expect(einfuhrumsatzsteuerIssues(bescheid, false, 0, null)[0]).toMatch(/Ohne Vorsteuerabzug/);
     expect(einfuhrumsatzsteuerIssues(bescheid, true, 20, "eu")).toHaveLength(2);
     expect(() => documentPosting(bescheid, "einfuhrumsatzsteuer", "SKR03", "einzelunternehmen", "bank", false)).toThrow(RangeError);
+  });
+});
+
+describe("kategorieMitKonto (#1438)", () => {
+  it("setzt die Nummer des Kontenrahmens vor die Bezeichnung", () => {
+    expect(kategorieMitKonto("SKR04", "telefon")).toBe("6805 · Telefon");
+    expect(kategorieMitKonto("SKR03", "telefon")).toBe("4920 · Telefon");
+  });
+
+  it("zeigt das Anlagegut ohne Nummer, denn gebucht wird auf das Anlagekonto der Art", () => {
+    expect(kategorieMitKonto("SKR03", "anlage")).toBe("Anlagegut (wird abgeschrieben)");
+    expect(kategorieMitKonto("SKR04", "anlage")).toBe("Anlagegut (wird abgeschrieben)");
+  });
+
+  it("lässt unbekannte Werte unverändert", () => {
+    expect(kategorieMitKonto("SKR03", "gibtEsNicht")).toBe("gibtEsNicht");
+  });
+
+  it("hat für jede Kategorie außer dem Anlagegut in beiden Kontenrahmen eine Nummer", () => {
+    for (const kr of ["SKR03", "SKR04"] as const) {
+      for (const key of EXPENSE_CATEGORY_KEYS.filter((k) => k !== "anlage")) expect(kategorieMitKonto(kr, key)).toMatch(/^\d{4} · .+/);
+    }
+  });
+});
+
+describe("Nicht steuerbarer Schadensersatz als Ausgangsrechnung", () => {
+  it.each([
+    ["SKR03", "ist", "2742"],
+    ["SKR03", "soll", "2742"],
+    ["SKR04", "ist", "4970"],
+    ["SKR04", "soll", "4970"],
+  ] as const)("bucht im %s ohne Umsatzsteuerkennzahl auf das Schadensersatzkonto", (kr, mode, account) => {
+    const totals = computeInvoiceTotals([{ quantity: 1000, unitPrice: 25_000, taxRate: 0 }]);
+    const lines = invoicePosting(totals, kr, mode, "nicht_steuerbar");
+    expect(lines).toEqual([
+      { account: kr === "SKR03" ? "1400" : "1200", debit: 25_000, credit: 0, taxCode: null },
+      { account, debit: 0, credit: 25_000, taxCode: null },
+    ]);
+    expect(Object.values(kennzahlenAusJournal(kr, mode, [lines])).every((value) => value === 0)).toBe(true);
   });
 });

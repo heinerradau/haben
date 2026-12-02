@@ -1,18 +1,22 @@
-import {
-  ACCOUNTS,
-  euerAusZeilen,
-  leereEuerAusJournal,
-  zahlungsAnteil,
-  zahlungsStand,
-  type EuerAusJournal,
-  type EuerHerkunft,
-  type Kontenrahmen,
-} from "@haben/core";
-import { and, eq, gte, inArray, lt, ne } from "drizzle-orm";
+import { kleinunternehmerForMonth } from "../stammdaten/index.ts";
+import { leereEuerAusJournal, type EuerAusJournal, type Kontenrahmen } from "@haben/core";
+import { and, asc, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { imEuerJahr } from "./euer-jahreswechsel.ts";
-import { ausgleichsBuchungenJe, bloecke, type Buchung, buchungen, buchungenJe, offenerPosten, type Zeile } from "./euer-journal-buchungen.ts";
-import { belegNebenbuecher, belegTeilzahlung, uebernommeneZeilen, type BelegNebenbuch } from "./euer-journal-nebenbuch.ts";
+import {
+  ausgleichsBuchungenJe,
+  bloecke,
+  buchungen,
+  type EuerBeitraege,
+  buchungenJe,
+  melden,
+  meldenVerrechnung,
+  verrechnungenJeRechnung,
+} from "./euer-journal-buchungen.ts";
+import { belegNebenbuecher } from "./euer-journal-nebenbuch.ts";
+import { importAnteile } from "./euer-import.ts";
+import { dazu, type EuerLauf, type Verrechnung, wirkung, wirkungVerrechnung, type Ziel } from "./euer-journal-wirkung.ts";
+import { belegKategorieSql } from "../../db/beleg-kategorie.ts";
 
 /*
  * EÜR aus dem Journal (#542, Schritt 5b), als Schattenrechnung neben euerForYear. Eine Buchung ohne Forderungen und
@@ -21,18 +25,6 @@ import { belegNebenbuecher, belegTeilzahlung, uebernommeneZeilen, type BelegNebe
  * Zeilen der Buchung verteilt, die sie ausgleicht (zahlungsAnteil). Welche das ist, sagt die Zuordnung im Nebenbuch.
  * Skonto und Forderungsausfall wirken nicht, die EÜR zählt nur, was gezahlt wird.
  */
-
-const offen = (b: Buchung) => b.zeilen.filter((z) => offenerPosten(b.kontenrahmen, z)).reduce((s, z) => s + z.debit - z.credit, 0);
-const ausbuchungOhneZahlung = (b: Buchung) => {
-  const a = ACCOUNTS[b.kontenrahmen];
-  return b.zeilen.some((z) => z.account === a.skontiGewaehrt || z.account === a.skontiErhalten || z.account === a.forderungsverluste);
-};
-
-interface Ziel {
-  invoiceId: string | null;
-  documentId: string | null;
-  loanId?: string | null;
-}
 
 /** Rechnung bzw. Beleg, den eine Zahlung, Ausbuchung oder Bareinnahme ausgleicht, je Herkunft der Buchung */
 async function ziele(q: Db | Tx, ids: string[]): Promise<Map<string, Ziel>> {
@@ -50,72 +42,73 @@ async function ziele(q: Db | Tx, ids: string[]): Promise<Map<string, Ziel>> {
   return result;
 }
 
+/** Verrechnungen des Jahres, älteste zuerst: je Zeile gleicht eine den Beleg aus, eine Gegenzeile hebt sie auf */
+async function verrechnungenImJahr(q: Db | Tx, year: number): Promise<Verrechnung[]> {
+  const s = schema.documentSettlements;
+  return q
+    .select({ id: s.id, dokumentId: s.documentId, date: s.date, betrag: s.amount })
+    .from(s)
+    .where(and(gte(s.date, `${year}-01-01`), lt(s.date, `${year + 1}-01-01`)))
+    .orderBy(asc(s.date), asc(s.createdAt), asc(s.id));
+}
+
+/**
+ * Rechnungen mit „Verkauf aus dem Anlagevermögen“ (#2022): Ihr Erlös zählt in Zeile 19, auch wenn sie vor #2022 auf das
+ * normale Erlöskonto gebucht haben (Herkunft „anlagenverkauf“ in journal-euer.ts)
+ */
+async function anlagenverkaeufe(q: Db | Tx, ids: string[]): Promise<Set<string>> {
+  const result = new Set<string>();
+  const i = schema.invoices;
+  for (const block of bloecke(ids))
+    for (const r of await q
+      .select({ id: i.id })
+      .from(i)
+      .where(and(inArray(i.id, block), sql`(${i.taxDetails} ->> 'assetDisposal')::boolean`)))
+      result.add(r.id);
+  return result;
+}
+
+/** Kontenrahmen der Firma: für einen Beleg ganz ohne Buchung die einzige Angabe zum Rahmen (aus Lexoffice übernommen) */
+async function firmenKontenrahmen(q: Db | Tx): Promise<Kontenrahmen> {
+  const [firma] = await q.select({ kontenrahmen: schema.company.kontenrahmen }).from(schema.company).limit(1);
+  return firma?.kontenrahmen ?? "SKR03";
+}
+
 export interface EuerJournal {
   summe: EuerAusJournal;
-  /**
-   * Zahlungen auf aus Lexoffice übernommene Rechnungen und Belege: Deren Buchung steht gegen den Saldenvortrag, ohne Erlös-
-   * bzw. Aufwandszeilen; verteilt wird auf die Zeilen, die Haben für Rechnung bzw. Beleg buchen würde (uebernommeneZeilen)
-   */
-  uebernommen: number;
+  /** Importierte Ausgleiche ohne eindeutigen Quellbezug; keine geschätzte EÜR-Zuordnung. */
+  ungeklaerteImporte: number;
   /** Wirkung je Monat (Index 0 = Januar), für die Grafik nach Monaten */
   monate: EuerAusJournal[];
 }
 
-interface Ursprung {
-  uebernommen: boolean;
-  /** Kontenrahmen der ausgeglichenen Buchung; er kann zum Jahreswechsel gewechselt haben */
-  kontenrahmen: Kontenrahmen;
-  zeilen: Zeile[];
-  gesamt: number;
-  herkunft: EuerHerkunft;
-  /** Rechnung: Anteil jeder ausgleichenden Buchung an den Zeilen, wie gespeichert (settlementTaxShares) */
-  anteile?: Map<string, number[]>;
-  beleg?: BelegNebenbuch;
+/** Buchungen des Jahres, ohne Eröffnungen und, wenn verlangt, ohne manuelle Buchungen */
+function imZeitraum(year: number, ohneManuelle: boolean) {
+  const e = schema.journalEntries;
+  return and(
+    gte(e.date, `${year}-01-01`),
+    lt(e.date, `${year + 1}-01-01`),
+    ne(e.sourceType, "eroeffnung"),
+    ohneManuelle ? ne(e.sourceType, "manuell") : undefined,
+  );
 }
 
 /**
- * Anteile aller Zahlungen, Ausbuchungen und Bareinnahmen einer Rechnung, wie Haben sie beim Zuordnen speichert: jede gegen
- * das bis dahin Erfasste (settlementTaxShares), eine Gegenbuchung genau umgekehrt wie die aufgehobene
+ * Die EÜR eines Jahres aus dem Journal: Zeilen wie computeEuer, ohne AfA und Privatnutzung, die noch nicht gebucht sind.
+ * `ohneManuelle`: ohne manuelle Buchungen (GmbH und UG, dort Abschlussbuchungen, reports.ts); `beitraege` bekommt die Wirkung je Buchung.
  */
-function rechnungsAnteile(kr: Kontenrahmen, zeilen: Zeile[], gesamt: number, ausgleiche: Buchung[]): Map<string, number[]> {
-  const anteile = new Map<string, number[]>();
-  let ausgeglichen = 0;
-  let erfasst = zeilen.map(() => 0);
-  for (const a of ausgleiche) {
-    const betrag = -offen(a);
-    const umgekehrt = a.reversesId ? anteile.get(a.reversesId) : undefined;
-    const stand = umgekehrt ? null : zahlungsStand(kr, zeilen, gesamt, ausgeglichen + betrag);
-    const anteil = umgekehrt ? umgekehrt.map((v) => -v) : stand!.map((v, i) => v - erfasst[i]!);
-    erfasst = erfasst.map((v, i) => v + anteil[i]!);
-    ausgeglichen += betrag;
-    anteile.set(a.id, anteil);
-  }
-  return anteile;
-}
-
-const alsZeilen = (zeilen: Zeile[], anteil: number[]): Zeile[] =>
-  zeilen.map((z, i) => ({ ...z, debit: Math.max(anteil[i]!, 0), credit: Math.max(-anteil[i]!, 0) }));
-
-/** Summiert die Wirkung `von` in `nach` */
-function dazu(nach: EuerAusJournal, von: EuerAusJournal) {
-  for (const [key, betrag] of Object.entries(von.zeilen) as [keyof EuerAusJournal["zeilen"], number][]) nach.zeilen[key] = (nach.zeilen[key] ?? 0) + betrag;
-  nach.bewirtungNichtAbziehbar += von.bewirtungNichtAbziehbar;
-  nach.gewerbesteuerNichtAbziehbar += von.gewerbesteuerNichtAbziehbar;
-}
-
-/** Die EÜR eines Jahres aus dem Journal: Zeilen wie computeEuer, ohne AfA und Privatnutzung, die noch nicht gebucht sind */
-export async function euerAusJournal(year: number, q: Db | Tx = db): Promise<EuerJournal> {
-  const e = schema.journalEntries;
+export async function euerAusJournal(year: number, q: Db | Tx = db, ohneManuelle = false, beitraege?: EuerBeitraege): Promise<EuerJournal> {
+  const kuMonate = await Promise.all(Array.from({ length: 12 }, (_, i) => kleinunternehmerForMonth(year, i + 1, q)));
+  const buchungenImJahr = await buchungen(q, imZeitraum(year, ohneManuelle));
   // Vorauszahlung für Dezember bzw. das vierte Quartal vom 1. bis 10. Januar im Vorjahr (euer-jahreswechsel.ts)
-  const jahr = await imEuerJahr(
-    year,
-    await buchungen(q, and(gte(e.date, `${year}-01-01`), lt(e.date, `${year + 1}-01-01`), ne(e.sourceType, "eroeffnung"))),
-    q,
-  );
+  const jahr = await imEuerJahr(year, buchungenImJahr, q);
+  const importiert = await importAnteile(q, jahr);
   const zielVon = await ziele(
     q,
     jahr.filter((b) => b.sourceType === "allocation" || b.sourceType === "ausbuchung" || b.sourceType === "kasse").map((b) => b.sourceId),
   );
+  // Getrennt gebuchte Zahlung eines bar oder privat bezahlten Belegs (#2147): Quelle ist der Beleg selbst
+  for (const b of jahr) if (b.sourceType === "belegzahlung") zielVon.set(b.sourceId, { invoiceId: null, documentId: b.sourceId });
   const loanIds = [...new Set([...zielVon.values()].flatMap((z) => (z.loanId ? [z.loanId] : [])))];
   const anlageDarlehen = new Set(
     loanIds.length === 0
@@ -130,94 +123,54 @@ export async function euerAusJournal(year: number, q: Db | Tx = db): Promise<Eue
 
   // Was die Zahlungen ausgleichen, gesammelt für alle Rechnungen und Belege des Jahres statt je Posten (#542, Schritt 9)
   const rechnungIds = [...new Set([...zielVon.values()].flatMap((z) => (z.invoiceId ? [z.invoiceId] : [])))];
-  const belegIds = [...new Set([...zielVon.values()].flatMap((z) => (!z.invoiceId && z.documentId ? [z.documentId] : [])))];
+  // Verrechnungen des Jahres (#274): Sie wirken wie Zahlungen auf beide Belege, auch wenn in dem Jahr keine Zahlung sie ausgleicht
+  const verrechnet = await verrechnungenImJahr(q, year);
+  const einfacheBelege = [...zielVon.values()].flatMap((z) => (!z.invoiceId && z.documentId ? [z.documentId] : []));
+  const belegIds = [...new Set([...einfacheBelege, ...verrechnet.map((v) => v.dokumentId)])];
   const gebuchtVon = { invoice: await buchungenJe(q, "invoice", rechnungIds), document: await buchungenJe(q, "document", belegIds) };
   const ausgleicheVon = await ausgleichsBuchungenJe(q, rechnungIds);
+  // Verrechnungen des Jahres (#274): Sie nehmen das Entgelt der Gegenrechnung aus dem Steuermix, an ihrer Stelle in der
+  // Reihenfolge der Buchungen — sonst teilt die EÜR eine Zahlung über die volle Rechnung (#877, Befund 3)
+  const verrechnungenVon = await verrechnungenJeRechnung(q, rechnungIds);
   const nebenbuchVon = await belegNebenbuecher(q, belegIds);
   const anlagen = new Set<string>();
-  for (const block of bloecke(belegIds))
+  // Belege der Kategorie Anlage: ausgeglichene und direkt gebuchte (privat oder bar bezahlt)
+  const anlageKandidaten = [...new Set([...belegIds, ...jahr.filter((b) => b.sourceType === "document").map((b) => b.sourceId)])];
+  for (const block of bloecke(anlageKandidaten))
     for (const r of await q
       .select({ id: schema.documents.id })
       .from(schema.documents)
-      .where(and(inArray(schema.documents.id, block), eq(schema.documents.category, "anlage"))))
+      .where(and(inArray(schema.documents.id, block), sql`${belegKategorieSql(schema.documents.id, schema.documents.category)} = 'anlage'`)))
       anlagen.add(r.id);
-
-  const summe = leereEuerAusJournal();
-  let uebernommen = 0;
-  const ursprung = new Map<string, Ursprung>();
-  const ursprungVon = async (typ: "invoice" | "document", id: string, kr: Kontenrahmen): Promise<Ursprung> => {
-    const key = `${typ}|${id}`;
-    const vorhanden = ursprung.get(key);
-    if (vorhanden) return vorhanden;
-    const gebucht = gebuchtVon[typ].get(id) ?? [];
-    const kontenrahmen = gebucht[0]?.kontenrahmen ?? kr;
-    const alle = gebucht.flatMap((b) => b.zeilen);
-    const istUebernommen = gebucht.length === 0 || alle.some((z) => z.account === ACCOUNTS[kontenrahmen].saldenvortrag);
-    // Aus Lexoffice übernommen: verteilt wird auf die Zeilen, die Haben gebucht hätte
-    const ersatz = istUebernommen ? await uebernommeneZeilen(q, typ, id, kontenrahmen) : null;
-    const zeilen = ersatz?.zeilen ?? alle.filter((z) => !offenerPosten(kontenrahmen, z));
-    const gesamt = ersatz ? ersatz.gesamt : alle.filter((z) => offenerPosten(kontenrahmen, z)).reduce((s, z) => s + z.debit - z.credit, 0);
-    const herkunft: EuerHerkunft = typ === "document" && anlagen.has(id) ? "anlage" : "sonst";
-    const u: Ursprung = {
-      uebernommen: istUebernommen,
-      kontenrahmen,
-      zeilen,
-      gesamt,
-      herkunft,
-      ...(typ === "invoice" && gesamt !== 0 ? { anteile: rechnungsAnteile(kontenrahmen, zeilen, gesamt, ausgleicheVon.get(id) ?? []) } : {}),
-      ...(typ === "document" ? { beleg: nebenbuchVon.get(id) } : {}),
-    };
-    ursprung.set(key, u);
-    return u;
+  const lauf: EuerLauf = {
+    year,
+    q,
+    kuMonate,
+    importiert,
+    zielVon,
+    anlageDarlehen,
+    gebuchtVon,
+    ausgleicheVon,
+    verrechnungenVon,
+    nebenbuchVon,
+    anlagen,
+    anlagenverkaeufe: await anlagenverkaeufe(q, rechnungIds),
+    zaehler: { ungeklaerteImporte: 0 },
+    ursprung: new Map(),
   };
-
+  const summe = leereEuerAusJournal();
   const monate = Array.from({ length: 12 }, () => leereEuerAusJournal());
   for (const b of jahr) {
-    const beitrag = await wirkung(b);
+    const beitrag = melden(beitraege, b, zielVon.get(b.sourceId), await wirkung(lauf, b));
     dazu(summe, beitrag);
     dazu(monate[Number(b.date.slice(5, 7)) - 1]!, beitrag);
   }
-  return { summe, uebernommen, monate };
-
-  /** Was eine Buchung in der EÜR bewirkt */
-  async function wirkung(b: Buchung): Promise<EuerAusJournal> {
-    const summe = leereEuerAusJournal();
-    const kr = b.kontenrahmen;
-    const ziel = zielVon.get(b.sourceId);
-    const herkunft: EuerHerkunft =
-      b.sourceType === "pauschale"
-        ? "pauschale"
-        : b.sourceType === "asset"
-          ? "asset"
-          : ziel?.loanId && anlageDarlehen.has(ziel.loanId)
-            ? "darlehenAnlagevermoegen"
-            : "sonst";
-    const ausgeglichen = offen(b);
-    const hatOffenenPosten = b.zeilen.some((z) => offenerPosten(kr, z));
-    // Rechnung bzw. Beleg auf Ziel: wirkt erst mit der Zahlung
-    if (hatOffenenPosten && (b.sourceType === "invoice" || b.sourceType === "document" || b.sourceType === "asset")) return summe;
-    if (ausbuchungOhneZahlung(b)) return summe;
-    // Eigene Zeilen der Buchung (Kursdifferenz, Umbuchung der Umsatzsteuer, die sich aufhebt) nach ihren Konten
-    euerAusZeilen(
-      kr,
-      b.zeilen.filter((z) => !offenerPosten(kr, z)),
-      herkunft,
-      summe,
-    );
-    if (!hatOffenenPosten || ausgeglichen === 0) return summe;
-    const typ = ziel?.invoiceId ? "invoice" : ziel?.documentId ? "document" : null;
-    const zielId = ziel?.invoiceId ?? ziel?.documentId;
-    if (!typ || !zielId) return summe;
-    const u = await ursprungVon(typ, zielId, kr);
-    if (u.uebernommen) uebernommen++;
-    // Storniert: nichts mehr offen, Zahlung und Gegenbuchung heben sich auf
-    if (u.gesamt === 0) return summe;
-    const anteil = u.anteile?.get(b.id);
-    if (anteil) euerAusZeilen(u.kontenrahmen, alsZeilen(u.zeilen, anteil), u.herkunft, summe);
-    // Teilzahlung auf einen Beleg mit Privatanteil oder ohne Vorsteuerabzug: gerundet wie computeEuer
-    else if (u.beleg && -ausgeglichen !== u.gesamt) belegTeilzahlung(year, u.beleg, ausgeglichen, summe);
-    // Beleg: jede Zahlung für sich (paidTaxShares)
-    else euerAusZeilen(u.kontenrahmen, zahlungsAnteil(u.kontenrahmen, u.zeilen, u.gesamt, -ausgeglichen), u.herkunft, summe);
-    return summe;
+  // Verrechnungen (#274) wie eine Zahlung im Monat der Aufrechnung; der Rahmen dient nur einem Beleg ganz ohne Buchung
+  const belegKontenrahmen = verrechnet.length > 0 ? await firmenKontenrahmen(q) : "SKR03";
+  for (const v of verrechnet) {
+    const beitrag = meldenVerrechnung(beitraege, v, belegKontenrahmen, await wirkungVerrechnung(lauf, v, belegKontenrahmen));
+    dazu(summe, beitrag);
+    dazu(monate[Number(v.date.slice(5, 7)) - 1]!, beitrag);
   }
+  return { summe, ungeklaerteImporte: lauf.zaehler.ungeklaerteImporte, monate };
 }

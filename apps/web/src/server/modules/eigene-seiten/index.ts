@@ -6,7 +6,9 @@
  * (Modulgrenzen, scripts/modulgrenzen/regel.ts).
  */
 export {
+  checkCustomPageEmbedding,
   createCustomPage,
+  insertCustomPage,
   CustomPageError,
   customPageInputSchema,
   deleteCustomPage,

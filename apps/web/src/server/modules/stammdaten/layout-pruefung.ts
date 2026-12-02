@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { BEISPIEL_PNG, fehlendeAngaben, layoutBeispiele, type Letterhead, type RenderClient, ungenutztePflichtfelder } from "@haben/einvoice";
+import { BEISPIEL_PNG, fehlendeAngaben, layoutBeispiele, type Letterhead, type RenderClient, type RenderFont, ungenutztePflichtfelder } from "@haben/dokumente";
 import { UserError } from "../../errors.ts";
 import { customLayoutJob, layoutRenderer } from "./layout-renderer.ts";
 
@@ -15,6 +15,47 @@ const run = promisify(execFile);
  */
 
 export class LayoutError extends UserError {}
+
+/**
+ * Das Layout lädt Pakete, die nicht im Cache des Render-Prozesses liegen (pakete, aus der Adresse des Downloads). Typst
+ * entscheidet das selbst beim Setzen, anders als packagesIn, das jede Nennung im Quelltext zählt, auch in Kommentaren (#488)
+ */
+export class LayoutPaketFehltError extends LayoutError {
+  readonly pakete: { name: string; version: string }[];
+
+  constructor(message: string, pakete: { name: string; version: string }[]) {
+    super(message);
+    this.pakete = pakete;
+  }
+}
+
+/**
+ * So meldet Typst ein Paket, das es ohne Netz nicht laden kann (siehe typstMeldung). Nur am Anfang einer Meldung von Typst:
+ * panic und assert stellen ihren eigenen Text dahinter („panicked with: …“), den das Layout frei wählt
+ */
+const PAKET_FEHLT = /^failed to download package/i;
+
+/** Typst nennt das Paket nur in der Adresse des Downloads: …packages.typst.org/preview/cetz-0.3.4.tar.gz */
+const PAKET_ADRESSE = /packages\.typst\.org\/([a-z0-9_-]+)\/([a-z0-9_-]+)-(\d+\.\d+\.\d+)\.tar\.gz/i;
+
+/**
+ * Pakete, die Typst nicht laden konnte; leer, wenn keine Meldung so lautet oder eine davon kein Paket nennt. Andere
+ * Meldungen daneben zählen nicht: In #context können sie Folgen des fehlenden Pakets sein (query, state)
+ */
+function fehlendePakete(error: unknown): { name: string; version: string }[] {
+  let meldungen: unknown;
+  try {
+    meldungen = JSON.parse(error instanceof Error ? error.message : String(error));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(meldungen)) return [];
+  const adressen = meldungen.flatMap((m: { message?: unknown } | null) =>
+    typeof m?.message === "string" && PAKET_FEHLT.test(m.message) ? [PAKET_ADRESSE.exec(m.message)] : [],
+  );
+  if (adressen.some((adresse) => !adresse)) return [];
+  return adressen.map((adresse) => ({ name: `@${adresse![1]}/${adresse![2]}`, version: adresse![3]! }));
+}
 
 export const MAX_LAYOUT_BYTES = 256 * 1024;
 
@@ -33,8 +74,7 @@ export function packagesIn(source: string): { name: string; version: string }[] 
 export function typstMeldung(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   if (text.includes("Zeitlimit")) return text;
-  // Typst nennt das Paket nur in der Adresse des Downloads: …/preview/cetz-0.3.4.tar.gz
-  const paket = /failed to download package[^"]*?packages\.typst\.org\/([a-z0-9_-]+)\/([a-z0-9_-]+)-(\d+\.\d+\.\d+)\.tar\.gz/i.exec(text);
+  const paket = new RegExp(`failed to download package[^"]*?${PAKET_ADRESSE.source}`, "i").exec(text);
   if (paket) return `Das Paket @${paket[1]}/${paket[2]}:${paket[3]} ist nicht freigegeben oder fehlt im Cache.`;
   try {
     const [first] = JSON.parse(text) as { message: string; range?: { start?: { line?: number } } }[];
@@ -68,8 +108,25 @@ async function pdfSeiten(pdf: Uint8Array): Promise<string[]> {
 
 const probeLetterhead: Letterhead = { logo: { data: BEISPIEL_PNG, format: "png" }, background: { data: BEISPIEL_PNG, format: "png" } };
 
-/** Setzt das Layout mit allen Beispielen seiner Art; wirft LayoutError mit allem, was fehlt oder scheitert */
-export async function checkLayout(layout: { id: string; source: string; art: "beleg" | "mahnung" }, renderer: RenderClient = layoutRenderer): Promise<void> {
+/**
+ * Schriftfamilien, die das Layout nennt, die Haben aber nicht hat (#1376), aus den Warnungen von Typst beim ersten Beispiel
+ * seiner Art. Das erfasst nur Code, den dieses Beispiel ausführt; eine Schrift nur für Gutschriften fällt erst dort auf.
+ */
+export async function fehlendeSchriften(
+  layout: { id: string; source: string; art: "beleg" | "mahnung" },
+  renderer: RenderClient,
+  fonts: RenderFont[],
+): Promise<string[]> {
+  const [beispiel] = layoutBeispiele().filter((b) => b.art === layout.art);
+  return (await renderer.render(await customLayoutJob(layout, beispiel!.data, probeLetterhead, fonts))).missingFonts;
+}
+
+/** Setzt das Layout mit allen Beispielen seiner Art; wirft LayoutError mit allem, was fehlt oder scheitert, und nennt fehlende Schriften */
+export async function checkLayout(
+  layout: { id: string; source: string; art: "beleg" | "mahnung" },
+  fonts: RenderFont[],
+  renderer: RenderClient = layoutRenderer,
+): Promise<string[]> {
   // Vor dem Setzen: Ein Pflichtfeld, das der Quelltext nicht nennt, kann auf keinem Blatt stehen
   const ungenutzt = ungenutztePflichtfelder(layout.source, layout.art);
   if (ungenutzt.length > 0) {
@@ -79,8 +136,11 @@ export async function checkLayout(layout: { id: string; source: string; art: "be
   for (const beispiel of layoutBeispiele().filter((b) => b.art === layout.art)) {
     let pdf: Uint8Array;
     try {
-      pdf = await renderer.renderPdf(await customLayoutJob(layout, beispiel.data, probeLetterhead), "2026-10-02");
+      pdf = await renderer.renderPdf(await customLayoutJob(layout, beispiel.data, probeLetterhead, fonts), "2026-10-02");
     } catch (error) {
+      // Ohne das Paket scheitert jedes Beispiel gleich; der Aufrufer muss es unterscheiden können (insertImportedLayout)
+      const fehlend = fehlendePakete(error);
+      if (fehlend.length > 0) throw new LayoutPaketFehltError(`Das Layout lässt sich so nicht verwenden. ${beispiel.name}: ${typstMeldung(error)}`, fehlend);
       probleme.push(`${beispiel.name}: ${typstMeldung(error)}`);
       // Was schon am Setzen scheitert, scheitert meist an allen Beispielen gleich
       if (probleme.length >= 3) break;
@@ -90,4 +150,5 @@ export async function checkLayout(layout: { id: string; source: string; art: "be
     if (fehlt.length > 0) probleme.push(`${beispiel.name}: Es fehlt ${fehlt.slice(0, 5).join(", ")}${fehlt.length > 5 ? " und mehr" : ""}`);
   }
   if (probleme.length > 0) throw new LayoutError(`Das Layout lässt sich so nicht verwenden. ${probleme.join(" · ")}`);
+  return fehlendeSchriften(layout, renderer, fonts);
 }

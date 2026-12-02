@@ -10,11 +10,16 @@ export interface ArticleOption {
   description: string;
   /** Text unter der Bezeichnung, mehrzeilig */
   detail: string;
+  /** Texte für Belege auf Englisch (#2150); leer = die deutschen */
+  descriptionEn: string;
+  detailEn: string;
   unit: string;
   unitPrice: number;
   taxRate: number;
   /** Preis inklusive Umsatzsteuer */
   priceIncludesTax: boolean;
+  /** Vorgabe für die Position (§ 35a EStG, #712) */
+  arbeitskosten: boolean;
 }
 
 const articleFields = (a: ArticleOption) => [a.description, a.number];
@@ -31,6 +36,7 @@ export function ArticleCombobox({
   value,
   articles,
   invalid,
+  describedBy,
   onInput,
   onPick,
   onCreate,
@@ -41,6 +47,8 @@ export function ArticleCombobox({
   value: string;
   articles: ArticleOption[];
   invalid: boolean;
+  /** Fehler der Position unter ihr (useSubmitCheck) */
+  describedBy?: string | undefined;
   onInput: (text: string) => void;
   onPick: (article: ArticleOption) => void;
   onCreate: (description: string) => void;
@@ -56,13 +64,18 @@ export function ArticleCombobox({
       placeholder={placeholder}
       value={value}
       aria-invalid={invalid}
+      aria-describedby={describedBy}
       onInput={onInput}
       onBlur={onBlur}
       search={() => searchOptions(articles, value, articleFields)}
       describe={describeArticle}
       onPick={onPick}
       // Wer keinen Katalog führt, bekommt beim Tippen keine Liste
-      create={articles.length > 0 ? { label: name ? `„${name}“ als neuen Artikel anlegen` : "Neuen Artikel anlegen", run: () => onCreate(name) } : null}
+      actions={
+        articles.length > 0
+          ? [{ key: "create", icon: "plus", label: name ? `„${name}“ als neuen Artikel anlegen` : "Neuen Artikel anlegen", run: () => onCreate(name) }]
+          : []
+      }
     />
   );
 }

@@ -83,11 +83,11 @@ export function OpenItems({ items, cutoff, cutoffError, imported }: { items: Ite
                   <td>
                     {item.contactName}
                     <div className="small muted">
-                      {item.direction === "einnahme" ? "Forderung" : "Verbindlichkeit"}
+                      {item.claim === "receivable" ? "Forderung" : "Verbindlichkeit"}
                       {item.dueDate ? `, fällig ${formatDate(item.dueDate)}` : ""}
                     </div>
                   </td>
-                  <td className="num mono">
+                  <td className="num">
                     {item.openKnown ? formatEuro(item.open) : "Unklar"}
                     {item.paidAfter > 0 && <div className="small muted">danach bezahlt {formatEuro(item.paidAfter)}</div>}
                   </td>

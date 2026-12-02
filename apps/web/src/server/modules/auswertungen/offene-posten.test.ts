@@ -1,6 +1,7 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "./test-umsatz-stand.ts";
 
 function dkbCsv(rows: string[][]) {
   const header = `"Girokonto";"DE12 1203 0000 1234 5678 90"\n""\n`;
@@ -28,11 +29,11 @@ const row = (date: string, purpose: string, amount: string) => [
  */
 describe.skipIf(!testDatabaseUrl)("offener Betrag überall gleich (Postgres)", () => {
   let sql: postgres.Sql;
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
-  let bank: typeof import("../bank/bank.ts");
+  let bank: typeof import("../bank/index.ts");
   let reports: typeof import("./reports.ts");
-  let guard: typeof import("../stammdaten/settings-guard.ts");
+  let guard: typeof import("../auswertungen/settings-guard.ts");
   let dunning: typeof import("../rechnungen/dunning.ts");
   const actor = "test-user";
   const today = "2026-06-30";
@@ -40,11 +41,11 @@ describe.skipIf(!testDatabaseUrl)("offener Betrag überall gleich (Postgres)", (
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    invoices = await import("../rechnungen/invoices.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
-    bank = await import("../bank/bank.ts");
+    bank = await import("../bank/index.ts");
     reports = await import("./reports.ts");
-    guard = await import("../stammdaten/settings-guard.ts");
+    guard = await import("../auswertungen/settings-guard.ts");
     dunning = await import("../rechnungen/dunning.ts");
   }, 30_000);
 
@@ -86,7 +87,7 @@ describe.skipIf(!testDatabaseUrl)("offener Betrag überall gleich (Postgres)", (
       note: "",
       lines: [{ description: "Beratung", quantity: 1000, unit: "Std." as const, unitPrice: net, taxRate: 1900 as const }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
   async function pay(invoiceId: string, amount: number, date: string) {
@@ -110,9 +111,11 @@ describe.skipIf(!testDatabaseUrl)("offener Betrag überall gleich (Postgres)", (
     // Unbezahlt storniert: nichts offen, auch nicht -0
     const storniert = await invoice(30_00);
     const stornoLeer = await invoices.cancelInvoice(actor, storniert.id, "2026-06-11");
-    // Korrektur: Gutschrift offen
+    // Korrektur: Gutschrift offen. 1 Cent vorab, weil seit #2037 eine Korrektur über den vollen, unbezahlten Betrag ein
+    // Storno ist; mit dem Cent bleibt die Rechnung 95,19 offen, die Gutschrift über 95,20 tilgt sie und nichts ist zu mahnen.
     const korrigiert = await invoice(80_00);
-    const korrektur = await invoices.finalizeInvoice(actor, (await invoices.createCorrection(actor, korrigiert.id, "2026-06-12")).id);
+    await pay(korrigiert.id, 1, "10.06.26");
+    const korrektur = await invoices.finalizeInvoice(actor, (await invoices.createCorrection(actor, korrigiert.id, "2026-06-12")).id, kleinunternehmerStand);
 
     // 1. Rechnungsliste
     const list = await invoices.listInvoices(today);
@@ -125,7 +128,7 @@ describe.skipIf(!testDatabaseUrl)("offener Betrag überall gleich (Postgres)", (
       [stornoErstatten.number!]: -11_90,
       [storniert.number!]: 0,
       [stornoLeer.number!]: 0,
-      [korrigiert.number!]: 95_20,
+      [korrigiert.number!]: 95_19,
       [korrektur.number!]: -95_20,
     });
     expect(Object.is(list.find((i) => i.id === stornoLeer.id)!.open, -0)).toBe(false);

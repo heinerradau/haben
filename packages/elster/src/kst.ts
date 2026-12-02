@@ -1,4 +1,4 @@
-import type { Cents } from "@haben/core";
+import { iabGewinnkorrektur, type Cents, type IabGewinnbetraege } from "@haben/core";
 import { germanDate } from "./bankverbindung.ts";
 import { checkEnvelope, envelope, render, vorsatz, type Envelope, type XmlNode } from "./erklaerung.ts";
 import { kst1fNode, type Kst1fInput } from "./kst1f.ts";
@@ -51,6 +51,7 @@ export interface KstXmlInput extends Omit<Envelope, "datenArt">, Omit<Kst1fInput
   gruendung?: string;
   anteilseigner: readonly KstAnteilseigner[];
   jahresergebnis: Cents;
+  iab?: IabGewinnbetraege;
   /** Nicht abziehbare Aufwendungen je Zeile der Anlage GK */
   hinzurechnungen: { kst: Cents; soli: Cents; kapest: Cents; gewst: Cents; sonstige: Cents };
   /** Verbleibender Verlustvortrag zum Schluss des Vorjahres */
@@ -73,9 +74,18 @@ export interface KstBerechnung {
 
 const euro = (cents: Cents) => Math.trunc(cents / 100);
 
-export function kstBerechnung(input: Pick<KstXmlInput, "year" | "jahresergebnis" | "hinzurechnungen" | "verlustvortrag" | "verlustruecktrag">): KstBerechnung {
+export function kstBerechnung(
+  input: Pick<KstXmlInput, "year" | "jahresergebnis" | "hinzurechnungen" | "verlustvortrag" | "verlustruecktrag" | "iab">,
+): KstBerechnung {
   const h = input.hinzurechnungen;
-  const einkuenfte = euro(input.jahresergebnis) + euro(h.kst) + euro(h.soli) + euro(h.kapest) + euro(h.gewst) + euro(h.sonstige);
+  const iab = input.iab;
+  const korrektur = iabGewinnkorrektur({
+    iabAbzug: euro(iab?.iabAbzug ?? 0),
+    iabHinzurechnungVorjahr: euro(iab?.iabHinzurechnungVorjahr ?? 0),
+    iabHinzurechnungVorZweiJahren: euro(iab?.iabHinzurechnungVorZweiJahren ?? 0),
+    iabHinzurechnungVorDreiJahren: euro(iab?.iabHinzurechnungVorDreiJahren ?? 0),
+  });
+  const einkuenfte = korrektur + euro(input.jahresergebnis) + euro(h.kst) + euro(h.soli) + euro(h.kapest) + euro(h.gewst) + euro(h.sonstige);
   const anfang = euro(input.verlustvortrag);
   const laufend = Math.max(0, -einkuenfte);
   const ruecktrag = Math.min(euro(input.verlustruecktrag), laufend, SOCKEL);
@@ -167,23 +177,8 @@ function positiv(einkuenfte: number, vortrag: number, abzug: KstBerechnung["verl
   ];
 }
 
-export function buildKstXml(input: KstXmlInput): string {
-  const envelopeInput: Envelope = { ...input, datenArt: "KSt" };
-  checkEnvelope(envelopeInput);
-  if (!(KST_JAHRE as readonly number[]).includes(input.year)) {
-    throw new ElsterEingabeError(`Die Körperschaftsteuererklärung sendet Haben für ${KST_JAHRE.join(", ")}, nicht für ${input.year}.`);
-  }
-  if (input.anteilseigner.length === 0) throw new ElsterEingabeError("Die Anteilseigner fehlen.");
-  if (!input.sitz.trim()) throw new ElsterEingabeError("Der Ort des Sitzes fehlt.");
-  const y = input.year;
-  if (input.gruendung && !input.gruendung.startsWith(`${y}-`)) throw new ElsterEingabeError(`Das Gründungsdatum liegt nicht in ${y}.`);
-  // Im Gründungsjahr beginnt das erste Wirtschaftsjahr mit der Gründung
-  const von = germanDate(input.gruendung ?? `${y}-01-01`);
-  const bis = germanDate(`${y}-12-31`);
-  const b = kstBerechnung(input);
-  const h = input.hinzurechnungen;
-  const ort = input.sitz.trim().slice(0, 24);
-
+/** Hauptvordruck KSt 1 mit Steuerpflicht und Wirtschaftsjahr */
+function hauptvordruckKst1(input: KstXmlInput, von: string, bis: string, ort: string): XmlNode {
   const kst1: XmlNode = [
     "KSt1",
     [
@@ -211,7 +206,11 @@ export function buildKstXml(input: KstXmlInput): string {
       anteilseigner(input),
     ],
   ];
+  return kst1;
+}
 
+/** Gewinnermittlung (Anlage GK) */
+function gewinnermittlungGk(input: KstXmlInput, von: string, bis: string, b: KstBerechnung, h: KstXmlInput["hinzurechnungen"]): XmlNode {
   const gk: XmlNode = [
     "GK",
     [
@@ -227,6 +226,16 @@ export function buildKstXml(input: KstXmlInput): string {
       [
         "ABil",
         [
+          // ERiC 45.1.5.0, E30-2025.xsd: GK/ABil/SiebenG vor Weiteres2.
+          [
+            "SiebenG",
+            [
+              ["E8002602", n(euro(input.iab?.iabAbzug ?? 0))],
+              ["E8002603", n(euro(input.iab?.iabHinzurechnungVorDreiJahren ?? 0))],
+              ["E8002604", n(euro(input.iab?.iabHinzurechnungVorZweiJahren ?? 0))],
+              ["E8002605", n(euro(input.iab?.iabHinzurechnungVorjahr ?? 0))],
+            ],
+          ],
           [
             "Weiteres2",
             [
@@ -242,7 +251,11 @@ export function buildKstXml(input: KstXmlInput): string {
       ["Einkunfte", [["E8109901", String(b.einkuenfte)]]],
     ],
   ];
+  return gk;
+}
 
+/** Summe der Einkünfte, zu versteuerndes Einkommen und Steuerberechnung */
+function einkommenZve(b: KstBerechnung): XmlNode {
   const abzug = b.verlustabzug.sockel + b.verlustabzug.quote;
   const zve: XmlNode = [
     "ZVE",
@@ -278,7 +291,11 @@ export function buildKstXml(input: KstXmlInput): string {
       ],
     ],
   ];
+  return zve;
+}
 
+/** Verluste (Anlage Verluste); null ohne Verlust */
+function verlusteAnlage(b: KstBerechnung): XmlNode | null {
   const v = b.verlust;
   const verluste: XmlNode | null = v && [
     "Verluste",
@@ -297,7 +314,11 @@ export function buildKstXml(input: KstXmlInput): string {
       ["Ende", [["E8009201", String(v.ende)]]],
     ],
   ];
+  return verluste;
+}
 
+/** Anteilseigner (Anlage WA) */
+function anteilseignerWa(input: KstXmlInput): XmlNode {
   const wa: XmlNode = [
     "WA",
     [
@@ -322,7 +343,31 @@ export function buildKstXml(input: KstXmlInput): string {
       ],
     ],
   ];
+  return wa;
+}
 
+export function buildKstXml(input: KstXmlInput): string {
+  const envelopeInput: Envelope = { ...input, datenArt: "KSt" };
+  checkEnvelope(envelopeInput);
+  if (!(KST_JAHRE as readonly number[]).includes(input.year)) {
+    throw new ElsterEingabeError(`Die Körperschaftsteuererklärung sendet Haben für ${KST_JAHRE.join(", ")}, nicht für ${input.year}.`);
+  }
+  if (input.anteilseigner.length === 0) throw new ElsterEingabeError("Die Anteilseigner fehlen.");
+  if (!input.sitz.trim()) throw new ElsterEingabeError("Der Ort des Sitzes fehlt.");
+  const y = input.year;
+  if (input.gruendung && !input.gruendung.startsWith(`${y}-`)) throw new ElsterEingabeError(`Das Gründungsdatum liegt nicht in ${y}.`);
+  // Im Gründungsjahr beginnt das erste Wirtschaftsjahr mit der Gründung
+  const von = germanDate(input.gruendung ?? `${y}-01-01`);
+  const bis = germanDate(`${y}-12-31`);
+  const b = kstBerechnung(input);
+  const h = input.hinzurechnungen;
+  const ort = input.sitz.trim().slice(0, 24);
+
+  const kst1 = hauptvordruckKst1(input, von, bis, ort);
+  const gk = gewinnermittlungGk(input, von, bis, b, h);
+  const zve = einkommenZve(b);
+  const verluste = verlusteAnlage(b);
+  const wa = anteilseignerWa(input);
   const kst1f = kst1fNode(input);
 
   const e30 = [

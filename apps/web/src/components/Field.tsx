@@ -15,8 +15,9 @@ export interface FieldControlProps {
  * Feldname (`.field-label`).
  *
  * children bekommt die Eigenschaften und gibt sie ans Feld weiter, so geht es für `input`, `select` und eigene Komponenten
- * gleich. describedBy nennt Hinweise, die außerhalb stehen, etwa einen gemeinsamen für zwei Felder. announceError liest
- * einen Fehler sofort vor, wenn er erst nach einer Aktion erscheint; beim Tippen wäre das zu viel. className und style
+ * gleich; das `<label>` hat die id `<id>-label`, damit eine aufgeklappte Liste (`Select`) denselben Namen trägt. describedBy nennt Hinweise, die außerhalb stehen, etwa einen gemeinsamen für zwei Felder. announceError liest
+ * einen Fehler sofort vor, wenn er erst nach einer Aktion erscheint und der Fokus bleibt, etwa eine Antwort des Servers;
+ * beim Tippen wäre das zu viel. Fehler aus useSubmitCheck brauchen es nicht: Der Fokus geht ins Feld und liest sie mit. className und style
  * gehören an die Hülle, etwa für `gridColumn`. hideLabel nimmt den Feldnamen aus dem Bild, er bleibt für Screenreader und
  * Sprachsteuerung (Suchfelder ohne sichtbare Beschriftung).
  */
@@ -47,18 +48,18 @@ export function Field({
   const description = [describedBy, hintId, errorId].filter(Boolean).join(" ");
   return (
     <div className={className ? `field ${className}` : "field"} style={style}>
-      <label className={hideLabel ? "field-label visually-hidden" : "field-label"} htmlFor={id}>
+      <label id={`${id}-label`} className={hideLabel ? "field-label visually-hidden" : "field-label"} htmlFor={id}>
         {label}
       </label>
       {children({ id, "aria-describedby": description || undefined, "aria-invalid": error ? true : undefined })}
-      {hintId && (
-        <span id={hintId} className="field-hint">
-          {hint}
-        </span>
-      )}
       {errorId && (
         <span id={errorId} className="field-error" role={announceError ? "alert" : undefined}>
           {error}
+        </span>
+      )}
+      {hintId && (
+        <span id={hintId} className="field-hint">
+          {hint}
         </span>
       )}
     </div>

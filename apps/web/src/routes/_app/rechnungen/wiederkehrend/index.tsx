@@ -1,4 +1,4 @@
-import { computeInvoiceTotals, formatEuro, RECURRING_INTERVALS, type RecurringInterval } from "@haben/core";
+import { computeInvoiceTotals, formatEuro, recurrenceLabel } from "@haben/core";
 import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
 import { InvoiceTabs } from "../../../../components/InvoiceTabs.tsx";
 import { useServerFn } from "@tanstack/react-start";
@@ -6,6 +6,7 @@ import { formatDate } from "../../../../lib/format.ts";
 import { NoticeBanner } from "../../../../components/NoticeBanner.tsx";
 import { useAction } from "../../../../lib/use-action.ts";
 import { getRecurringList, runRecurringNow } from "../../../../server/functions/recurring.ts";
+import { RecurringInvoiceStatus } from "../../../../components/RecurringStatus.tsx";
 
 export const Route = createFileRoute("/_app/rechnungen/wiederkehrend/")({
   loader: () => getRecurringList(),
@@ -32,8 +33,10 @@ function RecurringPage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Verkauf</div>
-          <h1>Rechnungen</h1>
+          <div className="eyebrow">
+            <Link to="/rechnungen">Rechnungen</Link> › Wiederkehrend
+          </div>
+          <h1>Wiederkehrende Rechnungen</h1>
         </div>
         <div className="actions">
           {due > 0 && (
@@ -50,10 +53,14 @@ function RecurringPage() {
       <NoticeBanner notice={notice} />
       <section className="card" aria-label="Vorlagen">
         {items.length === 0 ? (
-          <p className="muted" style={{ margin: 0 }}>
-            Noch keine Vorlage. Für Monatspauschalen, Wartungsverträge oder Hosting legt Haben die Rechnung zu jedem Termin automatisch an, als Entwurf oder
-            gleich festgeschrieben.
-          </p>
+          <>
+            <p className="muted" style={{ margin: 0 }}>
+              Hier stehen die Vorlagen, aus denen Haben zu jedem Termin eine Rechnung anlegt, etwa für Monatspauschalen, Wartungsverträge oder Hosting.
+            </p>
+            <Link to="/rechnungen/wiederkehrend/neu" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
+              Neue Vorlage
+            </Link>
+          </>
         ) : (
           <div className="table">
             <div className="table-row head recurring-cols">
@@ -66,14 +73,13 @@ function RecurringPage() {
             {items.map(({ recurring, contactName }) => (
               <Link key={recurring.id} to="/rechnungen/wiederkehrend/$id" params={{ id: recurring.id }} className="table-row recurring-cols">
                 <div>
-                  {recurring.name} {!recurring.active && <span className="pill">inaktiv</span>}
-                  {recurring.lastError && <span className="pill pill-warn">Fehler</span>}
+                  {recurring.name} <RecurringInvoiceStatus active={recurring.active} lastError={recurring.lastError} />
                   <div className="small muted">
                     {recurring.mode === "festschreiben" ? (recurring.sendByMail ? "wird festgeschrieben und gemailt" : "wird festgeschrieben") : "als Entwurf"}
                   </div>
                 </div>
                 <div>{contactName}</div>
-                <div className="small">{RECURRING_INTERVALS[recurring.intervalMonths as RecurringInterval]}</div>
+                <div className="small">{recurrenceLabel(recurring.recurrence)}</div>
                 <div className="small">{recurring.active ? formatDate(recurring.nextDate) : "–"}</div>
                 <div className="num">
                   {formatEuro(

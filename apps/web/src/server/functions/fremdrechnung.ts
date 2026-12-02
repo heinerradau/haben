@@ -1,0 +1,110 @@
+import { createServerFn } from "@tanstack/react-start";
+import { UserError } from "../errors.ts";
+import { authMiddleware } from "../middleware.ts";
+import { listContactChoices, loadCompany } from "../modules/stammdaten/index.ts";
+import { assertOutgoingOpen, markOutgoingAdopted } from "../modules/belege/index.ts";
+import { kleinunternehmerStand } from "../modules/auswertungen/index.ts";
+import {
+  adoptForeignCancellationFile,
+  adoptForeignInvoiceFile,
+  type ForeignCancellationInput,
+  foreignInvoiceProposal,
+  type ForeignInvoiceInput,
+  UmsatzgrenzeError,
+} from "../modules/rechnungen/index.ts";
+
+/** Wie bei Belegen: höchstens 20 MB, ein Original je Rechnung */
+const MAX_SIZE = 20 * 1024 * 1024;
+
+function fileOf(data: unknown): File {
+  if (!(data instanceof FormData)) throw new UserError("FormData erwartet");
+  const file = data.get("file");
+  if (!(file instanceof File)) throw new UserError("Keine Datei ausgewählt.");
+  if (file.size > MAX_SIZE) throw new UserError(`${file.name}: größer als 20 MB.`);
+  return file;
+}
+
+/** Vorschlag aus der Datei (E-Rechnung, falls eingebettet) und die Kunden zur Auswahl; gespeichert wird nichts */
+export const readForeignInvoice = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => fileOf(data))
+  .handler(async ({ data }) => {
+    const bytes = new Uint8Array(await data.arrayBuffer());
+    return {
+      proposal: await foreignInvoiceProposal({ bytes, filename: data.name, mimeType: data.type }),
+      customers: await listContactChoices("kunde"),
+      /** Bestimmt, welche Steuerbehandlungen das Formular anbietet */
+      kleinunternehmer: (await loadCompany()).kleinunternehmer,
+    };
+  });
+
+/** Datei als Original und die Angaben als JSON im Feld `feld` */
+function fileWithJson(data: unknown, feld: string): { file: File; parsed: unknown } {
+  const file = fileOf(data);
+  const raw = (data as FormData).get(feld);
+  if (typeof raw !== "string") throw new UserError("Angaben zur Rechnung fehlen.");
+  try {
+    return { file, parsed: JSON.parse(raw) };
+  } catch {
+    throw new UserError("Angaben zur Rechnung sind kein gültiges JSON.");
+  }
+}
+
+/** Kommt die Datei aus dem Postfach, steht im Feld `postfach` der Eintrag, der danach als übernommen gilt */
+function postfachOf(data: unknown): string | null {
+  const postfach = (data as FormData).get("postfach");
+  return typeof postfach === "string" && postfach ? postfach : null;
+}
+
+/** Der Eintrag im Postfach wird in derselben Transaktion erledigt, die bucht */
+function erledigen(actor: string, postfach: string | null) {
+  if (!postfach) return undefined;
+  return (tx: Parameters<typeof markOutgoingAdopted>[3], id: string) => markOutgoingAdopted(actor, postfach, id, tx);
+}
+
+/** Legt die geprüfte Rechnung an: Datei als Original, Angaben als JSON im Feld `rechnung` */
+export const adoptForeignInvoiceFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ ...fileWithJson(data, "rechnung"), postfach: postfachOf(data) }))
+  .handler(async ({ data, context }) => {
+    const bytes = new Uint8Array(await data.file.arrayBuffer());
+    if (data.postfach) await assertOutgoingOpen(data.postfach);
+    try {
+      const { id } = await adoptForeignInvoiceFile(
+        context.user.id,
+        data.parsed as ForeignInvoiceInput,
+        {
+          bytes,
+          filename: data.file.name,
+          mimeType: data.file.type,
+        },
+        kleinunternehmerStand,
+        erledigen(context.user.id, data.postfach),
+      );
+      return { status: "final" as const, id };
+    } catch (error) {
+      if (!(error instanceof UmsatzgrenzeError)) throw error;
+      return {
+        status: "umsatzgrenze" as const,
+        umsatz: error.umsatz,
+        rechnung: error.rechnung,
+        grenze: error.grenze,
+        vorjahresumsatz: error.vorjahresumsatz,
+      };
+    }
+  });
+
+/** Übernimmt das Storno einer Fremdsystem-Rechnung (#1900): Datei als Original, Rechnung, Nummer und Datum als JSON im Feld `storno` */
+export const adoptForeignCancellationFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((data: unknown) => ({ ...fileWithJson(data, "storno"), postfach: postfachOf(data) }))
+  .handler(async ({ data, context }) => {
+    const bytes = new Uint8Array(await data.file.arrayBuffer());
+    if (data.postfach) await assertOutgoingOpen(data.postfach);
+    return adoptForeignCancellationFile(
+      context.user.id,
+      data.parsed as ForeignCancellationInput,
+      { bytes, filename: data.file.name, mimeType: data.file.type },
+      erledigen(context.user.id, data.postfach),
+    );
+  });

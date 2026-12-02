@@ -26,13 +26,13 @@ const ETSY = [
 const datei = (text: string, filename: string) => ({ bytes: new TextEncoder().encode(text), filename });
 
 describe.skipIf(!testDatabaseUrl)("Import: Export passt zum Zahlungsdienstleister des Kontos (Postgres)", () => {
-  let bank: typeof import("./bank.ts");
+  let bank: typeof import("./index.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    bank = await import("./bank.ts");
+    bank = await import("./index.ts");
   }, 30_000);
 
   afterAll(async () => {

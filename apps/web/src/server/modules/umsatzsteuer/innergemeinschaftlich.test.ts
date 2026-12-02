@@ -1,6 +1,7 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 /*
  * Innergemeinschaftlicher Erwerb (§ 1a UStG) am Eingangsbeleg, innergemeinschaftliche Lieferung (§ 4 Nr. 1 Buchst. b, § 6a
@@ -55,9 +56,9 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
   let cancellation: typeof import("../belege/cancellation.ts");
   let figures: typeof import("./vat-figures.ts");
   let zm: typeof import("./zm.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
-  let bank: typeof import("../bank/bank.ts");
+  let bank: typeof import("../bank/index.ts");
   let reports: typeof import("../auswertungen/reports.ts");
   let abgleich: typeof import("../auswertungen/abgleich.ts");
   let datev: typeof import("../auswertungen/datev-export.ts");
@@ -71,9 +72,9 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
     cancellation = await import("../belege/cancellation.ts");
     figures = await import("./vat-figures.ts");
     zm = await import("./zm.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
-    bank = await import("../bank/bank.ts");
+    bank = await import("../bank/index.ts");
     reports = await import("../auswertungen/reports.ts");
     abgleich = await import("../auswertungen/abgleich.ts");
     datev = await import("../auswertungen/datev-export.ts");
@@ -149,7 +150,7 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
       taxTreatment: options.treatment,
       lines: [{ description: "Hardware", quantity: 1000, unit: "Stk." as const, unitPrice: options.net, taxRate: 0 }],
     });
-    return invoices.finalizeInvoice(actor, draft.id);
+    return invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
   }
 
   async function lines(sourceId: string) {
@@ -241,9 +242,9 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
         // § 18b UStG: die innergemeinschaftliche Lieferung im Monat der Rechnung, auch bei Ist
         expect(sep.kz41).toBe(300_000);
         expect(oct.kz41).toBe(0);
-        // Ausfuhr wie die übrigen steuerfreien Umsätze: bei Ist mit der Zahlung, bei Soll mit der Rechnung
-        expect(sep.kz43).toBe(versteuerung === "soll" ? 120_000 : 0);
-        expect(oct.kz43).toBe(versteuerung === "ist" ? 120_000 : 0);
+        // Ausfuhr bei Ist und Soll im Monat der Leistung, hier der Rechnung, nicht der Zahlung (#1312)
+        expect(sep.kz43).toBe(120_000);
+        expect(oct.kz43).toBe(0);
         expect(sep.kz81 + sep.kz86 + sep.kz21 + sep.kz45 + sep.kz48 + oct.kz81 + oct.kz45 + oct.kz48).toBe(0);
 
         const q3 = await zm.zmOverview({ year: 2026, month: 43 });
@@ -294,6 +295,9 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
     await expect(documents.bookDocument(actor, ohne)).rejects.toThrow("USt-IdNr. des Lieferanten");
     const deutsch = await erwerb({ supplierUstId: "DE987654321", book: false });
     await expect(documents.bookDocument(actor, deutsch)).rejects.toThrow("deutscher USt-IdNr.");
+    // Aufbau je Mitgliedstaat (#1413): ATU und acht Ziffern
+    const kurz = await erwerb({ supplierUstId: "ATU1234", book: false });
+    await expect(documents.bookDocument(actor, kurz)).rejects.toThrow("Lieferant ATU1234: eine USt-IdNr. aus Österreich hat nach AT ein U und acht Ziffern");
 
     await reset("SKR03", "ist", true);
     const ku = await erwerb({ book: false });
@@ -320,6 +324,78 @@ describe.skipIf(!testDatabaseUrl)("Innergemeinschaftlicher Erwerb, Lieferung und
     expect(sep).toMatchObject({ kz66: 9_500, kz89: 0, kz61: 0 });
     expect((await lines(id)).map((l) => l.account)).toEqual(["1576", "1600", "3200"]);
   }, 60_000);
+
+  // Festgeschriebene Rechnungen lassen sich nicht mehr ändern; eine Sperre ließe die Meldung des Quartals nicht mehr zu (#1413)
+  it("Vorprüfung: eine USt-IdNr. im falschen Aufbau ist eine Warnung, keine Sperre", () => {
+    const issues = zm.zmIssues({
+      company: { ustId: "DE136695976", name: "Testfirma", strasse: "Musterstraße 1", plz: "93047", ort: "Regensburg" },
+      quellen: [
+        { invoiceId: "r1", number: "RE-1", customer: "Wiener Werkstatt", date: "2026-08-03", type: "invoice", ustId: "ATU1234", art: "S", base: 100_000 },
+      ],
+      zeilen: [{ ustId: "ATU1234", art: "S", betrag: 100_000 }],
+      kz21: 100_000,
+      voranmeldungen: 1,
+    });
+    expect(issues).toContainEqual({
+      tone: "warn",
+      text: "Rechnung RE-1 an Wiener Werkstatt: ATU1234: eine USt-IdNr. aus Österreich hat nach AT ein U und acht Ziffern.",
+    });
+    expect(issues.filter((i) => i.tone === "error")).toEqual([]);
+  });
+
+  // Vor #1413 prüfte das Festschreiben nur das Länderkennzeichen. Storno und Korrektur übernehmen Kunde und USt-IdNr. der
+  // Rechnung (finalizeDraft: corrects.buyer), lassen sich an der Nummer also nicht berichtigen; sie müssen gehen, sonst
+  // bleibt die Lieferung in Kz 41 und in der ZM stehen
+  it.each(["Storno", "Korrektur"] as const)(
+    "%s einer innergemeinschaftlichen Lieferung, die vor der Prüfung des Aufbaus mit ATU1234 festgeschrieben wurde",
+    async (weg) => {
+      await reset("SKR03", "soll");
+      const kunde = {
+        kundennummer: "",
+        name: "Wiener Werkstatt GmbH",
+        strasse: "Ringstraße 1",
+        plz: "1010",
+        ort: "Wien",
+        land: "AT",
+        email: "einkauf@kunde.example",
+        ustId: "ATU12345678",
+        iban: "",
+        leitwegId: "",
+        defaultFormat: null,
+      };
+      const contact = await contacts.createContact(actor, kunde);
+      const draft = await invoices.createDraft(actor, {
+        contactId: contact.id,
+        issueDate: "2026-09-20",
+        serviceFrom: "2026-09-20",
+        serviceTo: null,
+        paymentTermDays: 14,
+        format: "zugferd",
+        note: "",
+        taxTreatment: "ig_lieferung",
+        lines: [{ description: "Hardware", quantity: 1000, unit: "Stk." as const, unitPrice: 100_000, taxRate: 0 }],
+      });
+      const rechnung = await invoices.finalizeInvoice(actor, draft.id, kleinunternehmerStand);
+      // Stand aus der Zeit vor dem Update: Kunde und festgeschriebene Rechnung mit ATU1234, das damals durchging
+      await contacts.updateContact(actor, contact.id, { ...kunde, ustId: "ATU1234" });
+      await sql.begin(async (tx) => {
+        await tx`set local session_replication_role = replica`;
+        await tx`update invoices set buyer = jsonb_set(buyer, '{ustId}', '"ATU1234"') where id = ${rechnung.id}`;
+      });
+      expect((await zm.zmOverview({ year: 2026, month: 43 })).zeilen).toEqual([{ ustId: "ATU1234", art: "L", betrag: 100_000 }]);
+
+      // 1,00 EUR vorab, nur im Korrektur-Zweig: seit #2037 ist eine Korrektur über den vollen, unbezahlten Betrag ein
+      // Storno. Die Gutschrift muss hier voll sein, damit die Lieferung aus Kz 41 und der ZM verschwindet.
+      if (weg === "Korrektur") await bank.createCashInvoiceEntry(actor, { invoiceId: rechnung.id, date: "2026-09-25", amount: 100 }, "2026-09-25");
+      const gutschrift =
+        weg === "Storno"
+          ? await invoices.cancelInvoice(actor, rechnung.id, "2026-09-28")
+          : await invoices.finalizeInvoice(actor, (await invoices.createCorrection(actor, rechnung.id, "2026-09-28")).id, kleinunternehmerStand);
+      expect(gutschrift.buyer?.ustId).toBe("ATU1234");
+      expect((await zm.zmOverview({ year: 2026, month: 43 })).zeilen).toEqual([]);
+    },
+    60_000,
+  );
 
   // § 18a Abs. 1 Satz 2 UStG: Maßgeblich ist die Summe der Bemessungsgrundlagen, nicht die je Zeile auf volle Euro
   // abgeschnittenen Beträge der Meldung; 50.001,20 € übersteigen 50.000 €

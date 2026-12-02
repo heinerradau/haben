@@ -1,0 +1,198 @@
+import { describe, expect, it } from "vitest";
+import { formatEuro } from "@haben/core";
+import {
+  BELEG_SUCHE_HOECHSTENS,
+  belegeImZeitraum,
+  belegZahlungAuskunft,
+  beleglisteSchema,
+  documentStatusText,
+  filterBelege,
+  sortiere,
+  sucheBelege,
+} from "./belegliste.ts";
+
+const documents = [
+  { id: "a", status: "neu" as const },
+  { id: "b", status: "gebucht" as const },
+  { id: "c", status: "gebucht" as const, cancelledOn: "2026-01-02" },
+];
+
+describe("filterBelege", () => {
+  it("zeigt ohne Filter alle Belege", () => {
+    expect(filterBelege(documents, undefined)).toEqual(documents);
+  });
+
+  it("„Zu prüfen“ zeigt nur ungebuchte Belege", () => {
+    expect(filterBelege(documents, "pruefen").map((d) => d.id)).toEqual(["a"]);
+  });
+
+  it("„Gebucht“ zeigt auch stornierte Belege, die im Code gebucht bleiben", () => {
+    expect(filterBelege(documents, "gebucht").map((d) => d.id)).toEqual(["b", "c"]);
+  });
+
+  it("liefert bei keinem Treffer eine leere Liste", () => {
+    expect(filterBelege([documents[0]!], "gebucht")).toEqual([]);
+  });
+
+  it("„Kein Beleg“ zeigt nur ungebuchte, die laut KI keiner sind; „Zu prüfen“ behält sie (#2353)", () => {
+    const mitBeilage = [
+      { id: "rechnung", status: "neu" as const, keinBeleg: false },
+      { id: "agb", status: "neu" as const, keinBeleg: true },
+      { id: "doch-gebucht", status: "gebucht" as const, keinBeleg: true },
+    ];
+    expect(filterBelege(mitBeilage, "kein-beleg").map((d) => d.id)).toEqual(["agb"]);
+    expect(filterBelege(mitBeilage, "pruefen").map((d) => d.id)).toEqual(["rechnung", "agb"]);
+  });
+});
+
+describe("documentStatusText bei „kein Beleg“ (#2353)", () => {
+  it("nennt einen fertig ausgelesenen, ungebuchten Beleg „Kein Beleg?“", () => {
+    expect(documentStatusText({ status: "neu", extractionStatus: "fertig", keinBeleg: true })).toBe("Kein Beleg?");
+    expect(documentStatusText({ status: "neu", extractionStatus: "fertig" })).toBe("Zu prüfen");
+  });
+
+  it("lässt Gebuchtes, Wartendes und Fehlgeschlagenes, wie es ist", () => {
+    expect(documentStatusText({ status: "gebucht", extractionStatus: "fertig", keinBeleg: true })).toBe("Gebucht");
+    expect(documentStatusText({ status: "neu", extractionStatus: "wartet", keinBeleg: true })).toBe("Wartet auf Auslesung");
+    expect(documentStatusText({ status: "neu", extractionStatus: "fehler", keinBeleg: true })).toBe("Prüfen");
+  });
+});
+
+describe("belegeImZeitraum (#2330)", () => {
+  const belege = [
+    { id: "datum", documentDate: "2026-03-31", uploadedAt: "2026-05-02T10:00:00Z" },
+    { id: "ohne-datum", documentDate: null, uploadedAt: "2026-03-31T22:30:00Z" },
+    { id: "april", documentDate: "2026-04-01", uploadedAt: new Date("2026-04-02T08:00:00Z") },
+  ];
+  const ids = (von?: string, bis?: string) => belegeImZeitraum(belege, { von, bis }).map((b) => b.id);
+
+  it("nimmt das Belegdatum, ohne Belegdatum den Tag des Hochladens in Deutschland", () => {
+    // 31.03. 22:30 UTC ist in Deutschland schon der 1. April
+    expect(ids("2026-01-01", "2026-03-31")).toEqual(["datum"]);
+    expect(ids("2026-04-01", "2026-04-30")).toEqual(["ohne-datum", "april"]);
+  });
+
+  it("ohne Zeitraum alle, eine Grenze allein begrenzt nur auf einer Seite", () => {
+    expect(ids()).toEqual(["datum", "ohne-datum", "april"]);
+    expect(ids(undefined, "2026-03-31")).toEqual(["datum"]);
+  });
+});
+
+describe("sucheBelege", () => {
+  const belege = [
+    { id: "n", supplierName: "Nordlicht GmbH", invoiceNumber: "NL-1", filename: "a.jpg", gross: 11_900, status: "neu" as const },
+    { id: "c", supplierName: "Codewerk", invoiceNumber: null, filename: "Rechnung-7.pdf", gross: 5_000, status: "gebucht" as const },
+  ];
+
+  it("findet nach Lieferant, Belegnummer und Dateiname ohne auf Groß- und Kleinschreibung zu achten", () => {
+    expect(sucheBelege(belege, "nordlicht")).toEqual([belege[0]]);
+    expect(sucheBelege(belege, "NL-1")).toEqual([belege[0]]);
+    expect(sucheBelege(belege, "rechnung-7")).toEqual([belege[1]]);
+  });
+
+  it("findet nach dem Betrag", () => {
+    expect(sucheBelege(belege, "119,00")).toEqual([belege[0]]);
+  });
+
+  it("lässt ein leeres Suchfeld alles zeigen", () => {
+    expect(sucheBelege(belege, "  ")).toEqual(belege);
+  });
+
+  it("sucht nur unter dem gewählten Filter", () => {
+    expect(sucheBelege(filterBelege(belege, "pruefen"), "Codewerk")).toEqual([]);
+  });
+
+  it("nimmt die Belege dazu, die der Server über Positionsbeschreibung oder Notiz gefunden hat", () => {
+    expect(sucheBelege(belege, "Objekt Nord", new Set(["c"]))).toEqual([belege[1]]);
+    expect(sucheBelege(filterBelege(belege, "pruefen"), "Objekt Nord", new Set(["c"]))).toEqual([]);
+  });
+});
+
+describe("sortiere", () => {
+  const zeile = (id: string, gross: number, documentDate: string | null, supplierName = "") => ({
+    id,
+    gross,
+    documentDate,
+    supplierName,
+    filename: `${id}.pdf`,
+    category: null,
+    splitCount: 0,
+    status: "neu" as const,
+    extractionStatus: "fertig" as const,
+    cancelledOn: null,
+  });
+  // In der Reihenfolge des Servers: zuletzt hochgeladen zuerst
+  const rows = [zeile("a", 500, "2026-03-01", "Zeta"), zeile("b", 900, null, "Äpfel"), zeile("c", 500, "2026-01-15", "Beta")];
+
+  it("lässt ohne Spalte die Reihenfolge des Servers", () => {
+    expect(sortiere(rows, undefined, "ab", "SKR03")).toBe(rows);
+  });
+
+  it("sortiert nach Brutto und lässt Gleichstände in der Reihenfolge des Servers", () => {
+    expect(sortiere(rows, "brutto", "auf", "SKR03").map((r) => r.id)).toEqual(["a", "c", "b"]);
+    expect(sortiere(rows, "brutto", "ab", "SKR03").map((r) => r.id)).toEqual(["b", "a", "c"]);
+  });
+
+  it("stellt Belege ohne Datum absteigend ans Ende und sortiert Lieferanten nach deutscher Schreibweise", () => {
+    expect(sortiere(rows, "datum", "ab", "SKR03").map((r) => r.id)).toEqual(["a", "c", "b"]);
+    expect(sortiere(rows, "lieferant", "auf", "SKR03").map((r) => r.id)).toEqual(["b", "c", "a"]);
+  });
+});
+
+describe("beleglisteSchema", () => {
+  it("kürzt eine zu lange Suche aus der Adresse still, statt die Seite scheitern zu lassen", () => {
+    const lang = `${"a".repeat(BELEG_SUCHE_HOECHSTENS)}überzählig`;
+    expect(beleglisteSchema.parse({ suche: lang })).toEqual({ suche: "a".repeat(BELEG_SUCHE_HOECHSTENS) });
+    expect(beleglisteSchema.parse({ suche: "Telekom", status: "pruefen" })).toEqual({ suche: "Telekom", status: "pruefen" });
+  });
+
+  it("lehnt unbekannte Filter und Spalten weiter ab", () => {
+    expect(beleglisteSchema.safeParse({ sort: "betrag" }).success).toBe(false);
+    expect(beleglisteSchema.parse({ von: "2026-01-01", bis: "2026-03-31" })).toEqual({ von: "2026-01-01", bis: "2026-03-31" });
+    expect(beleglisteSchema.safeParse({ von: "1.1.2026" }).success).toBe(false);
+  });
+});
+
+describe("Zahlungsstand gebuchter Belege über das Geschäftskonto (#2187)", () => {
+  it("das Wort zeigt den Zahlungsstand; Storno und Ungebuchtes bleiben, wie sie sind", () => {
+    const gebucht = { status: "gebucht" as const, extractionStatus: "fertig" as const };
+    expect(documentStatusText({ ...gebucht, zahlung: { stand: "bezahlt" } })).toBe("Bezahlt");
+    expect(documentStatusText({ ...gebucht, zahlung: { stand: "teilbezahlt" } })).toBe("Teilbezahlt");
+    expect(documentStatusText({ ...gebucht, zahlung: { stand: "offen" } })).toBe("Offen");
+    expect(documentStatusText({ ...gebucht, zahlung: null })).toBe("Gebucht");
+    expect(documentStatusText({ ...gebucht, cancelled: true, zahlung: { stand: "offen" } })).toBe("Storniert");
+    expect(documentStatusText({ status: "neu", extractionStatus: "fertig", zahlung: { stand: "offen" } })).toBe("Zu prüfen");
+  });
+
+  it("Auskunft: am Tag der letzten Zahlung, Betrag von Brutto, fällig am", () => {
+    const z = { bezahlt: 10_000, brutto: 23_800, am: "2026-11-24", faellig: "2026-12-12" };
+    expect(belegZahlungAuskunft({ ...z, stand: "bezahlt" })).toBe("am 24.11.");
+    expect(belegZahlungAuskunft({ ...z, stand: "teilbezahlt" })).toBe(`${formatEuro(10_000)} von ${formatEuro(23_800)}`);
+    expect(belegZahlungAuskunft({ ...z, stand: "offen" })).toBe("fällig 12.12.");
+    expect(belegZahlungAuskunft({ ...z, stand: "offen", faellig: null })).toBeNull();
+  });
+
+  it("nach Status sortiert die Liste nach dem angezeigten Wort, auch dem Zahlungsstand", () => {
+    const zeile = (id: string, zahlung: { stand: "bezahlt" | "teilbezahlt" | "offen" } | null, cancelledOn: string | null = null) => ({
+      id,
+      status: "gebucht" as const,
+      extractionStatus: "fertig" as const,
+      cancelledOn,
+      zahlung,
+      supplierName: id,
+      filename: id,
+      category: null,
+      splitCount: 0,
+      gross: 100,
+      documentDate: null,
+    });
+    const rows = [
+      zeile("t", { stand: "teilbezahlt" }),
+      zeile("o", { stand: "offen" }),
+      zeile("g", null),
+      zeile("s", null, "2026-01-02"),
+      zeile("b", { stand: "bezahlt" }),
+    ];
+    expect(sortiere(rows, "status", "auf", "SKR03").map((r) => r.id)).toEqual(["b", "g", "o", "s", "t"]);
+  });
+});

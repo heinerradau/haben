@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { decimalToCents, describeExtractionError, extractDocument, toFields, type Extraction } from "./extraction.ts";
+import { decimalToCentsGerundet } from "./extraction-schema.ts";
 import { ExtractionError } from "./extraction-schema.ts";
+import { EXTRACTION_INSTRUCTIONS } from "./extraction-schema.ts";
 
 const base: Extraction = {
   lieferant: " Hetzner Online GmbH ",
@@ -19,6 +21,135 @@ const base: Extraction = {
 };
 
 describe("KI-Auslesung umwandeln", () => {
+  it("nennt bei „kein Beleg“ zuerst den Grund und lässt die Felder für die weitere Prüfung stehen (#2353)", () => {
+    const agb = toFields({ ...base, keinBeleg: true, hinweis: " Nur AGB, keine Rechnung. " });
+    expect(agb.keinBeleg).toBe(true);
+    expect(agb.warnings[0]).toBe("Laut KI kein Beleg: Nur AGB, keine Rechnung.");
+    // Die Erkennung eigener Ausgangsrechnungen braucht Nummer und Betrag; was gespeichert wird, entscheidet applyFields
+    expect(agb).toMatchObject({ invoiceNumber: "R0018834512", statedGross: 3856 });
+    expect(agb.amounts).toHaveLength(1);
+    expect(toFields({ ...base, keinBeleg: true }).warnings).toEqual(["Laut KI kein Beleg"]);
+    expect(toFields({ ...base, hinweis: "Datum unleserlich." })).toMatchObject({ keinBeleg: false, warnings: ["Datum unleserlich."] });
+    expect(EXTRACTION_INSTRUCTIONS).toContain("setze keinBeleg auf true");
+  });
+
+  it("gibt bei „kein Beleg“ nur den Grund zurück, keine Hinweise zu Beträgen, Währung oder Zeilen (#2353)", () => {
+    const katalog = toFields({
+      ...base,
+      keinBeleg: true,
+      hinweis: "Katalog.",
+      waehrung: "usd",
+      brutto: "99.00",
+      positionen: [{ beschreibung: "Artikel", steuersatz: "19", netto: "10.00" }],
+    });
+    expect(katalog.warnings).toEqual(["Laut KI kein Beleg: Katalog."]);
+  });
+
+  it("rundet Beträge ab vier Nachkommastellen, statt sie zu verwerfen (#1906)", () => {
+    expect(decimalToCentsGerundet("42.13")).toEqual({ cents: 4213, gerundet: false });
+    expect(decimalToCentsGerundet("42.1336")).toEqual({ cents: 4213, gerundet: true });
+    expect(decimalToCentsGerundet("8.0054")).toEqual({ cents: 801, gerundet: true });
+    expect(decimalToCentsGerundet("8.0055")).toEqual({ cents: 801, gerundet: true });
+    expect(decimalToCentsGerundet("-1.2394")).toEqual({ cents: -124, gerundet: true });
+    // Genau die Hälfte weg von null, mit Übertrag in die Euro
+    expect(decimalToCentsGerundet("1.9950")).toEqual({ cents: 200, gerundet: true });
+    expect(decimalToCentsGerundet("-1.9950")).toEqual({ cents: -200, gerundet: true });
+    // Die Grenze von 3 Mio. € gilt für den gerundeten Betrag
+    expect(decimalToCentsGerundet("3000000.0049")).toEqual({ cents: 300_000_000, gerundet: true });
+    expect(decimalToCentsGerundet("3000000.0050")).toBeNull();
+    expect(decimalToCentsGerundet("abc")).toBeNull();
+  });
+
+  it("lässt genau drei Nachkommastellen als nicht lesbar stehen, weil sie ein Tausendertrennzeichen sein können (#1907)", () => {
+    // „1.234“ kann 1,234 € heißen oder 1.234 €; geraten wird nicht, der Beleg meldet den Betrag als nicht lesbar
+    expect(decimalToCentsGerundet("1.234")).toBeNull();
+    expect(decimalToCentsGerundet("1,234")).toBeNull();
+    expect(decimalToCentsGerundet("12,345")).toBeNull();
+    expect(decimalToCentsGerundet("3000000.006")).toBeNull();
+    const felder = toFields({ ...base, betraege: [{ steuersatz: "19", netto: "1.234", steuer: "0.234" }], brutto: null });
+    expect(felder.amounts).toEqual([]);
+    expect(felder.warnings).toContain("Betrag zu 19 % nicht lesbar");
+  });
+
+  it("meldet einen angegebenen, aber nicht lesbaren Gesamtbetrag (#1922)", () => {
+    // Bisher fiel die Summenprüfung still weg, ohne dass jemand erfuhr, dass der Gesamtbetrag verloren ging
+    const felder = toFields({ ...base, brutto: "1.234" });
+    expect(felder.amounts).toEqual([{ taxRate: 1900, net: 3240, tax: 616 }]);
+    expect(felder.warnings).toContain("Gesamtbetrag nicht lesbar");
+    // Auch ein zu grosser Betrag ist nicht lesbar und wird gemeldet, nicht geraten
+    expect(toFields({ ...base, brutto: "3000000.01" }).warnings).toContain("Gesamtbetrag nicht lesbar");
+    // Nur Leerzeichen zaehlt nicht als Angabe
+    expect(toFields({ ...base, brutto: " " }).warnings).not.toContain("Gesamtbetrag nicht lesbar");
+    // Fehlt er ganz, gibt es nichts zu melden
+    expect(toFields({ ...base, brutto: null }).warnings).not.toContain("Gesamtbetrag nicht lesbar");
+    // Ein lesbarer Gesamtbetrag bleibt wie bisher und passt zur Summe
+    const lesbar = toFields({ ...base, brutto: "38.56" });
+    expect(lesbar.warnings).not.toContain("Gesamtbetrag nicht lesbar");
+    expect(lesbar.warnings).not.toContain("Summe aus Netto und Steuer weicht vom Gesamtbetrag ab");
+  });
+
+  it("übernimmt das Gesamt laut Beleg als stated_gross, eine Gutschrift negativ, ein unlesbares nicht (#1975)", () => {
+    expect(toFields(base).statedGross).toBe(3856);
+    // Wie die Beträge mit dem Vorzeichen der Gutschrift, auch wenn der Beleg es positiv druckt
+    expect(toFields({ ...base, istGutschrift: true }).statedGross).toBe(-3856);
+    expect(toFields({ ...base, istGutschrift: true, brutto: "-38.56" }).statedGross).toBe(-3856);
+    // Nicht lesbar oder nicht angegeben: kein Abgleich statt eines geratenen Werts
+    expect(toFields({ ...base, brutto: "1.234" }).statedGross).toBeNull();
+    expect(toFields({ ...base, brutto: null }).statedGross).toBeNull();
+  });
+
+  it("meldet die Abweichung weiter, wenn die gerundeten Werte nicht zum gedruckten Gesamtbetrag passen", () => {
+    // Der Schutz gegen falsch grün: gerundet wird nur der Betrag, die Summenprüfung bleibt streng
+    const felder = toFields({
+      ...base,
+      betraege: [{ steuersatz: "19", netto: "42.1336", steuer: "8.0054" }],
+      brutto: "50.15",
+    });
+    expect(felder.amounts).toEqual([{ taxRate: 1900, net: 4213, tax: 801 }]);
+    expect(felder.warnings).toContain("Summe aus Netto und Steuer weicht vom Gesamtbetrag ab");
+  });
+
+  it("rundet den Gesamtbetrag und sagt es", () => {
+    const felder = toFields({ ...base, brutto: "38.5644" });
+    expect(felder.warnings).toContain("Gesamtbetrag mit mehr als zwei Nachkommastellen, auf 38,56\u00a0€ gerundet");
+  });
+
+  it("nennt die Rundung bei Fremdwährung in der Währung des Belegs", () => {
+    const felder = toFields({
+      ...base,
+      waehrung: "USD",
+      betraege: [{ steuersatz: "0", netto: "42.1336", steuer: "0.00" }],
+      brutto: "42.1336",
+    });
+    expect(felder.warnings).toContain("Betrag zu 0 % mit mehr als zwei Nachkommastellen: netto 42,13 USD, Steuer 0,00 USD, gerundet");
+    expect(felder.warnings).toContain("Gesamtbetrag mit mehr als zwei Nachkommastellen, auf 42,13 USD gerundet");
+  });
+
+  it("nennt die Rundung im Hinweis und meldet keine Summenabweichung mehr", () => {
+    const felder = toFields({
+      ...base,
+      betraege: [{ steuersatz: "19", netto: "42.1336", steuer: "8.0054" }],
+      brutto: "50.14",
+    });
+    expect(felder.amounts).toEqual([{ taxRate: 1900, net: 4213, tax: 801 }]);
+    expect(felder.warnings).not.toContain("Betrag zu 19 % nicht lesbar");
+    expect(felder.warnings).not.toContain("Summe aus Netto und Steuer weicht vom Gesamtbetrag ab");
+    expect(felder.warnings).toContain("Betrag zu 19 % mit mehr als zwei Nachkommastellen: netto 42,13\u00a0€, Steuer 8,01\u00a0€, gerundet");
+  });
+
+  it("meldet Rundung und Summenabweichung, wenn die gerundeten Beträge nicht zusammenpassen (#1906)", () => {
+    // 10,1234 + 1,9234 = 12,0468; auf Cent gerundet 10,12 + 1,92 = 12,04 gegen 12,05, dort soll jemand hinsehen
+    const felder = toFields({
+      ...base,
+      betraege: [{ steuersatz: "19", netto: "10.1234", steuer: "1.9234" }],
+      brutto: "12.0468",
+    });
+    expect(felder.amounts).toEqual([{ taxRate: 1900, net: 1012, tax: 192 }]);
+    expect(felder.warnings).toContain("Betrag zu 19 % mit mehr als zwei Nachkommastellen: netto 10,12\u00a0€, Steuer 1,92\u00a0€, gerundet");
+    expect(felder.warnings).toContain("Gesamtbetrag mit mehr als zwei Nachkommastellen, auf 12,05\u00a0€ gerundet");
+    expect(felder.warnings).toContain("Summe aus Netto und Steuer weicht vom Gesamtbetrag ab");
+  });
+
   it("Dezimaltext exakt in Cent", () => {
     expect(decimalToCents("1234.5")).toBe(123450);
     expect(decimalToCents("0,99")).toBe(99);
@@ -35,6 +166,57 @@ describe("KI-Auslesung umwandeln", () => {
     expect(fields).toMatchObject({ documentDate: null, dueDate: null });
     expect(fields.supplierName).toHaveLength(200);
     expect(fields.invoiceNumber).toHaveLength(100);
+  });
+
+  it("übernimmt den Reverse-Charge-Hinweis als Vorschlag für § 13b", () => {
+    const felder = toFields({
+      ...base,
+      // Gebührenrechnung aus Irland; mit deutscher USt-IdNr. gäbe es keinen Vorschlag (Test unten)
+      lieferant: "Etsy Ireland UC",
+      lieferantUstId: "IE9777587C",
+      betraege: [{ steuersatz: "0", netto: "115.44", steuer: "0.00" }],
+      brutto: "115.44",
+      kategorie: "fremdleistung",
+      reverseCharge: "eu",
+    });
+    expect(felder.reverseCharge).toBe("eu");
+    expect(felder.category).toBe("fremdleistung");
+    // Ohne Hinweis auf dem Beleg bleibt die Behandlung offen
+    expect(toFields(base).reverseCharge).toBeNull();
+  });
+
+  it("lässt die Beträge bei § 13b wie auf dem Beleg; Satz und Steuer setzt erst der Beleg (documents.test.ts)", () => {
+    const felder = toFields({
+      ...base,
+      // Gebührenrechnung aus Irland; mit deutscher USt-IdNr. gäbe es keinen Vorschlag (Test unten)
+      lieferant: "Etsy Ireland UC",
+      lieferantUstId: "IE9777587C",
+      betraege: [{ steuersatz: "0", netto: "115.44", steuer: "0.00" }],
+      brutto: "115.44",
+      kategorie: "fremdleistung",
+      reverseCharge: "eu",
+    });
+    expect(felder.amounts).toEqual([{ taxRate: 0, net: 11544, tax: 0 }]);
+    // Der Rechnungsbetrag ist das Netto, die Steuer steht nicht auf dem Beleg
+    expect(felder.warnings).not.toContain("Summe aus Netto und Steuer weicht vom Gesamtbetrag ab");
+  });
+
+  it("schlägt § 13b nicht vor, wenn der Beleg Umsatzsteuer ausweist", () => {
+    // Bei § 13b steht keine Steuer auf der Rechnung (§ 14a Abs. 5 UStG); weist sie 19 % aus, ist es kein Reverse Charge
+    const felder = toFields({ ...base, lieferant: "Etsy Ireland UC", lieferantUstId: "IE9777587C", reverseCharge: "eu" });
+    expect(felder.reverseCharge).toBeNull();
+  });
+
+  it("schlägt § 13b nicht vor, wenn der Rechnungssteller eine deutsche USt-IdNr. hat", () => {
+    // Haben kennt § 13b nur für Leistungen aus dem EU-Ausland (Abs. 1, Kz 46/47) und dem Drittland (Abs. 2 Nr. 1);
+    // ein Hinweis auf einer Rechnung aus Deutschland (etwa Bauleistung, Abs. 2 Nr. 4) gehört in keins von beiden
+    const felder = toFields({
+      ...base,
+      betraege: [{ steuersatz: "0", netto: "1000.00", steuer: "0.00" }],
+      brutto: "1000.00",
+      reverseCharge: "eu",
+    });
+    expect(felder.reverseCharge).toBeNull();
   });
 
   it("gibt Datenbankfehler nicht roh an den Beleg weiter", () => {
@@ -119,5 +301,76 @@ describe("Anbieter der Auslesung", () => {
   it("Fehler des eigenen Dienstes stehen unverändert am Beleg", () => {
     const message = "Die Antwort des KI-Dienstes passt nicht zum Belegschema.";
     expect(describeExtractionError(new ExtractionError(message, "schema"))).toBe(message);
+  });
+});
+
+describe("Belegzeilen aus der KI-Auslesung (#1975)", () => {
+  const dreiZeilen = {
+    ...base,
+    betraege: [{ steuersatz: "19" as const, netto: "120.00", steuer: "22.80" }],
+    brutto: "142.80",
+    positionen: [
+      { beschreibung: "Server A", steuersatz: "19" as const, netto: "50.00" },
+      { beschreibung: "Server B", steuersatz: "19" as const, netto: "40.00" },
+      { beschreibung: "Montage", steuersatz: "19" as const, netto: "30.00" },
+    ],
+  };
+
+  it("gibt drei erkannte Zeilen als drei Positionen weiter, nicht als eine Summe", () => {
+    const felder = toFields(dreiZeilen);
+    expect(felder.positionen).toHaveLength(3);
+    expect(felder.positionen?.map((p) => p.net)).toEqual([5000, 4000, 3000]);
+    expect(felder.positionen?.map((p) => p.description)).toEqual(["Server A", "Server B", "Montage"]);
+  });
+
+  it("lässt die Summe je Steuersatz daneben stehen, damit die Gegenprobe möglich bleibt", () => {
+    const felder = toFields(dreiZeilen);
+    expect(felder.amounts).toEqual([{ taxRate: 1900, net: 12000, tax: 2280 }]);
+  });
+
+  it("ohne erkannte Zeilen bleibt es bei der Summe je Steuersatz", () => {
+    const felder = toFields({ ...base, betraege: [{ steuersatz: "19", netto: "32.40", steuer: "6.16" }], brutto: "38.56" });
+    expect(felder.positionen ?? []).toHaveLength(0);
+    expect(felder.amounts).toHaveLength(1);
+  });
+});
+
+describe("Anweisung an das Modell (#1975)", () => {
+  it("verlangt die Belegzeilen und nennt das Feld, sonst liefert das Modell sie nie", () => {
+    // Der Grund für diesen Test: Schema und toFields allein reichen nicht. Solange die Anweisung nur Beträge je
+    // Steuersatz verlangt, antwortet das Modell ohne positionen, und der ganze Weg bleibt wirkungslos.
+    expect(EXTRACTION_INSTRUCTIONS).toContain("positionen");
+    expect(EXTRACTION_INSTRUCTIONS).toMatch(/Zeilen/);
+    expect(EXTRACTION_INSTRUCTIONS).toMatch(/Steuersatz/);
+    // Der Rückfall muss genannt sein, sonst erfindet das Modell Zeilen, um eine Summe zu treffen
+    expect(EXTRACTION_INSTRUCTIONS).toMatch(/auf null/);
+  });
+});
+
+describe("Gegenprobe der Belegzeilen (#1975)", () => {
+  it("verwirft Zeilen mit einem Steuersatz, den der Beleg nicht ausweist", () => {
+    // Der Review hat den Fall gemessen: Zeilen 150,00 gegen Beleg 100,00, weil die 7-%-Zeile zu keinem
+    // ausgewiesenen Satz gehörte und die Gegenprobe nur über die Sätze aus betraege lief.
+    const felder = toFields({
+      ...base,
+      betraege: [{ steuersatz: "19" as const, netto: "100.00", steuer: "19.00" }],
+      brutto: "119.00",
+      positionen: [
+        { beschreibung: "Server", steuersatz: "19" as const, netto: "100.00" },
+        { beschreibung: "Zubehör", steuersatz: "7" as const, netto: "50.00" },
+      ],
+    });
+    expect(felder.positionen ?? []).toHaveLength(0);
+    expect(felder.warnings.some((w) => w.includes("keinem ausgewiesenen Steuersatz"))).toBe(true);
+  });
+
+  it("verwirft Zeilen ganz, wenn der Beleg gar keine Beträge ausweist", () => {
+    const felder = toFields({
+      ...base,
+      betraege: [],
+      brutto: null,
+      positionen: [{ beschreibung: "Server", steuersatz: "19" as const, netto: "100.00" }],
+    });
+    expect(felder.positionen ?? []).toHaveLength(0);
   });
 });

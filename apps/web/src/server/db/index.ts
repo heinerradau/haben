@@ -1,6 +1,8 @@
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { env } from "../env.ts";
+import { keepAcrossReloads } from "../hot-reload.ts";
+import { readDatabaseAccess } from "./roles.ts";
 import * as schema from "./schema.ts";
 
 /**
@@ -13,10 +15,14 @@ const registry = globalThis as { [CLIENTS]?: Set<postgres.Sql> };
 const clients = registry[CLIENTS] ?? new Set();
 registry[CLIENTS] = clients;
 
-const client = postgres(env().DATABASE_URL, { max: 10 });
+// Im Dev-Server derselbe Pool über das Neuladen hinweg (#2291)
+const client = keepAcrossReloads(import.meta.hot, "pool", () => postgres(env().DATABASE_URL, { max: 10 }));
 clients.add(client);
 
 export const db = drizzle(client, { schema });
+
+export const databaseAccessInfo = () => readDatabaseAccess(client);
+export type { DatabaseAccessInfo } from "./roles.ts";
 
 /**
  * Schließt die Verbindungen zu PostgreSQL, damit der Prozess sich beenden kann. Laufende Abfragen dürfen noch

@@ -1,56 +1,50 @@
-import { isUniqueViolation, UserError } from "../../errors.ts";
+import { isUniqueViolation } from "../../errors.ts";
+import { type PositionenQuelle, positionenQuelle } from "./sevdesk-positionen-quelle.ts";
 import {
-  firstByContact,
   isSevCreditNoteImportable,
   isSevInvoiceImportable,
-  isSevMainContact,
   isSevVoucherImportable,
-  mapSevContact,
   mapSevCreditNote,
   mapSevInvoice,
   mapSevVoucher,
   SevdeskApiError,
-  SevdeskClient,
-  type SevCommunicationWay,
-  type SevContactAddress,
+  type SevdeskClient,
   type SevCreditNote,
-  type SevdeskClientOptions,
   type SevFile,
   type SevInvoice,
   type SevOrder,
   type SevMappedVoucher,
   type SevVoucher,
 } from "@haben/import";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { decrypt, encrypt } from "../../crypto.ts";
+import { eq } from "drizzle-orm";
+import { encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
-import { env } from "../../env.ts";
 import { db, schema } from "../../db/index.ts";
 import type { LexofficeImportProgress } from "../../db/schema.ts";
 import { storeLegacyVoucher } from "./legacy-store.ts";
-import { fallbackName, finish, latestImport, progressMessage, STALE_MS } from "./lexoffice.ts";
+import { fallbackName, progressMessage } from "./umzug-gemeinsam.ts";
+import { finish, importControllersFor, latestImportFor, refreshImportRuns } from "./umzug-lauf.ts";
 import { importOrder, isImportableOrder } from "./orders.ts";
 import { createOrderPdfImporter } from "./order-pdfs.ts";
+import { importSevdeskArticles } from "./sevdesk-artikel.ts";
+import { importSevdeskContacts } from "./sevdesk-kontakte.ts";
+import { importSevdeskAccountingTypes } from "./sevdesk-kontoart-abruf.ts";
+import { importSevdeskArchiveOnly } from "./sevdesk-nur-archiv.ts";
+import { importSevdeskRecurringVouchers } from "./sevdesk-dauerbelege.ts";
 import { importSevdeskPayments } from "./sevdesk-payments.ts";
+import { importSevdeskBankTransactions } from "./sevdesk-bankumsaetze.ts";
+import { importSevdeskPersonenkonten } from "./sevdesk-personenkonten.ts";
+import { checkSevdeskFiles, fetchSevdeskFiles, recordSevdeskFinding } from "./sevdesk-dateien.ts";
+import { importSevdeskTemplateFiles } from "./sevdesk-vorlagen-dateien.ts";
+import { importSevdeskRecurringInvoices } from "./sevdesk-vorlagen.ts";
+import { apiKey, newSevdeskClient, SevdeskError } from "./sevdesk-zugang.ts";
 
 /*
  * Umzug aus sevDesk. Gleicher Ablauf und dieselben Archivtabellen wie beim Lexoffice-Import (Spalte source = "sevdesk"),
  * damit Abgleich, offene Posten, Altbelege und Jahresexport beide Quellen gleich behandeln.
  */
 
-export class SevdeskError extends UserError {}
-
-/** Für Tests austauschbar: baut den API-Client */
-let clientFactory = (options: SevdeskClientOptions) => new SevdeskClient({ baseUrl: env().SEVDESK_API_URL || undefined, ...options });
-
-export function setSevdeskClientFactory(factory: (options: SevdeskClientOptions) => SevdeskClient) {
-  clientFactory = factory;
-}
-
-async function apiKey(): Promise<string | null> {
-  const [row] = await db.select().from(schema.sevdeskConnection).where(eq(schema.sevdeskConnection.id, 1));
-  return row ? decrypt(row.ciphertext).toString("utf8") : null;
-}
+export { SevdeskError, setSevdeskClientFactory, sevdeskClient } from "./sevdesk-zugang.ts";
 
 export async function sevdeskConnectionStatus() {
   const [row] = await db
@@ -66,7 +60,7 @@ export async function saveSevdeskKey(actor: string, key: string): Promise<{ book
   if (trimmed.length < 20) throw new SevdeskError("Der API-Token ist zu kurz.");
   let bookkeepingVersion: string;
   try {
-    bookkeepingVersion = await clientFactory({ apiKey: trimmed }).bookkeepingSystemVersion();
+    bookkeepingVersion = await newSevdeskClient({ apiKey: trimmed }).bookkeepingSystemVersion();
   } catch (error) {
     throw new SevdeskError(`sevDesk lehnt den Token ab: ${progressMessage(error)}`);
   }
@@ -81,27 +75,10 @@ export async function removeSevdeskKey(actor: string) {
   await withActor(actor, (tx) => tx.delete(schema.sevdeskConnection).where(eq(schema.sevdeskConnection.id, 1)));
 }
 
-const running = new Map<string, AbortController>();
+const running = importControllersFor("sevdesk");
 
 /** Letzter Abruf aus sevDesk; ein hängengebliebener Lauf (Server neu gestartet) wird als abgebrochen markiert. */
-export async function latestSevdeskImport() {
-  const [row] = await db
-    .select()
-    .from(schema.lexofficeImports)
-    .where(eq(schema.lexofficeImports.source, "sevdesk"))
-    .orderBy(desc(schema.lexofficeImports.startedAt))
-    .limit(1);
-  if (!row) return null;
-  if (row.status === "laeuft" && !running.has(row.id) && Date.now() - row.updatedAt.getTime() > STALE_MS) {
-    const [updated] = await db
-      .update(schema.lexofficeImports)
-      .set({ status: "abgebrochen", error: "Der Abruf wurde unterbrochen. Ein neuer Abruf setzt dort fort.", finishedAt: new Date() })
-      .where(and(eq(schema.lexofficeImports.id, row.id), eq(schema.lexofficeImports.status, "laeuft")))
-      .returning();
-    return updated ?? row;
-  }
-  return row;
-}
+export const latestSevdeskImport = () => latestImportFor("sevdesk");
 
 /**
  * Startet den Abruf im Hintergrund. Schon übernommene Belege werden übersprungen, ein neuer Lauf setzt
@@ -109,9 +86,7 @@ export async function latestSevdeskImport() {
  */
 export async function startSevdeskImport(actor: string, options: { wait?: boolean } = {}): Promise<string> {
   const key = await apiKey();
-  if (!key) throw new SevdeskError("Zuerst den API-Token hinterlegen.");
-  // Der eindeutige Index gilt für beide Quellen: auch einen verwaisten Lexoffice-Lauf als abgebrochen markieren
-  await latestImport();
+  await refreshImportRuns();
   const progress: LexofficeImportProgress = {
     phase: "kontakte",
     contacts: 0,
@@ -132,7 +107,7 @@ export async function startSevdeskImport(actor: string, options: { wait?: boolea
   const id = row!.id;
   const controller = new AbortController();
   running.set(id, controller);
-  const client = clientFactory({ apiKey: key, signal: controller.signal });
+  const client = newSevdeskClient({ apiKey: key, signal: controller.signal });
   const job = runImport(actor, id, client, progress, controller.signal)
     .then(() => finish(id, progress, "fertig", null))
     .catch((error: unknown) =>
@@ -158,71 +133,10 @@ type Listed =
   | { kind: "voucher"; id: string; number: string; raw: SevVoucher }
   | { kind: "order"; id: string; number: string; raw: SevOrder };
 
-async function runImport(actor: string, importId: string, client: SevdeskClient, progress: LexofficeImportProgress, signal: AbortSignal) {
-  let lastSave = 0;
-  const save = async (force = false) => {
-    if (!force && Date.now() - lastSave < 1000) return;
-    lastSave = Date.now();
-    await db.update(schema.lexofficeImports).set({ progress, updatedAt: new Date() }).where(eq(schema.lexofficeImports.id, importId));
-  };
+type Save = (force?: boolean) => Promise<void>;
 
-  // 1. Kontakte mit erster Adresse und Haupt-E-Mail; eindeutige Rollen auch im Bestand ergänzen
-  const addresses: SevContactAddress[] = [];
-  for await (const a of client.contactAddresses()) addresses.push(a);
-  const mails: SevCommunicationWay[] = [];
-  for await (const m of client.emailAddresses()) mails.push(m);
-  const addressBy = firstByContact(addresses);
-  const mailBy = firstByContact(mails);
-  for await (const raw of client.contacts()) {
-    if (!isSevMainContact(raw)) continue;
-    const contact = mapSevContact(raw, addressBy.get(String(raw.id)), mailBy.get(String(raw.id)));
-    const confirmedRole = contact.role === "supplier" ? { isSupplier: true } : contact.role === "customer" ? { isCustomer: true } : {};
-    await withActor(actor, async (tx) => {
-      const [known] = await tx.select({ id: schema.contacts.id }).from(schema.contacts).where(eq(schema.contacts.sevdeskId, contact.sevdeskId));
-      if (known) {
-        // Ohne Herkunft je Rollenfeld lässt sich eine zweite Rolle nicht sicher als Importfehler erkennen.
-        if (contact.role) {
-          const roleColumn = contact.role === "supplier" ? schema.contacts.isSupplier : schema.contacts.isCustomer;
-          await tx
-            .update(schema.contacts)
-            .set(confirmedRole)
-            .where(and(eq(schema.contacts.id, known.id), eq(roleColumn, false)));
-        }
-        return;
-      }
-      const [sameName] = await tx
-        .select({ id: schema.contacts.id })
-        .from(schema.contacts)
-        .where(and(isNull(schema.contacts.sevdeskId), sql`lower(${schema.contacts.name}) = lower(${contact.name})`))
-        .limit(1);
-      if (sameName) {
-        await tx
-          .update(schema.contacts)
-          .set({ sevdeskId: contact.sevdeskId, ...confirmedRole })
-          .where(eq(schema.contacts.id, sameName.id));
-        progress.contactsLinked += 1;
-        return;
-      }
-      await tx.insert(schema.contacts).values({
-        sevdeskId: contact.sevdeskId,
-        // Haben braucht eine Rolle; unklare Kategorien erhalten nur bei Neuanlage die bisherige Kunden-Ausgangsrolle.
-        isCustomer: contact.role !== "supplier",
-        isSupplier: contact.role === "supplier",
-        kundennummer: contact.kundennummer,
-        name: contact.name,
-        strasse: contact.strasse,
-        plz: contact.plz,
-        ort: contact.ort,
-        land: contact.land,
-        email: contact.email,
-        ustId: contact.ustId,
-      });
-      progress.contacts += 1;
-    });
-    await save();
-  }
-
-  // 2. Rechnungen, Gutschriften und Belege; Entwürfe, Vorlagen und Mahnungen bleiben draußen
+/** 2. Rechnungen, Gutschriften, Belege und Aufträge zum Übernehmen; dazu alle Rechnungen, auch Entwürfe */
+async function listSevdeskDocuments(client: SevdeskClient, progress: LexofficeImportProgress, save: Save, signal: AbortSignal) {
   progress.phase = "liste";
   await save(true);
   const listed: Listed[] = [];
@@ -231,7 +145,10 @@ async function runImport(actor: string, importId: string, client: SevdeskClient,
     progress.listed = listed.length;
     await save();
   };
+  // Alle Rechnungen, auch Entwürfe: an den aus einer Vorlage erzeugten liest Schritt 6 ab, wie sie abrechnet
+  const invoices: SevInvoice[] = [];
   for await (const raw of client.invoices()) {
+    invoices.push(raw);
     if (isSevInvoiceImportable(raw)) await add({ kind: "invoice", id: String(raw.id), number: raw.invoiceNumber ?? "", raw });
   }
   for await (const raw of client.creditNotes()) {
@@ -249,14 +166,27 @@ async function runImport(actor: string, importId: string, client: SevdeskClient,
     // Zusätzliche Auftragsdaten dürfen den bisherigen Rechnungs-/Belegimport nicht verhindern.
     progress.failed.push({ lexofficeId: "order", number: "Auftragsdokumente", message: progressMessage(error) });
   }
-  const done = new Set(
-    (await db.select({ id: schema.lexofficeVouchers.lexofficeId }).from(schema.lexofficeVouchers).where(eq(schema.lexofficeVouchers.source, "sevdesk"))).map(
-      (r) => r.id,
-    ),
-  );
+  return { listed, invoices };
+}
 
-  // 3. Je Beleg Positionen und Dateien; Fehler einzelner Belege halten den Lauf nicht auf
+/** 3. Je Beleg Positionen und Dateien; Fehler einzelner Belege halten den Lauf nicht auf */
+async function importListed(
+  actor: string,
+  importId: string,
+  client: SevdeskClient,
+  listed: Listed[],
+  done: Set<string>,
+  doneOrders: Set<string>,
+  progress: LexofficeImportProgress,
+  save: Save,
+  signal: AbortSignal,
+) {
   const importOrderPdf = createOrderPdfImporter(actor, client, signal);
+  const positionen = positionenQuelle(
+    client,
+    listed.filter((i) => !done.has(`${i.kind}/${i.id}`) && !(i.kind === "order" && doneOrders.has(i.id))),
+    listed,
+  );
   progress.phase = "belege";
   await save(true);
   for (const item of listed) {
@@ -267,7 +197,7 @@ async function runImport(actor: string, importId: string, client: SevdeskClient,
     }
     try {
       // false: ein gleichzeitiger Lauf hat den Beleg schon übernommen
-      if (await importVoucher(actor, importId, client, item, progress)) progress.imported += 1;
+      if (await importVoucher(actor, importId, client, item, positionen, progress, signal)) progress.imported += 1;
       else progress.skipped += 1;
       if (item.kind === "order") {
         try {
@@ -288,39 +218,98 @@ async function runImport(actor: string, importId: string, client: SevdeskClient,
     }
     await save();
   }
-  // 4. Einzelzahlungen, auch für schon früher übernommene Belege (#343)
+}
+
+async function runImport(actor: string, importId: string, client: SevdeskClient, progress: LexofficeImportProgress, signal: AbortSignal) {
+  let lastSave = 0;
+  const save = async (force = false) => {
+    if (!force && Date.now() - lastSave < 1000) return;
+    lastSave = Date.now();
+    await db.update(schema.lexofficeImports).set({ progress, updatedAt: new Date() }).where(eq(schema.lexofficeImports.id, importId));
+  };
+
+  await importSevdeskContacts(actor, client, progress, save);
+  // 1a. DATEV-Personenkonten der Kontakte (#472)
+  await importSevdeskPersonenkonten(actor, client, progress, signal);
+
+  // 1b. Artikel (GET /Part) in den Artikelkatalog, verknüpft über die sevDesk-ID
+  await importSevdeskArticles(actor, client, progress, signal);
+
+  // 2. Rechnungen, Gutschriften und Belege; Entwürfe und Vorlagen bleiben draußen, Mahnungen und Voranmeldungen folgen nach 3, nur ins Archiv (#472)
+  const { listed, invoices } = await listSevdeskDocuments(client, progress, save, signal);
+  const done = new Set(
+    (await db.select({ id: schema.lexofficeVouchers.lexofficeId }).from(schema.lexofficeVouchers).where(eq(schema.lexofficeVouchers.source, "sevdesk"))).map(
+      (r) => r.id,
+    ),
+  );
+  // Bereits übernommene Aufträge nur vom Positions-Massenabruf ausnehmen, nicht in done: sonst überspringt importListed den PDF-Nachimport
+  const doneOrders = new Set(
+    (
+      await db.select({ id: schema.legacyOrderDocuments.externalId }).from(schema.legacyOrderDocuments).where(eq(schema.legacyOrderDocuments.source, "sevdesk"))
+    ).map((r) => r.id),
+  );
+
+  // 3. Je Beleg Positionen und Dateien
+  await importListed(actor, importId, client, listed, done, doneOrders, progress, save, signal);
+  await importSevdeskArchiveOnly(actor, importId, client, progress, signal);
+  // Die Datei einer Vorlage brauchen Dauerbeleg und Belege aus der Vorlage; sevDesk liefert sie je Lauf nur einmal
+  const templateFiles = new Map<string, Promise<SevFile | null>>();
+  const templateFile = (documentId: string) => {
+    if (!templateFiles.has(documentId)) templateFiles.set(documentId, client.document(documentId));
+    return templateFiles.get(documentId)!;
+  };
+  // 4. Vorlagen wiederkehrender Belege als angehaltene Dauerbelege (#472)
+  const knownTemplates = new Set(
+    (await db.select({ id: schema.recurringDocuments.sevdeskId }).from(schema.recurringDocuments)).flatMap((r) => (r.id ? [r.id] : [])),
+  );
+  await importSevdeskRecurringVouchers(actor, client, progress, signal, knownTemplates, templateFile);
+  // 5. Datei der Vorlage für Belege aus wiederkehrenden Belegen, auch für früher übernommene (#472)
+  // Belege, die sevDesk jetzt mit eigener Datei liefert, auch wenn die Archivkopie aus einem früheren Lauf keine hat
+  const withOwnFile = new Set(listed.filter((i) => i.kind === "voucher" && i.raw.document?.id != null && String(i.raw.document.id) !== "").map((i) => i.id));
+  await importSevdeskTemplateFiles(actor, importId, client, progress, signal, withOwnFile, templateFile);
+  // 5b. Dateistand früherer Belege: fehlende Dateien erneut abrufen, später in sevDesk hochgeladene nachladen, Abrufe vor #345 einordnen
+  const listedDocuments = new Map(
+    listed
+      .filter((i) => i.kind === "voucher")
+      .map((i) => [i.id, i.raw.document?.id == null || String(i.raw.document.id) === "" ? null : String(i.raw.document.id)]),
+  );
+  await checkSevdeskFiles(actor, importId, client, progress, signal, listedDocuments);
+  await save(true);
+  // 6. Einzelzahlungen, auch für schon früher übernommene Belege (#343)
   await importSevdeskPayments(actor, importId, client, progress, signal);
+  // 6b. Alle Bankumsätze ins Archiv, auch ohne Zuordnung zu einem Beleg (#472)
+  await importSevdeskBankTransactions(actor, importId, client, progress, signal);
+  // 7. Kontostamm der Buchungskonten von Gutschriften, ebenso für früher übernommene (#472)
+  await importSevdeskAccountingTypes(actor, importId, client, progress, signal);
+  // 8. Vorlagen wiederkehrender Rechnungen, pausiert (#472)
+  await importSevdeskRecurringInvoices(actor, importId, client, invoices, progress, signal);
   await save(true);
 }
 
-async function importVoucher(actor: string, importId: string, client: SevdeskClient, item: Listed, progress: LexofficeImportProgress): Promise<boolean> {
-  if (item.kind === "order") return importOrder(actor, importId, client, item.raw);
+async function importVoucher(
+  actor: string,
+  importId: string,
+  client: SevdeskClient,
+  item: Listed,
+  positionen: PositionenQuelle,
+  progress: LexofficeImportProgress,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (item.kind === "order") return importOrder(actor, importId, client, item.raw, (id) => positionen.order(id, item.raw.sumNet));
   let mapped: SevMappedVoucher;
   let positions: unknown[];
-  const files: { role: "pdf" | "xml" | "anhang"; fileId: string | null; file: SevFile }[] = [];
   if (item.kind === "invoice") {
-    const pos = await client.invoicePositions(item.id);
-    positions = pos;
-    mapped = mapSevInvoice(item.raw, pos);
-    const pdf = await client.invoicePdf(item.id);
-    if (pdf) files.push({ role: "pdf", fileId: null, file: pdf });
-    const xml = await client.invoiceXml(item.id);
-    if (xml) files.push({ role: "xml", fileId: null, file: xml });
+    const pos = await positionen.invoice(item.id, item.raw.sumNet);
+    [positions, mapped] = [pos, mapSevInvoice(item.raw, pos)];
   } else if (item.kind === "creditnote") {
-    const pos = await client.creditNotePositions(item.id);
-    positions = pos;
-    mapped = mapSevCreditNote(item.raw, pos);
-    const pdf = await client.creditNotePdf(item.id);
-    if (pdf) files.push({ role: "pdf", fileId: null, file: pdf });
+    const pos = await positionen.creditnote(item.id, item.raw.sumNet);
+    [positions, mapped] = [pos, mapSevCreditNote(item.raw, pos)];
   } else {
-    const pos = await client.voucherPositions(item.id);
-    positions = pos;
-    mapped = mapSevVoucher(item.raw, pos);
-    for (const fileId of mapped.voucher.fileIds) {
-      const file = await client.document(fileId);
-      if (file) files.push({ role: "anhang", fileId, file });
-    }
+    const pos = await positionen.voucher(item.id, item.raw.sumNet);
+    [positions, mapped] = [pos, mapSevVoucher(item.raw, pos)];
   }
+  // Dateien und ihr Stand (#345): Rechnung und Gutschrift brauchen ihr PDF, ein Beleg genau die Datei aus `document`
+  const { files, finding } = await fetchSevdeskFiles(client, item.kind, item.id, item.raw, signal);
   const { voucher, payment } = mapped;
 
   return withActor(actor, async (tx) => {
@@ -363,6 +352,7 @@ async function importVoucher(actor: string, importId: string, client: SevdeskCli
       })),
     );
     if (!row) return false;
+    await recordSevdeskFinding(tx, row.id, finding, actor, importId);
     progress.files += row.files;
     return true;
   });

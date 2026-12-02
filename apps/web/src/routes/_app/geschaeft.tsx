@@ -11,7 +11,7 @@ import { KundenCards, MarkeCard } from "../../components/geschaeft/MarkeCard.tsx
 import { PostenCard } from "../../components/geschaeft/PostenCard.tsx";
 import { WarenCard } from "../../components/geschaeft/WarenCard.tsx";
 import { NoticeBanner } from "../../components/NoticeBanner.tsx";
-import { ScrollTable } from "../../components/ScrollTable.tsx";
+import { ScrollBox, ScrollTable } from "../../components/ScrollTable.tsx";
 import { useAction } from "../../lib/use-action.ts";
 import { assignBeleg, getGeschaeft } from "../../server/functions/geschaeft.ts";
 import styles from "../../styles/auswertungen.css?url";
@@ -57,7 +57,7 @@ function ZweigTabelle({ uebersicht }: { uebersicht: Uebersicht }) {
       <p className="small muted" style={{ margin: "4px 0 12px" }}>
         Einnahmen minus Ausgaben, netto nach Belegdatum. Darunter klein: Einnahmen und Ausgaben.
       </p>
-      <div className="table-scroll">
+      <ScrollBox label="Ergebnis je Zweig und Jahr">
         <ScrollTable className="report-table">
           <caption className="visually-hidden">Ergebnis je Zweig und Jahr</caption>
           <thead>
@@ -102,7 +102,7 @@ function ZweigTabelle({ uebersicht }: { uebersicht: Uebersicht }) {
             </tr>
           </tfoot>
         </ScrollTable>
-      </div>
+      </ScrollBox>
     </section>
   );
 }
@@ -130,7 +130,7 @@ function BereichTabelle({ uebersicht, gewaehlt, jahr }: { uebersicht: Uebersicht
       <p className="small muted" style={{ margin: "4px 0 12px" }}>
         Ein Klick auf eine Zahl zeigt die Belege dahinter.
       </p>
-      <div className="table-scroll">
+      <ScrollBox label="Ergebnis je Bereich und Jahr">
         <ScrollTable className="report-table">
           <caption className="visually-hidden">Ergebnis je Bereich und Jahr, nach Zweigen gruppiert</caption>
           <thead>
@@ -195,7 +195,7 @@ function BereichTabelle({ uebersicht, gewaehlt, jahr }: { uebersicht: Uebersicht
             );
           })}
         </ScrollTable>
-      </div>
+      </ScrollBox>
     </section>
   );
 }

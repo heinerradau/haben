@@ -1,13 +1,7 @@
-import {
-  DEGRESSIVE_PERIODS_TEXT,
-  ELEKTRO_STAFFEL,
-  elektroCumulative,
-  formatDegressiveRate,
-  isElektroDate,
-  MEMO_VALUE,
-  maxDegressiveRate,
-} from "./afa-methoden.ts";
-import type { Cents } from "./money.ts";
+import { AssetError, linearSpecialSchedule, specialDepreciationIssues, type SpecialDepreciationAmount } from "./afa-sonder.ts";
+import { DEGRESSIVE_PERIODS_TEXT, formatDegressiveRate, isElektroDate, MEMO_VALUE, maxDegressiveRate } from "./afa-methoden.ts";
+import { monthIndex, planEnds, stepSchedule } from "./afa-stufenplan.ts";
+import type { BasisPoints, Cents } from "./money.ts";
 import type { Kontenrahmen } from "./posting.ts";
 
 /**
@@ -67,9 +61,23 @@ export const ASSET_ACCOUNTS = {
     sammelposten: "0485",
     afa: "4830",
     afaKfz: "4832",
+    sonderAfa: "4851",
+    sonderAfaKfz: "4852",
+    // DATEV-Dokument 1000182: AHK-Kuerzung nach § 7g Abs. 2, getrennt nach Kfz.
+    iabHerabsetzung: "4853",
+    iabHerabsetzungKfz: "4854",
     afaGwg: "4855",
     afaSammelposten: "4862",
+    // DATEV 2026: Anlagenabgänge Sachanlagen, Restbuchwert bei Buchverlust (2310) bzw. Buchgewinn (2315); ohne Erlös
+    // (Verschrottung, Verkauf per Rechnung) bucht Haben 2310, bei einer Entnahme entscheidet der Entnahmewert (afa-entnahme.ts)
     restbuchwert: "2310",
+    restbuchwertGewinn: "2315",
+    // Entnahme (#1970): „Erlöse aus Verkäufen Sachanlagevermögen“ mit bzw. ohne 19 % USt, bei Buchgewinn bzw. Buchverlust
+    entnahme: { mitUstGewinn: "8820", mitUstVerlust: "8801", ohneUstGewinn: "8829", ohneUstVerlust: "8800" },
+    // Verkauf per Rechnung (#2022): „Erlöse aus Verkäufen Sachanlagevermögen“ je Steuer der Rechnung, bei Buchgewinn (das
+    // bucht Haben) bzw. Buchverlust (DATEV-Kontenrahmen 2026); 19 % USt, steuerfrei § 4 Nr. 1a bzw. 1b UStG, sonst ohne USt
+    verkauf: { ust19: "8820", ausfuhr: "8827", igLieferung: "8828", sonstige: "8829" },
+    verkaufVerlust: { ust19: "8801", ausfuhr: "8807", igLieferung: "8808", sonstige: "8800" },
   },
   SKR04: {
     // DATEV-Kontenrahmen SKR04 2026: 0560 „Sonstige Transportmittel“ neben 0520 Pkw und 0540 Lkw
@@ -78,9 +86,17 @@ export const ASSET_ACCOUNTS = {
     sammelposten: "0675",
     afa: "6220",
     afaKfz: "6222",
+    sonderAfa: "6241",
+    sonderAfaKfz: "6242",
+    iabHerabsetzung: "6243",
+    iabHerabsetzungKfz: "6244",
     afaGwg: "6260",
     afaSammelposten: "6264",
     restbuchwert: "6895",
+    restbuchwertGewinn: "4855",
+    entnahme: { mitUstGewinn: "4845", mitUstVerlust: "6885", ohneUstGewinn: "4849", ohneUstVerlust: "6889" },
+    verkauf: { ust19: "4845", ausfuhr: "4844", igLieferung: "4848", sonstige: "4849" },
+    verkaufVerlust: { ust19: "6885", ausfuhr: "6884", igLieferung: "6888", sonstige: "6889" },
   },
 } as const;
 
@@ -92,11 +108,24 @@ export const ASSET_ACCOUNT_NAMES: Record<Kontenrahmen, Record<string, string>> =
     "0480": "Geringwertige Wirtschaftsgüter",
     "0485": "Wirtschaftsgüter Sammelposten",
     "0490": "Sonstige Betriebs- und Geschäftsausstattung",
-    "2310": "Anlagenabgänge Sachanlagen (Restbuchwert)",
+    "2310": "Anlagenabgänge Sachanlagen (Restbuchwert bei Buchverlust)",
+    "2315": "Anlagenabgänge Sachanlagen (Restbuchwert bei Buchgewinn)",
     "4830": "Abschreibungen auf Sachanlagen",
     "4832": "Abschreibungen auf Kfz",
+    "4851": "Sonderabschreibungen nach § 7g EStG",
+    "4852": "Sonderabschreibungen auf Kfz nach § 7g EStG",
+    "4853": "Herabsetzung der Anschaffungskosten nach § 7g EStG",
+    "4854": "Herabsetzung der Anschaffungskosten nach § 7g EStG für Kfz",
     "4855": "Sofortabschreibung geringwertiger Wirtschaftsgüter",
     "4862": "Abschreibungen auf den Sammelposten",
+    "8800": "Erlöse aus Verkäufen Sachanlagevermögen (bei Buchverlust)",
+    "8801": "Erlöse aus Verkäufen Sachanlagevermögen 19 % USt (bei Buchverlust)",
+    "8807": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1a UStG (bei Buchverlust)",
+    "8808": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1b UStG (bei Buchverlust)",
+    "8820": "Erlöse aus Verkäufen Sachanlagevermögen 19 % USt (bei Buchgewinn)",
+    "8827": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1a UStG (bei Buchgewinn)",
+    "8828": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1b UStG (bei Buchgewinn)",
+    "8829": "Erlöse aus Verkäufen Sachanlagevermögen (bei Buchgewinn)",
   },
   SKR04: {
     "0520": "Pkw",
@@ -105,11 +134,24 @@ export const ASSET_ACCOUNT_NAMES: Record<Kontenrahmen, Record<string, string>> =
     "0670": "Geringwertige Wirtschaftsgüter",
     "0675": "Wirtschaftsgüter Sammelposten",
     "0690": "Sonstige Betriebs- und Geschäftsausstattung",
+    "4844": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1a UStG (bei Buchgewinn)",
+    "4845": "Erlöse aus Verkäufen Sachanlagevermögen 19 % USt (bei Buchgewinn)",
+    "4848": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1b UStG (bei Buchgewinn)",
+    "4849": "Erlöse aus Verkäufen Sachanlagevermögen (bei Buchgewinn)",
+    "4855": "Anlagenabgänge Sachanlagen (Restbuchwert bei Buchgewinn)",
     "6220": "Abschreibungen auf Sachanlagen",
     "6222": "Abschreibungen auf Kfz",
+    "6241": "Sonderabschreibungen nach § 7g EStG",
+    "6242": "Sonderabschreibungen auf Kfz nach § 7g EStG",
+    "6243": "Herabsetzung der Anschaffungskosten nach § 7g EStG",
+    "6244": "Herabsetzung der Anschaffungskosten nach § 7g EStG für Kfz",
     "6260": "Sofortabschreibung geringwertiger Wirtschaftsgüter",
     "6264": "Abschreibungen auf den Sammelposten",
-    "6895": "Anlagenabgänge Sachanlagen (Restbuchwert)",
+    "6884": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1a UStG (bei Buchverlust)",
+    "6885": "Erlöse aus Verkäufen Sachanlagevermögen 19 % USt (bei Buchverlust)",
+    "6888": "Erlöse aus Verkäufen Sachanlagevermögen steuerfrei § 4 Nr. 1b UStG (bei Buchverlust)",
+    "6889": "Erlöse aus Verkäufen Sachanlagevermögen (bei Buchverlust)",
+    "6895": "Anlagenabgänge Sachanlagen (Restbuchwert bei Buchverlust)",
   },
 };
 
@@ -143,7 +185,7 @@ export interface ScheduleAsset {
   /** Art, für die Prüfung der Methode (Elektrofahrzeug nur bei Fahrzeugen); ohne Angabe ungeprüft */
   kind?: AssetKind;
   /** Nur bei degressiv: Satz in Basispunkten (3000 = 30 %) */
-  degressiveRate?: number | null;
+  degressiveRate?: BasisPoints | null;
   /** Nur bei degressiv: ab diesem Jahr linear, auch wenn die degressive AfA noch höher wäre (§ 7 Abs. 3 Satz 1 EStG) */
   linearFromYear?: number | null;
   /** Erinnerungswert von 1 € bis zum Abgang */
@@ -152,6 +194,7 @@ export interface ScheduleAsset {
   opening?: { date: string; bookValue: Cents } | null;
   /** Ausgeschieden (Verkauf, Entnahme, Verschrottung); im Monat des Abgangs wird noch abgeschrieben */
   disposalDate?: string | null;
+  specialDepreciation?: readonly SpecialDepreciationAmount[];
 }
 
 export interface ScheduleYear {
@@ -161,15 +204,14 @@ export interface ScheduleYear {
   /** Zugang im Jahr der Anschaffung */
   addition: Cents;
   depreciation: Cents;
+  specialDepreciation?: Cents;
   /** Restbuchwert beim Abgang, wird als Aufwand gebucht */
   disposal: Cents;
   /** Buchwert am Jahresende */
   closing: Cents;
 }
 
-export class AssetError extends Error {}
-
-const monthIndex = (date: string) => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7)) - 1;
+export { AssetError } from "./afa-sonder.ts";
 
 /** Prüft die Eingaben; leer = in Ordnung */
 export function assetIssues(asset: ScheduleAsset): string[] {
@@ -190,7 +232,22 @@ export function assetIssues(asset: ScheduleAsset): string[] {
     if (asset.disposalDate < start) issues.push("Abgang liegt vor der Anschaffung bzw. Übernahme");
   }
   issues.push(...methodIssues(asset));
-  if (issues.length === 0 && asset.opening && (asset.method === "degressiv" || asset.method === "elektro")) issues.push(...takeoverIssues(asset));
+  if (asset.specialDepreciation?.length) {
+    issues.push(...specialDepreciationIssues(asset.acquisitionDate, asset.cost, asset.specialDepreciation));
+    // § 7g Abs. 6 Nr. 2 EStG: https://www.gesetze-im-internet.de/estg/__7g.html
+    const acquisitionYear = Number(asset.acquisitionDate.slice(0, 4));
+    if (asset.disposalDate && Number(asset.disposalDate.slice(0, 4)) <= acquisitionYear + 1 && asset.specialDepreciation.some(({ amount }) => amount > 0)) {
+      issues.push("Sonder-AfA setzt voraus, dass die Anlage bis zum Ende des Folgejahres im Betrieb verbleibt");
+    }
+    if (!usesUsefulLife(asset.method)) {
+      issues.push("Sonder-AfA wird derzeit nur bei linearer oder degressiver AfA berechnet");
+    }
+  }
+  if (asset.opening && asset.specialDepreciation?.length) {
+    if (!asset.opening.date.endsWith("-01-01")) issues.push("Sonder-AfA bei Übernahme nur zum 1. Januar");
+  } else if (issues.length === 0 && asset.opening && (asset.method === "degressiv" || asset.method === "elektro")) {
+    issues.push(...takeoverIssues(asset));
+  }
   return issues;
 }
 
@@ -250,7 +307,15 @@ function takeoverIssues(asset: ScheduleAsset): string[] {
 export function depreciationSchedule(asset: ScheduleAsset, untilYear?: number): ScheduleYear[] {
   const issues = assetIssues(asset);
   if (issues.length > 0) throw new AssetError(issues.join(", "));
-  if (asset.method === "degressiv" || asset.method === "elektro") return stepSchedule(asset, untilYear);
+  if (asset.opening) {
+    const transferYear = Number(asset.opening.date.slice(0, 4));
+    if (asset.specialDepreciation?.some(({ year, amount }) => year < transferYear && amount > 0)) {
+      return depreciationSchedule({ ...asset, opening: null }, untilYear).filter(({ year }) => year >= transferYear);
+    }
+  }
+  if (asset.method === "linear" && asset.specialDepreciation?.some(({ amount }) => amount > 0))
+    return linearSpecialSchedule(asset, untilYear, depreciationSchedule);
+  if (asset.method === "degressiv" || asset.method === "elektro") return stepSchedule(asset, untilYear, depreciationSchedule);
   const memo = asset.memoValue ? MEMO_VALUE : 0;
 
   const start = asset.opening?.date ?? asset.acquisitionDate;
@@ -287,68 +352,6 @@ export function depreciationSchedule(asset: ScheduleAsset, untilYear?: number): 
     let closing = opening + addition - depreciation;
     let disposal = 0;
     if (disposalYear === year && asset.method !== "sammelposten") {
-      disposal = closing;
-      closing = 0;
-    }
-    rows.push({ year, opening, addition, depreciation, disposal, closing });
-    bookValue = closing;
-    if (planEnds(closing, memo, year, disposalYear, untilYear)) break;
-  }
-  return rows;
-}
-
-/** Ende des Plans: Buchwert 0, beim Erinnerungswert das letzte gewünschte Jahr ohne ausstehenden Abgang */
-function planEnds(closing: Cents, memo: Cents, year: number, disposalYear: number | null, untilYear: number | undefined): boolean {
-  if (closing === 0 || year >= 2200) return true;
-  return closing <= memo && disposalYear === null && year >= (untilYear ?? year);
-}
-
-/**
- * Degressive und Elektro-AfA, Jahr für Jahr vom Buchwert aus.
- * - Degressiv: Satz × Buchwert am Jahresanfang × Monate / 12, im Anschaffungs- und im Abgangsjahr zeitanteilig
- *   (§ 7 Abs. 2 Satz 3 i. V. m. Abs. 1 Satz 4 EStG; R 7.4 Abs. 8 EStR). Linear (Buchwert / Restnutzungsdauer) ab dem
- *   Jahr, in dem das mindestens so viel ist, oder ab linearFromYear, danach nie zurück (§ 7 Abs. 3 EStG).
- * - Elektro: Staffel nach § 7 Abs. 2a EStG ohne Zwölftelung im Anschaffungsjahr (Satz 3); im Abgangsjahr zeitanteilig
- *   bis zum Abgangsmonat (R 7.4 Abs. 8 EStR, konservativ wie bei der linearen AfA).
- */
-function stepSchedule(asset: ScheduleAsset, untilYear: number | undefined): ScheduleYear[] {
-  const start = asset.opening?.date ?? asset.acquisitionDate;
-  const firstYear = Number(start.slice(0, 4));
-  const acquisitionYear = Number(asset.acquisitionDate.slice(0, 4));
-  const disposalMonth = asset.disposalDate ? monthIndex(asset.disposalDate) : null;
-  const disposalYear = asset.disposalDate ? Number(asset.disposalDate.slice(0, 4)) : null;
-  const memo = asset.memoValue ? MEMO_VALUE : 0;
-  let switched = false;
-
-  const elektro = (year: number, available: Cents): Cents => {
-    const k = year - acquisitionYear;
-    const planned = k >= ELEKTRO_STAFFEL.length - 1 ? available - memo : elektroCumulative(asset.cost, k) - elektroCumulative(asset.cost, k - 1);
-    const months = disposalYear === year ? disposalMonth! - year * 12 + 1 : 12;
-    return Math.round((planned * months) / 12);
-  };
-  const degressive = (year: number, available: Cents): Cents => {
-    const firstMonth = Math.max(year * 12, monthIndex(start));
-    const months = Math.min(year * 12 + 11, disposalMonth ?? Infinity) - firstMonth + 1;
-    const remaining = asset.usefulLifeMonths! - (firstMonth - monthIndex(asset.acquisitionDate));
-    if (months <= 0) return 0;
-    if (remaining <= months) return available - memo;
-    const linearAmount = Math.round((available * months) / remaining);
-    const degressiveAmount = Math.round((available * asset.degressiveRate! * months) / 120_000);
-    if (!switched && ((asset.linearFromYear != null && year >= asset.linearFromYear) || linearAmount >= degressiveAmount)) switched = true;
-    return switched ? linearAmount : degressiveAmount;
-  };
-  const amount = asset.method === "elektro" ? elektro : degressive;
-
-  const rows: ScheduleYear[] = [];
-  let bookValue = asset.opening ? asset.opening.bookValue : 0;
-  for (let year = firstYear; ; year++) {
-    const addition = !asset.opening && year === firstYear ? asset.cost : 0;
-    const opening = bookValue;
-    const available = opening + addition;
-    const depreciation = Math.max(0, Math.min(amount(year, available), available - memo));
-    let closing = available - depreciation;
-    let disposal = 0;
-    if (disposalYear === year) {
       disposal = closing;
       closing = 0;
     }

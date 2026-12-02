@@ -1,23 +1,20 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { closeYear, jahresabschluss } from "../modules/jahresabschluss/index.ts";
+import { elsterClient, elsterMode, loadActiveCertificate } from "../modules/elster/index.ts";
 import {
+  abschlussVermerkSchema,
   bilanzVermerkeFuer,
-  closeYear,
+  ebilanzOverview,
   hinterlegungStand,
-  jahresabschluss,
+  nimmAbschlussVermerkZurueck,
   restlaufzeitenAnsicht,
   restlaufzeitenSchema,
   saveRestlaufzeiten,
-} from "../modules/buchhaltung/index.ts";
-import { elsterClient, elsterMode, loadActiveCertificate } from "../modules/elster/index.ts";
-import {
-  bookSteuerrueckstellungen,
-  ebilanzOverview,
-  kapgAngabenSchema,
-  kapgSteuernJahr,
-  saveKapgAngaben,
   submitEbilanz,
+  vermerkeAbschluss,
 } from "../modules/jahreserklaerung/index.ts";
+import { bookSteuerrueckstellungen, kapgAngabenSchema, kapgSteuernJahr, saveKapgAngaben } from "../modules/koerperschaft/index.ts";
 import { env } from "../env.ts";
 import { authMiddleware } from "../middleware.ts";
 import { today } from "../today.ts";
@@ -40,6 +37,7 @@ export const getJahresabschluss = createServerFn({ method: "GET" })
     const vermerke = abschluss.kapitalgesellschaft ? (await bilanzVermerkeFuer(data, abschluss.kontenrahmen)).jahr : [];
     return {
       ...abschluss,
+      today: now,
       vermerke,
       restlaufzeiten,
       ebilanz,
@@ -60,10 +58,13 @@ export const closeYearFn = createServerFn({ method: "POST" })
 
 export const submitEbilanzFn = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(z.object({ year: yearSchema, kind: z.enum(["validate", "test", "send"]), pin: z.string().max(64).optional() }))
+  .validator(
+    z.object({ year: yearSchema, kind: z.enum(["validate", "test", "send"]), pin: z.string().max(64).optional(), berichtigung: z.boolean().optional() }),
+  )
   .handler(async ({ data, context }) => {
     const result = await submitEbilanz(context.user.id, data.year, elsterClient(), {
       kind: data.kind,
+      berichtigung: data.berichtigung,
       pin: data.pin,
       herstellerId: env().ELSTER_HERSTELLER_ID,
       today: today(),
@@ -85,3 +86,18 @@ export const saveRestlaufzeitenFn = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(z.object({ year: yearSchema, angaben: restlaufzeitenSchema }))
   .handler(({ data, context }) => saveRestlaufzeiten(context.user.id, data.year, data.angaben));
+
+const abschlussVermerkArt = z.enum(["ebilanz", "hinterlegung"]);
+
+/** E-Bilanz außerhalb von Haben übermittelt bzw. Bilanz hinterlegt vermerken (#2174) */
+export const vermerkeAbschlussFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({ year: yearSchema, art: abschlussVermerkArt, vermerk: abschlussVermerkSchema }))
+  .handler(async ({ data, context }) => {
+    await vermerkeAbschluss(context.user.id, data.year, data.art, data.vermerk, today());
+  });
+
+export const nimmAbschlussVermerkZurueckFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({ year: yearSchema, art: abschlussVermerkArt }))
+  .handler(({ data, context }) => nimmAbschlussVermerkZurueck(context.user.id, data.year, data.art));

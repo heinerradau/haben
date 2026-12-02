@@ -1,7 +1,11 @@
 import { formatEuro } from "@haben/core";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
+import { AccountingTypeDecision } from "../../../components/archiv/AccountingTypeDecision.tsx";
+import { FileStateCard, MissingFileBanner } from "../../../components/archiv/Dateistand.tsx";
 import { LEGACY_TYPES } from "../../../components/archiv/LegacyVouchers.tsx";
+import { Optionsfelder } from "../../../components/Optionsfelder.tsx";
+import { legacySource } from "../../../lib/altbestand.ts";
 import { formatDate, formatDateTime } from "../../../lib/format.ts";
 import { getLegacyVoucher } from "../../../server/functions/archive.ts";
 import styles from "../../../styles/archiv.css?url";
@@ -25,20 +29,14 @@ const PAYMENT_STATUS: Record<string, string> = {
   partlyPaid: "teilweise bezahlt",
 };
 
-const SOURCE = {
-  lexoffice: { name: "Lexoffice", product: "Lexware Office" },
-  sevdesk: { name: "sevDesk", product: "sevDesk" },
-  buchhaltungsbutler: { name: "BuchhaltungsButler", product: "BuchhaltungsButler" },
-  accountable: { name: "Accountable", product: "Accountable" },
-  import: { name: "JSON-Import", product: "Quellprogramm" },
-} as const;
-
 function LegacyVoucherPage() {
-  const { voucher, files } = Route.useLoaderData();
-  const [selected, setSelected] = useState(files.find((f) => f.role === "pdf")?.id ?? files[0]?.id ?? null);
+  const { voucher, files, dunnings, fileState } = Route.useLoaderData();
+  // Die eigene Datei vor der Datei einer Vorlage, auch wenn sie erst später nachgeladen wurde
+  const [selected, setSelected] = useState(files.find((f) => f.role === "pdf")?.id ?? files.find((f) => f.role === "anhang")?.id ?? files[0]?.id ?? null);
   const file = files.find((f) => f.id === selected) ?? null;
   const src = file ? `/api/altbeleg/${file.id}` : null;
-  const source = voucher.source === "import" ? { name: voucher.sourceName || "JSON-Import", product: "Quellprogramm" } : SOURCE[voucher.source];
+  const source = legacySource(voucher.source, voucher.sourceName);
+  const reloadIssue = fileState.status === "anhang_fehlt" || !file ? fileState.reloadIssue : null;
   return (
     <>
       <div className="page-head">
@@ -54,23 +52,37 @@ function LegacyVoucherPage() {
       </div>
       <div className="grid-main">
         <section className="card stack" aria-label="Datei">
-          {files.length > 1 && (
-            <div className="archive-filter" role="group" aria-label="Datei wählen">
-              {files.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className={f.id === selected ? "chip active" : "chip"}
-                  aria-pressed={f.id === selected}
-                  onClick={() => setSelected(f.id)}
-                >
-                  {f.role === "xml" ? "E-Rechnung (XML)" : f.filename}
-                </button>
-              ))}
-            </div>
+          {files.length > 1 && selected && (
+            <Optionsfelder
+              label="Angezeigte Datei"
+              options={files.map((f) => ({
+                value: f.id,
+                label: `${f.role === "xml" ? "E-Rechnung (XML)" : f.role === "vorlage" ? `${f.filename} (aus der Vorlage)` : f.filename}${f.reloadedAt && f.role !== "vorlage" ? " (nachgeladen)" : ""}`,
+              }))}
+              value={selected}
+              onChange={setSelected}
+            />
+          )}
+          {reloadIssue && <div className={`banner ${fileState.status === "abruf_fehlgeschlagen" ? "banner-danger" : "banner-info"}`}>{reloadIssue}</div>}
+          {file?.role === "vorlage" && (
+            <p className="small muted" style={{ margin: 0 }}>
+              Aus der Vorlage: {source.product} führt die Datei nur an der Vorlage des wiederkehrenden Belegs, nicht am einzelnen Beleg.
+            </p>
+          )}
+          {file?.reloadedAt && (
+            <p className="small muted" style={{ margin: 0 }}>
+              Nachgeladen am {formatDateTime(file.reloadedAt)}. Die übrigen Angaben stammen aus dem ersten Import.
+            </p>
           )}
           {!file || !src ? (
-            <div className="banner banner-info">Zu diesem Beleg hat {source.product} keine Datei geliefert.</div>
+            !reloadIssue && (
+              <MissingFileBanner
+                status={fileState.status}
+                product={source.product}
+                grund={fileState.ohneBelegGrund}
+                bestaetigbar={fileState.canConfirmWithoutFile}
+              />
+            )
           ) : file.mimeType === "application/pdf" ? (
             <iframe className="doc-preview" src={`${src}#view=Fit`} title={`Datei ${file.filename}`} />
           ) : file.mimeType.startsWith("image/") ? (
@@ -89,6 +101,7 @@ function LegacyVoucherPage() {
             <h2 id="facts-heading" style={{ margin: 0 }}>
               Angaben
             </h2>
+            <AccountingTypeDecision voucher={voucher} />
             <dl className="facts">
               <dt>Kontakt</dt>
               <dd>
@@ -123,18 +136,34 @@ function LegacyVoucherPage() {
                 <TaxRow key={t.rate} rate={t.rate} net={t.net} tax={t.tax} />
               ))}
               <dt>Brutto</dt>
-              <dd className="mono" style={{ fontWeight: 600 }}>
+              <dd className="amount" style={{ fontWeight: 600 }}>
                 {formatEuro(voucher.gross)}
                 {voucher.currency !== "EUR" ? ` (${voucher.currency})` : ""}
               </dd>
             </dl>
             {voucher.categories.length > 0 && <div className="small muted">Kategorie: {voucher.categories.map((c) => c.name || c.categoryId).join(", ")}</div>}
+            {/* Tags aus sevDesk, nur zum Lesen, bis Haben eigene hat (#2377) */}
+            {voucher.tags.length > 0 && (
+              <div className="small muted">
+                Tags in {source.name}: {voucher.tags.join(", ")}
+              </div>
+            )}
             {voucher.remark && (
               <p className="small" style={{ margin: 0 }}>
                 {voucher.remark}
               </p>
             )}
           </section>
+          <FileStateCard
+            voucherId={voucher.id}
+            fileState={fileState}
+            product={source.product}
+            facts={[
+              { label: "Kontakt", value: voucher.contactName || "–" },
+              { label: "Datum", value: formatDate(voucher.date) },
+              { label: "Betrag", value: formatEuro(voucher.gross), strong: true },
+            ]}
+          />
           {voucher.payment && (
             <section className="card stack" aria-labelledby="payment-heading">
               <h2 id="payment-heading" style={{ margin: 0 }}>
@@ -153,9 +182,37 @@ function LegacyVoucherPage() {
                 <div key={i} className="history-row small">
                   <span>{formatDate(item.date)}</span>
                   <span className="muted">{item.account ?? item.type}</span>
-                  <span className="mono">{formatEuro(item.amount)}</span>
+                  <span className="amount">{formatEuro(item.amount)}</span>
                 </div>
               ))}
+            </section>
+          )}
+          {dunnings.length > 0 && (
+            <section className="card stack" aria-labelledby="dunning-heading">
+              <h2 id="dunning-heading" style={{ margin: 0 }}>
+                Mahnungen
+              </h2>
+              {dunnings.map((d) => (
+                <div key={d.id} className="history-row small">
+                  <span>{formatDate(d.date)}</span>
+                  <span className="muted">
+                    {d.level ? `Stufe ${d.level}` : "Stufe unbekannt"}
+                    {d.dueDate ? `, Frist ${formatDate(d.dueDate)}` : ""}
+                    {d.files[0] && (
+                      <>
+                        {" · "}
+                        <a href={`/api/archiv/mahnungsdatei/${d.files[0].id}`} target="_blank" rel="noreferrer">
+                          PDF
+                        </a>
+                      </>
+                    )}
+                  </span>
+                  <span className="amount">{d.total == null ? "–" : formatEuro(d.total)}</span>
+                </div>
+              ))}
+              <p className="small muted" style={{ margin: 0 }}>
+                Aus {source.name} archiviert; ohne Wirkung auf Umsatz, Steuer und offene Posten.
+              </p>
             </section>
           )}
           <p className="small muted" style={{ margin: 0 }}>
@@ -172,9 +229,9 @@ function TaxRow({ rate, net, tax }: { rate: number; net: number; tax: number }) 
   return (
     <>
       <dt>Netto {percent}</dt>
-      <dd className="mono">{formatEuro(net)}</dd>
+      <dd className="amount">{formatEuro(net)}</dd>
       <dt>USt {percent}</dt>
-      <dd className="mono">{formatEuro(tax)}</dd>
+      <dd className="amount">{formatEuro(tax)}</dd>
     </>
   );
 }

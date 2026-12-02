@@ -1,6 +1,7 @@
 import { HeadContent, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
 import { useEffect, type ReactNode } from "react";
-import { THEME_SCRIPT } from "../lib/theme.ts";
+import { syncThemeColor, THEME_SCRIPT } from "../lib/theme.ts";
+import { NAV_SCRIPT } from "../lib/nav-rail.ts";
 import styles from "../styles.css?url";
 
 export const Route = createRootRoute({
@@ -8,6 +9,7 @@ export const Route = createRootRoute({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
+      // Navigation von Wald hell; im Browser setzt syncThemeColor die Farbe der gewählten Navigation
       { name: "theme-color", content: "#16211C" },
       { title: "Haben" },
     ],
@@ -30,13 +32,14 @@ function Document({ children }: { children: ReactNode }) {
   useEffect(() => {
     if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js").catch(() => {});
   }, []);
+  useEffect(syncThemeColor, []);
   return (
-    // data-theme setzt das Skript vor dem Hydrieren; der Server kennt die Wahl nicht
+    // data-theme und data-mode setzt das Skript vor dem Hydrieren; der Server kennt die Wahl nicht
     <html lang="de" suppressHydrationWarning>
       <head>
-        {/* Theme vor dem ersten Zeichnen setzen, sonst blitzt das Standardschema auf */}
-        {/* biome-ignore lint/security/noDangerouslySetInnerHtml: festes Skript aus dem Quelltext, keine Eingaben */}
-        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+        {/* Theme und Seitenleisten-Breite vor dem ersten Zeichnen setzen, sonst blitzt oder springt die Oberfläche */}
+        {/* biome-ignore lint/security/noDangerouslySetInnerHtml: feste Skripte aus dem Quelltext, keine Eingaben */}
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT + NAV_SCRIPT }} />
         <HeadContent />
       </head>
       <body>

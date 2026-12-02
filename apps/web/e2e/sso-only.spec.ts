@@ -3,6 +3,8 @@ import { expect, type Page, test } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import postgres from "postgres";
 import { spawn } from "node:child_process";
+import { serverEnvironment } from "./server-env.ts";
+import { abgearbeitet } from "./warten.ts";
 
 /*
  * SSO-Modus im Browser (playwright.sso-only.config.ts): Ersteinrichtung nur durch die Inhaber-Gruppe, automatische
@@ -16,12 +18,12 @@ async function capture(page: Page, view: string) {
   if (!output) return;
   await mkdir(output, { recursive: true });
   const original = page.viewportSize();
-  // Wie die Auswahl unten in der Navigation: Theme im Browser speichern, Seite neu laden (nur GET-Seiten)
-  for (const [scheme, theme] of [
-    ["light", "wald"],
-    ["dark", "nacht"],
+  // Wie die Auswahl unten in der Navigation: Modus im Browser speichern, Seite neu laden (nur GET-Seiten)
+  for (const [scheme, modus] of [
+    ["light", "hell"],
+    ["dark", "dunkel"],
   ] as const) {
-    await page.evaluate((t) => localStorage.setItem("haben-theme", t), theme);
+    await page.evaluate((m) => localStorage.setItem("haben-modus", m), modus);
     await page.reload({ waitUntil: "networkidle" });
     for (const [size, viewport] of [
       ["desktop", { width: 1280, height: 900 }],
@@ -32,19 +34,19 @@ async function capture(page: Page, view: string) {
       await page.screenshot({ path: `${output}/${view}-${scheme}-${size}.png`, fullPage: true, animations: "disabled" });
     }
   }
-  await page.evaluate(() => localStorage.setItem("haben-theme", "wald"));
+  await page.evaluate(() => localStorage.setItem("haben-modus", "hell"));
   if (original) await page.setViewportSize(original);
 }
 
 /**
- * Startet die SSO-Anmeldung. Better Auth lässt je Adresse nur 3 Anmeldeversuche in 10 Sekunden zu, und im Test kommen
- * alle Browser von derselben Adresse; der Zähler beginnt erst nach 10 Sekunden Ruhe neu, deshalb so lange warten.
+ * Startet die SSO-Anmeldung. Better Auth lässt je Adresse nur 3 Anmeldeversuche in 10 Sekunden zu und liest die Adresse
+ * aus X-Forwarded-For (hinter Caddy, src/server/auth.ts); jeder Start kommt deshalb von einer eigenen Adresse
+ * (198.51.100.0/24, TEST-NET-2), statt dass der Test wartet.
  */
-let lastStart = 0;
+let starts = 0;
 async function startSso(page: Page, button: string) {
-  const wait = lastStart + 10_500 - Date.now();
-  if (wait > 0) await page.waitForTimeout(wait);
-  lastStart = Date.now();
+  starts += 1;
+  await page.setExtraHTTPHeaders({ "x-forwarded-for": `198.51.100.${starts}` });
   await page.getByRole("button", { name: button }).click();
 }
 
@@ -127,6 +129,7 @@ test("SSO-Modus: Einrichtung, automatische Anlage, Zugänge, Gruppenentzug und e
     await expect(page.getByRole("button", { name: /Sperren|Freigeben|Entfernen|Einladungslink/ })).toHaveCount(0);
     await expect(page.getByLabel("Bezeichnung")).toHaveCount(0);
     await expect(page.getByRole("region", { name: "Passkeys" })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Passwort ändern" })).toHaveCount(0);
     await noAxeViolations(page);
     await capture(page, "sso-zugaenge");
 
@@ -150,21 +153,64 @@ test("SSO-Modus: Einrichtung, automatische Anlage, Zugänge, Gruppenentzug und e
     await anonym.close();
     const [sessions] = await sql`select count(*)::int as n from session s join "user" u on u.id = s.user_id where u.email = 'kanzlei@example.de'`;
     expect(sessions!.n).toBe(0);
+    // Die beendete Sitzung führt nicht mehr in die App, sondern zur erneuten Prüfung beim Anbieter (#2048)
     await guest.goto(`${BASE}/steuerberatung`, { waitUntil: "networkidle" });
-    await expect(guest).toHaveURL(/\/login/);
+    await expect(guest.getByRole("heading", { name: "Testanbieter" })).toBeVisible();
+    await expect(guest).not.toHaveURL(new RegExp(`^${BASE}/`));
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByRole("region", { name: "Zugänge" })).toContainText("kein Zugang");
+    await expect(page.getByRole("region", { name: "Zugänge" })).toContainText("Kein Zugang");
 
-    // Abgelaufene Berechtigung: Zugriff verweigert, Weg zur erneuten SSO-Anmeldung, keine automatische Schleife
-    await sql`update session set sso_expires_at = now() - interval '1 second' where user_id = (select id from "user" where email = 'inhaberin@example.de')`;
+    // Abgelaufene Berechtigung (#2048): Die Anmeldung startet von selbst und kehrt auf dieselbe Seite zurück
+    const ablaufen = () =>
+      sql`update session set sso_expires_at = now() - interval '1 second' where user_id = (select id from "user" where email = 'inhaberin@example.de')`;
+    const anmeldungen: string[] = [];
+    const mitzaehlen = (anfrage: { url: () => string }) => {
+      if (new URL(anfrage.url()).pathname.startsWith("/api/auth/sign-in")) anmeldungen.push(anfrage.url());
+    };
+    page.on("request", mitzaehlen);
+    await ablaufen();
+    starts += 1;
+    await page.setExtraHTTPHeaders({ "x-forwarded-for": `198.51.100.${starts}` });
     await page.goto("/einstellungen?bereich=zugaenge", { waitUntil: "networkidle" });
-    await expect(page).toHaveURL(/\/login/);
-    await page.waitForTimeout(1500);
+    await providerLogin(page, "inhaberin@example.de", "haben-inhaber");
+    await page.waitForURL(`${BASE}/einstellungen?bereich=zugaenge`);
+    expect(anmeldungen).toHaveLength(1);
+
+    // Gilt die neue Sitzung gleich wieder nicht, keine Schleife: innerhalb einer Minute bleibt es bei der Anmeldeseite.
+    // Nach networkidle ist sie hydriert; eine Schleife hätte die Anmeldung beim Anbieter dann schon gestartet.
+    await ablaufen();
+    await page.goto("/einstellungen?bereich=zugaenge", { waitUntil: "networkidle" });
+    await abgearbeitet(page);
+    page.off("request", mitzaehlen);
+    expect(anmeldungen).toHaveLength(1);
     await expect(page).toHaveURL(/\/login/);
     await expect(page.getByRole("button", { name: "Mit Test-SSO anmelden" })).toBeVisible();
     await startSso(page, "Mit Test-SSO anmelden");
     await providerLogin(page, "inhaberin@example.de", "haben-inhaber");
-    await page.waitForURL(`${BASE}/`);
+    await page.waitForURL(`${BASE}/einstellungen?bereich=zugaenge`);
+
+    // Nach Ablauf bleibt eine Navigation, die nur die Suche ändert, ohne Anfrage auf der Seite; der nächste Seitenwechsel
+    // startet die Anmeldung von selbst und kehrt auf die neue Seite zurück (#2250). Ein eigener Tab: Die Sperre gegen eine
+    // Schleife (einmal je Minute) gilt je Tab, und der Tab oben hat die Anmeldung eben erst gestartet
+    const tab = await page.context().newPage();
+    await tab.goto("/einstellungen?bereich=zugaenge", { waitUntil: "networkidle" });
+    await abgearbeitet(tab);
+    const anfragen: string[] = [];
+    tab.on("request", (anfrage) => {
+      const pfad = new URL(anfrage.url()).pathname;
+      if (pfad.startsWith("/_serverFn/") || pfad.startsWith("/api/auth/")) anfragen.push(pfad);
+    });
+    await ablaufen();
+    await tab.getByRole("navigation", { name: "Bereiche der Einstellungen" }).getByRole("link", { name: "Persönliche Angaben" }).click();
+    await expect(tab).toHaveURL(/bereich=persoenlich/);
+    await abgearbeitet(tab);
+    expect(anfragen).toEqual([]);
+    starts += 1;
+    await tab.setExtraHTTPHeaders({ "x-forwarded-for": `198.51.100.${starts}` });
+    await tab.getByRole("navigation", { name: "Hauptnavigation" }).getByRole("link", { name: "Übersicht", exact: true }).click();
+    await providerLogin(tab, "inhaberin@example.de", "haben-inhaber");
+    await tab.waitForURL(`${BASE}/`);
+    await tab.close();
 
     expect(await sql`select id from account where provider_id <> 'oidc'`).toHaveLength(0);
     expect(await sql`select id from passkey`).toHaveLength(0);
@@ -265,7 +311,7 @@ test("SSO: API/MCP und Kalender nach Herabstufung übernehmen und reaktivieren",
 test("Produktionsserver beendet sich bei fehlgeschlagener Datenbank-Startprüfung", async () => {
   test.skip(!process.env.E2E_SERVER_COMMAND, "Nur gegen den Produktionsbuild");
   const child = spawn("bun", [".output/server/index.mjs"], {
-    env: {
+    env: serverEnvironment({
       ...process.env,
       DATABASE_URL: "postgres://test@127.0.0.1:1/startup_failure",
       BETTER_AUTH_URL: BASE,
@@ -273,7 +319,7 @@ test("Produktionsserver beendet sich bei fehlgeschlagener Datenbank-Startprüfun
       HABEN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
       OIDC_ONLY: "false",
       PORT: "3298",
-    },
+    }),
     stdio: "ignore",
   });
   let timer: ReturnType<typeof setTimeout> | undefined;

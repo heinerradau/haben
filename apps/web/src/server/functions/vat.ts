@@ -5,11 +5,14 @@ import {
   filingPeriodSchema,
   FREQUENCY_START_MONTHS,
   periodKey,
-  recentFilingPeriods,
   latestEndedPeriod,
+  recentFilingPeriods,
   lastMonthOfPeriod,
   VAT_FREQUENCIES,
+  zeitraumZaehlt,
   type VatPeriod,
+  inCents,
+  KENNZAHL_GRENZE,
 } from "@haben/core";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
@@ -19,6 +22,9 @@ import {
   computeVatFigures,
   dauerfristFor,
   dauerfristOverview,
+  ersterBuchungsmonat,
+  ersterBuchungszeitraum,
+  aeltesterOffenerZeitraum,
   frequencyOverview,
   kz39For,
   loadFrequencies,
@@ -29,6 +35,8 @@ import {
   saveFrequency,
   submitDauerfrist,
   filingsFor,
+  freigabenVorDerVoranmeldung,
+  ungueltigeUstIdNrn,
   ustvaPosten,
   ustvaPostenForPeriod,
   VatError,
@@ -36,11 +44,11 @@ import {
 } from "../modules/umsatzsteuer/index.ts";
 import { UserError } from "../errors.ts";
 import { MAX_DOCUMENT_SIZE } from "../modules/belege/index.ts";
-import { abgleichIssues, vatAbgleich } from "../modules/auswertungen/index.ts";
+import { abgleichIssues, kleinunternehmerStand, vatAbgleich } from "../modules/auswertungen/index.ts";
 import { elsterClient, elsterMode } from "../modules/elster/index.ts";
 import { env } from "../env.ts";
 import { authMiddleware } from "../middleware.ts";
-import { openAppealDeadlines } from "../modules/finanzamt/index.ts";
+import { openAppealDeadlines, ueberfaelligeFristen } from "../modules/finanzamt/index.ts";
 import { pendingDepreciation } from "../modules/buchhaltung/index.ts";
 import { today } from "../today.ts";
 import {
@@ -48,6 +56,7 @@ import {
   createCorrection,
   recentSentReturns,
   returnsForPeriod,
+  uebernommeneJahre,
   saveDraft,
   submissionsFor,
   submitReturn,
@@ -56,7 +65,7 @@ import { loadActiveCertificate } from "../modules/elster/index.ts";
 import { transitBalance } from "../modules/buchhaltung/index.ts";
 
 // Negativ möglich, etwa wenn Gutschriften im Monat überwiegen
-const centsSchema = z.number().int().min(-1_000_000_000_00).max(1_000_000_000_00);
+const centsSchema = inCents(z.number().int().min(-KENNZAHL_GRENZE).max(KENNZAHL_GRENZE));
 
 function certificateSummary(certificate: Awaited<ReturnType<typeof loadActiveCertificate>>) {
   return certificate ? { filename: certificate.filename, validUntil: certificate.validUntil } : null;
@@ -66,6 +75,8 @@ export const getVatPeriod = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .validator(filingPeriodSchema)
   .handler(async ({ data: period }) => {
+    // Fällige Umbuchungen geparkter Steuer zuerst, falls der stündliche Lauf ausfiel (#2201): sonst fehlte ihre Steuer
+    const freigaben = await freigabenVorDerVoranmeldung(today());
     const [returns, company, certificate, recent, inputTax, figures, settings] = await Promise.all([
       returnsForPeriod(period),
       loadCompany(),
@@ -80,6 +91,8 @@ export const getVatPeriod = createServerFn({ method: "GET" })
     const current = returns.find((r) => r.status === "draft") ?? returns[0] ?? null;
     const last = lastMonthOfPeriod(period);
     const dauerfrist = await dauerfristOverview(period.year, settings);
+    // Stand am Ende des Zeitraums: nach der Umstellung zum Jahreswechsel ist der Dezember noch fällig
+    const kleinunternehmer = await kleinunternehmerForMonth(last.year, last.month);
     return {
       period,
       // Mit Dauerfristverlängerung einen Monat später (§ 46 UStDV)
@@ -94,8 +107,9 @@ export const getVatPeriod = createServerFn({ method: "GET" })
       frequency: await frequencyOverview(period.year, settings),
       /** Passt der Zeitraum nicht zur Einstellung, die Meldung dazu; gesendete Anmeldungen bleiben trotzdem sichtbar */
       periodProblem: periodProblem(settings, period),
-      // Stand am Ende des Zeitraums: nach der Umstellung zum Jahreswechsel ist der Dezember noch fällig
-      kleinunternehmer: await kleinunternehmerForMonth(last.year, last.month),
+      kleinunternehmer,
+      /** Zählt der Zeitraum wie bei den Fristen (ab dem ersten Buchungsmonat, #2103)? Nur dann wird er ohne Anmeldung überfällig */
+      pflichtig: zeitraumZaehlt(settings, await ersterBuchungszeitraum(today()), period, kleinunternehmer),
       current,
       returns,
       submissions,
@@ -105,6 +119,8 @@ export const getVatPeriod = createServerFn({ method: "GET" })
       today: today(),
       /** Zahllast bzw. Erstattung je abgegebener Anmeldung des Zeitraums mit Zahlungen (offener Posten) */
       posten: await ustvaPostenForPeriod(period),
+      /** Abweichungen des Jahres beim Update auf das Journal übernommen (#1200): Berichtigung mit gesendeten Werten und Vergleich */
+      uebernommen: (await uebernommeneJahre()).has(period.year),
       recent,
       certificate: certificateSummary(certificate),
       companyIssues: companyIssues(company),
@@ -115,16 +131,20 @@ export const getVatPeriod = createServerFn({ method: "GET" })
       /** Aus den Buchungen berechnete Kennzahlen mit ihren Quellen */
       figures,
       // Offenes im Zeitraum und der Abgleich mit dem Journal
-      preflight: [...(await preflight(period, figures)), ...abgleichIssues(await vatAbgleich(period))],
+      preflight: [...freigaben, ...(await preflight(period, figures)), ...abgleichIssues(await vatAbgleich(period))],
     };
   });
 
-/** Zeitraum, den /umsatzsteuer öffnet: der zuletzt abgelaufene, befreit der Vormonat */
-export const getFilingPeriodKey = createServerFn({ method: "GET" })
+/**
+ * Zeitraum, den /umsatzsteuer öffnet: der älteste abgelaufene, der noch nicht abgegeben ist, ab dem ersten Buchungsmonat
+ * wie bei den Fristen (#2103); sind alle abgegeben, der zuletzt abgelaufene. Nie der laufende (§ 18 Abs. 1 UStG).
+ */
+export const getOpenFilingPeriodKey = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .handler(async () => {
     const now = new Date();
-    return periodKey(latestEndedPeriod(await loadFrequencies(), currentMonth(now)) ?? currentFilingPeriod(now));
+    const offen = await aeltesterOffenerZeitraum(today(now));
+    return periodKey(offen ?? latestEndedPeriod(await loadFrequencies(), currentMonth(now)) ?? currentFilingPeriod(now));
   });
 
 export const getOverview = createServerFn({ method: "GET" })
@@ -150,6 +170,7 @@ export const getOverview = createServerFn({ method: "GET" })
       period,
       /** Zahllast aus den Buchungen, solange keine Anmeldung gespeichert ist */
       computedKz83: computed.kz83,
+      kleinunternehmerStand: company.kleinunternehmer ? await kleinunternehmerStand(today(now), company.foundedOn) : null,
       /** Geldtransit ohne Gegenseite (Saldo von 1360 bzw. 1460) */
       transit: await transitBalance(),
       /**
@@ -162,6 +183,8 @@ export const getOverview = createServerFn({ method: "GET" })
         .filter((p) => p.offen !== 0)
         .map((p) => ({ vatReturnId: p.vatReturnId, year: p.year, month: p.month, offen: p.offen, faellig: p.faellig, berichtigt: p.berichtigt })),
       dueDate: dueDate(period, company.bundesland, await dauerfristFor(period.year)),
+      /** Wie bei den Fristen: Was vor dem ersten Buchungsmonat endete, ist in der Übersicht nicht fällig */
+      ersterBuchungsmonat: await ersterBuchungsmonat(today(now)),
       /** Von der Voranmeldung befreit: keine Aufgabe zur Voranmeldung */
       exempt: ended === null || periodProblem(settings, period) !== null,
       /** Vormonat, für den Umsatz in der Übersicht */
@@ -181,6 +204,10 @@ export const getOverview = createServerFn({ method: "GET" })
       companyIssues: companyIssues(company),
       companyName: company.name,
       mode: elsterMode(),
+      /** Überfällige Fristen ohne die, für die die Übersicht eine eigene Aufgabe hat (#2103) */
+      fristenUeberfaellig: (await ueberfaelligeFristen(today(now), period)).map((f) => ({ id: f.id, titel: f.titel, datum: f.datum, link: f.link })),
+      /** USt-IdNrn. von EU-Kunden, die das BZSt nicht gültig nennt (#1489) */
+      ustIdUngueltig: (await ungueltigeUstIdNrn(today(now))).map((u) => ({ contactId: u.contactId, kontakt: u.kontakt, nummer: u.nummer, meldung: u.meldung })),
     };
   });
 
@@ -196,6 +223,7 @@ export const saveVatDraft = createServerFn({ method: "POST" })
         kz86: centsSchema,
         kz21: centsSchema,
         kz45: centsSchema,
+        kz60: centsSchema.default(0),
         kz48: centsSchema,
         kz66: centsSchema,
         kz46: centsSchema.default(0),
@@ -209,6 +237,8 @@ export const saveVatDraft = createServerFn({ method: "POST" })
         kz93: centsSchema.default(0),
         kz61: centsSchema.default(0),
         kz62: centsSchema.default(0),
+        // Im ERiC-Schema nie negativ (GanzzahlNichtNeg)
+        kz50: inCents(z.number().int().min(0, "Kz 50 ist nie negativ.").max(KENNZAHL_GRENZE)).default(0),
         kz39: centsSchema.default(0),
         reason: z.string().trim().min(10, "Bitte begründen, warum von den berechneten Werten abgewichen wird (mindestens 10 Zeichen).").max(1000),
       }),
@@ -271,7 +301,7 @@ export const saveVatFrequency = createServerFn({ method: "POST" })
 
 const yearSchema = z.number().int().min(2000).max(2100);
 /** Sondervorauszahlung in Cent, volle Euro (Kz 38) */
-const svzSchema = z.number().int().min(0).max(1_000_000_000_00).multipleOf(100, "Sondervorauszahlung in vollen Euro").nullable();
+const svzSchema = inCents(z.number().int().min(0).max(1_000_000_000_00).multipleOf(100, "Sondervorauszahlung in vollen Euro")).nullable();
 
 /** Antrag auf Dauerfristverlängerung bzw. Anmeldung der Sondervorauszahlung (USt 1 H) prüfen oder übermitteln */
 export const submitVatDauerfrist = createServerFn({ method: "POST" })
@@ -287,7 +317,7 @@ export const submitVatDauerfrist = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     const result = await submitDauerfrist(context.user.id, elsterClient(), { ...data, herstellerId: env().ELSTER_HERSTELLER_ID });
-    return { ok: result.ok, code: result.code, message: result.message, transferTicket: result.transferTicket ?? null };
+    return { ok: result.ok, code: result.code, message: result.message, transferTicket: result.transferTicket ?? null, euerHinweis: result.euerHinweis };
   });
 
 /** Stand der Dauerfristverlängerung von Hand: außerhalb von Haben beantragt oder beendet */

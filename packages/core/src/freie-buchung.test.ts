@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { freieBuchungIssues, freieBuchungPosting } from "./freie-buchung.ts";
+import { freieBuchungFindings, freieBuchungIssues, freieBuchungPosting } from "./freie-buchung.ts";
 import { kennzahlenAusJournal } from "./journal-kennzahlen.ts";
 import { datevFormelKonto, euerAusZeilen, euerZuordnung } from "./journal-euer.ts";
 import { kontoImKontenrahmen } from "./kontenrahmen-wechsel.ts";
+import type { ExpenseCategory } from "./posting.ts";
 import { manualPostingIssues, reverseManualPosting, type ManualLine } from "./manual.ts";
 
 /* Freie Buchungen mit Steuerschlüssel (#502; docs/adr/journal-als-quelle.md, Entscheidung 4) */
@@ -16,7 +17,6 @@ const kontext = (kontenrahmen: "SKR03" | "SKR04", rechtsform: "einzelunternehmen
   kontenrahmen,
   rechtsform,
   kleinunternehmer: false,
-  ausDemJournal: true,
 });
 
 for (const kr of ["SKR03", "SKR04"] as const) {
@@ -60,12 +60,11 @@ for (const kr of ["SKR03", "SKR04"] as const) {
       expect(reverseManualPosting([{ account: k.ust19, debit: 0, credit: 0, taxCode: "USt19", basis: 500 }])[0]!.basis).toBe(-500);
     });
 
-    it("lehnt ab: Schlüssel auf einem anderen Konto, ohne Stichjahr, als Kleinunternehmer, Gegenkonto Bank", () => {
+    it("lehnt ab: Schlüssel auf einem anderen Konto, als Kleinunternehmer, Gegenkonto Bank", () => {
       const falsch: ManualLine[] = [entnahme[0]!, { ...entnahme[1]!, account: k.erloese7 }];
       expect(manualPostingIssues(falsch, kr, "einzelunternehmen")).toContain(
         `Zeile 2: Mit USt19 bucht die Zeile auf ${k.erloese19} oder ${kr === "SKR03" ? "8910" : "4620"}`,
       );
-      expect(freieBuchungIssues(entnahme, { ...kontext(kr), ausDemJournal: false })[0]).toMatch(/erst ab dem Stichjahr/);
       expect(freieBuchungIssues(entnahme, { ...kontext(kr), kleinunternehmer: true })).toContain(
         "Als Kleinunternehmer bucht Haben keine Umsatzsteuer (§ 19 Abs. 1 UStG)",
       );
@@ -73,7 +72,7 @@ for (const kr of ["SKR03", "SKR04"] as const) {
       expect(manualPostingIssues(bank, kr, "einzelunternehmen").join()).toMatch(/Nebenbuch Bank/);
     });
 
-    it("GmbH: Gegenkonto Gesellschafter-Verrechnungskonto, Privat nicht; ohne Schlüssel vor dem Stichjahr wie bisher", () => {
+    it("GmbH: Gegenkonto Gesellschafter-Verrechnungskonto, Privat nicht; Umbuchung ohne Schlüssel", () => {
       const gesellschafter: ManualLine[] = [{ ...entnahme[0]!, account: k.gesellschafter }, entnahme[1]!];
       expect(manualPostingIssues(gesellschafter, kr, "gmbh")).toEqual([]);
       expect(freieBuchungIssues(gesellschafter, kontext(kr, "gmbh"))).toEqual([]);
@@ -82,7 +81,7 @@ for (const kr of ["SKR03", "SKR04"] as const) {
         { account: k.aufwand, debit: 100, credit: 0 },
         { account: k.gesellschafter, debit: 0, credit: 100 },
       ];
-      expect(freieBuchungIssues(umbuchung, { ...kontext(kr, "gmbh"), ausDemJournal: false })).toEqual([]);
+      expect(freieBuchungIssues(umbuchung, kontext(kr, "gmbh"))).toEqual([]);
     });
 
     it("Einzelunternehmen: neben einem Erfolgskonto nur Privat; jedes Erfolgskonto mit Zeile der EÜR", () => {
@@ -169,5 +168,42 @@ describe("SKR04 4630 neu buchen", () => {
     ];
     expect(manualPostingIssues(zeilen("USt7"), "SKR04", "einzelunternehmen").join(" ")).toContain("4610");
     expect(manualPostingIssues(zeilen(null), "SKR04", "einzelunternehmen").join(" ")).toContain("Konto 4630");
+  });
+});
+
+const ACCOUNTS_PRIVAT = { SKR03: "1800", SKR04: "2100" } as const;
+
+describe.each(["SKR03", "SKR04"] as const)("Eigene Sachkonten (#270) in manuellen Buchungen im Einzelunternehmen (%s)", (kr) => {
+  const eigenes = kr === "SKR03" ? "4999" : "6999";
+  const lines: ManualLine[] = [
+    { account: eigenes, debit: 5000, credit: 0 },
+    { account: ACCOUNTS_PRIVAT[kr], debit: 0, credit: 5000 },
+  ];
+  const mit = { ...kontext(kr), eigene: new Map<string, ExpenseCategory>([[eigenes, "software"]]) };
+
+  it("ein eigenes Konto hat die Zeile seiner Elternkategorie in der EÜR; ohne bekanntes eigenes Konto bleibt es abgelehnt", () => {
+    expect(freieBuchungIssues(lines, mit)).toEqual([]);
+    expect(freieBuchungIssues(lines, kontext(kr)).join(" ")).toContain(`Konto ${eigenes} hat keine Zeile in der EÜR`);
+  });
+});
+
+// #1277: Steuerschlüssel und Gegenkonto an ihrer Zeile, das Einzelunternehmen an der ganzen Buchung
+describe("Meldungen der freien Buchung je Zeile und Feld", () => {
+  it("SKR04: Gegenkonto und Schlüssel an der Zeile, Kleinunternehmer an der ganzen Buchung", () => {
+    const k = K.SKR04;
+    const lines: ManualLine[] = [
+      { account: k.bank, debit: 11_900, credit: 0 },
+      { account: k.erloese19, debit: 0, credit: 11_900, taxCode: "USt19" },
+    ];
+    expect(freieBuchungFindings(lines, { kontenrahmen: "SKR04", rechtsform: "gmbh", kleinunternehmer: true })).toEqual([
+      { text: "Als Kleinunternehmer bucht Haben keine Umsatzsteuer (§ 19 Abs. 1 UStG)" },
+      { text: "Gegenkonto einer Zeile mit Steuerschlüssel ist ein Erfolgskonto oder das Gesellschafter-Verrechnungskonto", row: 0, field: "account" },
+    ]);
+    const fremd = [lines[0]!, { ...lines[1]!, taxCode: "VSt19" as unknown as ManualLine["taxCode"] }];
+    expect(freieBuchungFindings(fremd, { kontenrahmen: "SKR04", rechtsform: "gmbh", kleinunternehmer: false })).toContainEqual({
+      text: "Steuerschlüssel VSt19 ist hier nicht erlaubt",
+      row: 1,
+      field: "taxCode",
+    });
   });
 });

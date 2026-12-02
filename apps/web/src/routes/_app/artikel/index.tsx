@@ -8,9 +8,18 @@ import { FormattedText } from "../../../components/FormattedText.tsx";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import type { Notice } from "../../../lib/use-action.ts";
 import { archiveArticle, getArticles } from "../../../server/functions/articles.ts";
+import { getUnits } from "../../../server/functions/units.ts";
+import { menueGruppe } from "../../../lib/menue-gruppe.ts";
+import { neuParam, useNeuAusAdresse } from "../../../lib/use-neu-aus-adresse.ts";
+import { z } from "zod/mini";
 
 export const Route = createFileRoute("/_app/artikel/")({
-  loader: () => getArticles(),
+  // neu=1: „Neuer Artikel“ aus der Schnellsuche (#1052)
+  validateSearch: z.object({ neu: neuParam }),
+  loader: async () => {
+    const [articles, units] = await Promise.all([getArticles(), getUnits()]);
+    return { articles, units: units.filter((unit) => !unit.archivedAt).map((unit) => unit.label) };
+  },
   head: () => ({ meta: [{ title: "Artikel · Haben" }] }),
   component: ArticlesPage,
 });
@@ -18,7 +27,7 @@ export const Route = createFileRoute("/_app/artikel/")({
 type Article = Awaited<ReturnType<typeof getArticles>>[number];
 
 function ArticlesPage() {
-  const articles = Route.useLoaderData();
+  const { articles, units } = Route.useLoaderData();
   const router = useRouter();
   const archive = useServerFn(archiveArticle);
   const [editing, setEditing] = useState<Article | null>(null);
@@ -40,16 +49,14 @@ function ArticlesPage() {
   }
 
   const formOpen = creating || editing !== null;
+  const neu = () => {
+    setEditing(null);
+    setCreating(true);
+    setNotice(null);
+  };
+  useNeuAusAdresse(neu, formOpen);
   const newButton = (
-    <button
-      type="button"
-      className="btn btn-primary"
-      onClick={() => {
-        setEditing(null);
-        setCreating(true);
-        setNotice(null);
-      }}
-    >
+    <button type="button" className="btn btn-primary" onClick={neu}>
       Neuer Artikel
     </button>
   );
@@ -58,7 +65,7 @@ function ArticlesPage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Verkauf</div>
+          <div className="eyebrow">{menueGruppe("/artikel")}</div>
           <h1>Artikel und Leistungen</h1>
         </div>
         {!formOpen && (
@@ -78,6 +85,7 @@ function ArticlesPage() {
         {formOpen && (
           <ArticleForm
             key={editing?.id ?? "neu"}
+            units={units}
             article={editing}
             onDone={(n) => {
               setEditing(null);
@@ -97,11 +105,14 @@ function ArticlesPage() {
             </button>
           </div>
           {shown.length === 0 ? (
-            <p className="muted" style={{ margin: 0 }}>
-              {showArchived
-                ? "Keine archivierten Artikel."
-                : "Noch keine Artikel. Lege den ersten mit „Neuer Artikel“ an oder speichere eine Position im Rechnungseditor."}
-            </p>
+            <>
+              <p className="muted" style={{ margin: 0 }}>
+                {showArchived
+                  ? "Keine archivierten Artikel."
+                  : "Hier stehen deine Artikel; neue entstehen auch beim Speichern einer Position im Rechnungseditor."}
+              </p>
+              {!showArchived && !formOpen && <div style={{ alignSelf: "flex-start" }}>{newButton}</div>}
+            </>
           ) : (
             <div className="table">
               <div className="table-row head article-cols">

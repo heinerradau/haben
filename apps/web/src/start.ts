@@ -1,11 +1,17 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
+import { feldfehlerAdapter } from "./lib/feldfehler.ts";
+import { bodyLimitMiddleware } from "./server/body-limit.ts";
 import { csrfOptions } from "./server/csrf.ts";
-import { withFrameAncestors } from "./server/security-headers.ts";
+import { withCacheControl, withFrameAncestors, withPermissionsPolicy } from "./server/security-headers.ts";
 
 /** Läuft für jede Anfrage, Seiten wie API */
-const securityHeaders = createMiddleware().server(async ({ next }) => {
+const securityHeaders = createMiddleware().server(async ({ next, request }) => {
   const result = await next();
-  return { ...result, response: withFrameAncestors(result.response) };
+  const response = withFrameAncestors(result.response, new URL(request.url).pathname);
+  return { ...result, response: withCacheControl(withPermissionsPolicy(response)) };
 });
 
-export const startInstance = createStart(() => ({ requestMiddleware: [createCsrfMiddleware(csrfOptions), securityHeaders] }));
+export const startInstance = createStart(() => ({
+  requestMiddleware: [bodyLimitMiddleware, createCsrfMiddleware(csrfOptions), securityHeaders],
+  serializationAdapters: [feldfehlerAdapter],
+}));

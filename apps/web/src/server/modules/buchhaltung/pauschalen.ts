@@ -1,26 +1,29 @@
 import { UserError } from "../../errors.ts";
 import {
   ACCOUNTS,
+  entfernungspauschale,
   fahrtBetrag,
   FAHRZEUG_LABEL,
   homeofficeSatz,
   PAUSCHALE_KONTEN,
-  PAUSCHALE_LABEL,
   REISETAG_LABEL,
   verpflegungBetrag,
   type Cents,
+  type Kontenrahmen,
   type PauschaleArt,
+  type PostingLine,
   isKapitalgesellschaft,
 } from "@haben/core";
 import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
+import { reverseLinesIn } from "./gegenbuchung.ts";
 import { openBooks, post } from "./ledger.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
 
 /**
- * Pauschalen ohne Beleg: Homeoffice-Tagespauschale je Monat, Fahrten mit dem Privatfahrzeug und
- * Verpflegungsmehraufwand je Reisetag. Jede Pauschale ist eine festgeschriebene Buchung Aufwand an
+ * Pauschalen ohne Beleg: Homeoffice-Tagespauschale und Entfernungspauschale je Monat, Fahrten mit dem
+ * Privatfahrzeug und Verpflegungsmehraufwand je Reisetag. Jede Pauschale ist eine festgeschriebene Buchung Aufwand an
  * Privateinlage; aufgehoben wird per Storno (Gegenzeile und Gegenbuchung).
  */
 
@@ -28,7 +31,7 @@ export class PauschaleError extends UserError {}
 
 export type Pauschale = typeof schema.pauschalen.$inferSelect;
 
-/** Eine Transaktion zur Zeit legt Pauschalen an oder storniert sie, damit die Höchstzahl der Homeoffice-Tage hält */
+/** Eine Transaktion zur Zeit legt Pauschalen an oder storniert sie, damit die Höchstzahl der Homeoffice-Tage und die Tage je Monat halten */
 const sqlLock = sql`select pg_advisory_xact_lock(hashtext('haben.pauschalen'))`;
 
 const isoDate = z.iso.date();
@@ -58,6 +61,14 @@ export const pauschaleInputSchema = z.discriminatedUnion("art", [
     mittag: z.boolean().default(false),
     abend: z.boolean().default(false),
   }),
+  z.object({
+    art: z.literal("entfernung"),
+    month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Monat fehlt"),
+    tage: z.number().int().min(1, "Mindestens ein Tag").max(31),
+    // Nur volle Kilometer der einfachen Strecke zählen (§ 9 Abs. 1 Satz 3 Nr. 4 Satz 1 EStG)
+    km: z.number().min(1, "Mindestens ein voller Kilometer").max(5000),
+    betriebsstaette: z.string().trim().min(1, "Betriebsstätte fehlt").max(300),
+  }),
 ]);
 
 export type PauschaleInput = z.input<typeof pauschaleInputSchema>;
@@ -79,12 +90,12 @@ const germanMonth = (month: string) =>
 
 const formatKm = (km: number) => new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 }).format(km);
 
-/** Homeoffice-Tage eines Jahres bzw. Monats nach Storno (Stornozeilen zählen negativ) */
-async function homeofficeTage(tx: Tx, from: string, to: string): Promise<number> {
+/** Tage einer Art (Homeoffice, Wege zur Betriebsstätte) in einem Zeitraum nach Storno (Stornozeilen zählen negativ) */
+async function tageEinerArt(tx: Tx, art: "homeoffice" | "entfernung", from: string, to: string): Promise<number> {
   const rows = await tx
     .select({ amount: schema.pauschalen.amount, details: schema.pauschalen.details })
     .from(schema.pauschalen)
-    .where(and(eq(schema.pauschalen.art, "homeoffice"), gte(schema.pauschalen.date, from), lt(schema.pauschalen.date, to)));
+    .where(and(eq(schema.pauschalen.art, art), gte(schema.pauschalen.date, from), lt(schema.pauschalen.date, to)));
   return rows.reduce((sum, r) => sum + Math.sign(r.amount) * Number(r.details.tage ?? 0), 0);
 }
 
@@ -106,11 +117,11 @@ async function prepare(tx: Tx, input: z.output<typeof pauschaleInputSchema>, tod
       if (!satz) throw new PauschaleError("Die Homeoffice-Pauschale gibt es erst ab 2020.");
       if (input.month > today.slice(0, 7)) throw new PauschaleError("Der Monat liegt in der Zukunft.");
       const date = lastDayOfMonth(input.month);
-      const imMonat = await homeofficeTage(tx, `${input.month}-01`, `${nextMonth(input.month)}-01`);
+      const imMonat = await tageEinerArt(tx, "homeoffice", `${input.month}-01`, `${nextMonth(input.month)}-01`);
       if (imMonat + input.tage > daysInMonth(input.month)) {
         throw new PauschaleError(`Der ${germanMonth(input.month)} hat nur ${daysInMonth(input.month)} Tage; eingetragen sind schon ${imMonat}.`);
       }
-      const imJahr = await homeofficeTage(tx, `${year}-01-01`, `${year + 1}-01-01`);
+      const imJahr = await tageEinerArt(tx, "homeoffice", `${year}-01-01`, `${year + 1}-01-01`);
       if (imJahr + input.tage > satz.maxTage) {
         throw new PauschaleError(`Für ${year} gibt es die Pauschale für höchstens ${satz.maxTage} Tage; eingetragen sind schon ${imJahr}.`);
       }
@@ -136,6 +147,23 @@ async function prepare(tx: Tx, input: z.output<typeof pauschaleInputSchema>, tod
         text: `Fahrt ${input.description}: ${formatKm(gesamt)} km ${FAHRZEUG_LABEL[input.fahrzeug]}`,
       };
     }
+    case "entfernung": {
+      const year = Number(input.month.slice(0, 4));
+      if (input.month > today.slice(0, 7)) throw new PauschaleError("Der Monat liegt in der Zukunft.");
+      const imMonat = await tageEinerArt(tx, "entfernung", `${input.month}-01`, `${nextMonth(input.month)}-01`);
+      if (imMonat + input.tage > daysInMonth(input.month)) {
+        throw new PauschaleError(`Der ${germanMonth(input.month)} hat nur ${daysInMonth(input.month)} Tage; eingetragen sind schon ${imMonat}.`);
+      }
+      const km = Math.floor(input.km);
+      return {
+        art: "entfernung",
+        date: lastDayOfMonth(input.month),
+        description: input.betriebsstaette,
+        details: { tage: input.tage, km, betriebsstaette: input.betriebsstaette },
+        amount: entfernungspauschale(year, input.tage, km),
+        text: `Wege zur Betriebsstätte ${germanMonth(input.month)}: ${input.tage} Tag${input.tage === 1 ? "" : "e"} × ${km} km, ${input.betriebsstaette}`,
+      };
+    }
     case "verpflegung": {
       if (input.date > today) throw new PauschaleError("Das Datum liegt in der Zukunft.");
       const mahlzeiten = { fruehstueck: input.fruehstueck, mittag: input.mittag, abend: input.abend };
@@ -153,27 +181,56 @@ async function prepare(tx: Tx, input: z.output<typeof pauschaleInputSchema>, tod
   }
 }
 
-async function postEntry(
-  tx: Tx,
-  input: { id: string; art: PauschaleArt; date: string; text: string; amount: Cents; reversesId?: string | null },
-): Promise<string> {
+/** Bücher für eine Pauschale: Sie ersetzen Ausgaben des Inhabers (Gegenkonto Privateinlage); eine GmbH erstattet sie dem Gesellschafter mit Beleg */
+async function pauschalenBuecher(tx: Tx) {
   const books = await openBooks(tx);
-  // Die Pauschalen ersetzen Ausgaben des Inhabers (Gegenkonto Privateinlage); eine GmbH erstattet sie dem Gesellschafter mit Beleg
   if (isKapitalgesellschaft(books.rechtsform)) throw new PauschaleError("Pauschalen gibt es nur im Einzelunternehmen.");
-  const aufwand = PAUSCHALE_KONTEN[input.art][books.kontenrahmen].konto;
-  const einlage = ACCOUNTS[books.kontenrahmen].privateinlagen;
-  const [soll, haben] = input.amount >= 0 ? [aufwand, einlage] : [einlage, aufwand];
-  const betrag = Math.abs(input.amount);
+  return books;
+}
+
+/** Bucht eine Pauschale: Aufwand an Privateinlage */
+async function postEntry(tx: Tx, input: { id: string; art: PauschaleArt; date: string; text: string; amount: Cents }): Promise<string> {
+  const books = await pauschalenBuecher(tx);
   return post(tx, books, {
     date: input.date,
     description: input.text,
     sourceType: "pauschale",
     sourceId: input.id,
-    reversesId: input.reversesId,
     lines: [
-      { account: soll, debit: betrag, credit: 0, taxCode: null },
-      { account: haben, debit: 0, credit: betrag, taxCode: null },
+      { account: PAUSCHALE_KONTEN[input.art][books.kontenrahmen].konto, debit: input.amount, credit: 0, taxCode: null },
+      { account: ACCOUNTS[books.kontenrahmen].privateinlagen, debit: 0, credit: input.amount, taxCode: null },
     ],
+  });
+}
+
+/**
+ * Gegenbuchung mit den Konten der ursprünglichen Buchung: Eine Homeoffice-Pauschale von vor #2015 steht auf dem Konto des
+ * Arbeitszimmers, ihr Storno bucht dorthin zurück und nicht auf das heutige Konto
+ */
+async function postReversal(tx: Tx, input: { id: string; text: string; buchung: typeof schema.journalEntries.$inferSelect }): Promise<string> {
+  const books = await pauschalenBuecher(tx);
+  const { buchung } = input;
+  const zeilen = await tx
+    .select({
+      account: schema.journalLines.account,
+      debit: schema.journalLines.debit,
+      credit: schema.journalLines.credit,
+      taxCode: schema.journalLines.taxCode,
+      basis: schema.journalLines.basis,
+    })
+    .from(schema.journalLines)
+    .where(eq(schema.journalLines.entryId, buchung.id));
+  return post(tx, books, {
+    date: buchung.date,
+    description: input.text,
+    sourceType: "pauschale",
+    sourceId: input.id,
+    reversesId: buchung.id,
+    lines: reverseLinesIn(
+      buchung.kontenrahmen as Kontenrahmen,
+      books.kontenrahmen,
+      zeilen.map((l) => ({ ...l, taxCode: l.taxCode as PostingLine["taxCode"] })),
+    ),
   });
 }
 
@@ -202,15 +259,9 @@ export async function reversePauschale(actor: string, id: string): Promise<void>
     const [already] = await tx.select({ id: schema.pauschalen.id }).from(schema.pauschalen).where(eq(schema.pauschalen.reversesId, id));
     if (already) throw new PauschaleError("Die Pauschale ist bereits storniert.");
     const [entry] = await tx.select().from(schema.journalEntries).where(eq(schema.journalEntries.id, original.journalEntryId));
+    if (!entry) throw new PauschaleError("Die Buchung der Pauschale fehlt.");
     const reversalId = crypto.randomUUID();
-    const journalEntryId = await postEntry(tx, {
-      id: reversalId,
-      art: original.art,
-      date: original.date,
-      text: `Storno: ${entry?.description ?? PAUSCHALE_LABEL[original.art]}`,
-      amount: -original.amount,
-      reversesId: original.journalEntryId,
-    });
+    const journalEntryId = await postReversal(tx, { id: reversalId, text: `Storno: ${entry.description}`, buchung: entry });
     await tx.insert(schema.pauschalen).values({
       id: reversalId,
       art: original.art,
@@ -241,7 +292,7 @@ export async function listPauschalen(year: number) {
       .filter((r) => !r.reversesId)
       .map((r) => ({ ...r, storniert: reversed.has(r.id) }))
       .reverse(),
-    totals: { homeoffice: sum("homeoffice"), fahrt: sum("fahrt"), verpflegung: sum("verpflegung") },
+    totals: { homeoffice: sum("homeoffice"), fahrt: sum("fahrt"), verpflegung: sum("verpflegung"), entfernung: sum("entfernung") },
     homeoffice: {
       tage: active.filter((r) => r.art === "homeoffice").reduce((s, r) => s + Number(r.details.tage ?? 0), 0),
       maxTage: satz?.maxTage ?? 0,

@@ -1,8 +1,11 @@
 # Haben mit Docker Compose: App, PostgreSQL und Caddy (HTTPS mit automatischem Zertifikat).
 #
 #   mkdir haben && cd haben
-#   curl -O https://raw.githubusercontent.com/firsttris/haben/main/deploy/compose.yml
-#   curl -o .env https://raw.githubusercontent.com/firsttris/haben/main/deploy/compose.env.example
+#   RELEASE=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/Speicherstadt/haben/releases/latest)
+#   TAG=${RELEASE##*/}
+#   RAW=https://raw.githubusercontent.com/Speicherstadt/haben/$TAG/deploy
+#   curl -fLO "$RAW/compose.yml"
+#   curl -fLo .env "$RAW/compose.env.example"
 #   # .env ausfüllen: Domain, Datenbank-Passwort, die beiden Schlüssel und das Backup-Passwort
 #   docker compose up -d
 #
@@ -30,6 +33,10 @@ x-backup: &backup
     # Zugangsdaten für ein Repository auf S3, sonst leer
     AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
     AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    # Ziel über rclone (WebDAV, OneDrive, SMB …): RESTIC_REPOSITORY=rclone:<abschnitt>:<pfad>. Die rclone-Konfiguration
+    # liegt als Datei unter /var/lib/haben-backup/rclone.conf, dem Vorgabewert im Image (siehe
+    # docs/installation-backup.md); ein anderer Pfad gehört in RCLONE_CONFIG
+    RCLONE_CONFIG: ${RCLONE_CONFIG:-/var/lib/haben-backup/rclone.conf}
 
 services:
   db:
@@ -64,8 +71,10 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      DATABASE_URL: postgres://haben:${DB_PASSWORD}@db:5432/haben
-      # Betriebsart: false lokale Anmeldung, true ausschließlich OpenID Connect mit Rollen aus Gruppen (docs/installation.md)
+      # Alte .env ohne getrennte Adressen startet weiter mit dem bisherigen Zugang.
+      DATABASE_URL: ${DATABASE_URL:-postgres://haben:${DB_PASSWORD}@db:5432/haben}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      # Betriebsart: false lokale Anmeldung, true ausschließlich OpenID Connect mit Rollen aus Gruppen (docs/installation-sso.md)
       OIDC_ONLY: ${OIDC_ONLY:-false}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -75,13 +84,15 @@ services:
       OIDC_GROUPS_CLAIM: ${OIDC_GROUPS_CLAIM:-groups}
       OIDC_GROUP_INHABER: ${OIDC_GROUP_INHABER:-}
       OIDC_GROUP_STEUERBERATUNG: ${OIDC_GROUP_STEUERBERATUNG:-}
+      # Nur mit SSO und mehreren Firmen: Adresse des Firmenportals für „Zum Firmenportal“ (statt HABEN_FIRMEN)
+      HABEN_FIRMENPORTAL_URL: ${HABEN_FIRMENPORTAL_URL:-}
       BETTER_AUTH_URL: https://${DOMAIN:?DOMAIN fehlt in .env}
       BETTER_AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET fehlt in .env}
       HABEN_ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY fehlt in .env}
       ERIC_HOME: ${ERIC_HOME:-}
       ERIC_AUTO_INSTALL: ${ERIC_AUTO_INSTALL:-}
       ERIC_SHA256: ${ERIC_SHA256:-}
-      # ELSTER auf arm64: startet den ERiC-Worker emuliert als x86_64 (docs/installation.md, „ELSTER auf arm64“)
+      # ELSTER auf arm64: startet den ERiC-Worker emuliert als x86_64 (docs/installation-anbindungen.md, „ELSTER auf arm64“)
       ERIC_WORKER_COMMAND: ${ERIC_WORKER_COMMAND:-}
       ELSTER_HERSTELLER_ID: ${ELSTER_HERSTELLER_ID:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -99,18 +110,29 @@ services:
       LAYOUTS_PACKAGES_URL: ${LAYOUTS_PACKAGES_URL:-}
       ENABLE_BANKING_APP_ID: ${ENABLE_BANKING_APP_ID:-}
       ENABLE_BANKING_KEY_FILE: /run/secrets/enablebanking.pem
+      # Kontoabruf über FinTS: eigene Registrierungsnummer der Deutschen Kreditwirtschaft (docs/installation-anbindungen.md)
+      FINTS_PRODUKT_ID: ${FINTS_PRODUKT_ID:-}
+      # Mehrere Firmen: die Instanzen zum Wechseln in der Navigation, „Name|https://adresse“ getrennt durch „;“
+      HABEN_FIRMEN: ${HABEN_FIRMEN:-}
+      # Wer die Instanz für andere betreibt (#949): „Betrieben von …“ und Links unten in der Navigation und auf der Anmeldeseite; nur https
+      HABEN_BETREIBER_NAME: ${HABEN_BETREIBER_NAME:-}
+      HABEN_BETREIBER_SUPPORT_URL: ${HABEN_BETREIBER_SUPPORT_URL:-}
+      HABEN_BETREIBER_IMPRESSUM_URL: ${HABEN_BETREIBER_IMPRESSUM_URL:-}
+      HABEN_BETREIBER_DATENSCHUTZ_URL: ${HABEN_BETREIBER_DATENSCHUTZ_URL:-}
     volumes:
-      # Belegdateien: gehören ins Backup, GoBD-Aufbewahrung 10 Jahre
+      # Belegdateien: gehören ins Backup; Aufbewahrung: Bücher und Aufzeichnungen 10 Jahre, Buchungsbelege 8 Jahre (§ 147 Abs. 3 AO)
       - belege:/var/lib/haben/belege
       # Protokolle von ERiC (eric.log), zur Fehlersuche bei der Übermittlung
       - eric-log:/var/lib/haben/eric-log
       # ERiC, von Haben heruntergeladen (Einstellungen › ELSTER › ERiC oder ERIC_AUTO_INSTALL=ja)
       - eric:/var/lib/haben/eric
-      # Alternativ ERiC von Hand: nach /opt/eric entpacken, Zeile einkommentieren, ERIC_HOME=/opt/eric in .env
+      # Die auskommentierten Zeilen hier und bei backup und restore gehören in compose.override.yml (siehe
+      # deploy/compose.override.example.yml), damit sich compose.yml bei Updates neu herunterladen lässt.
+      # Alternativ ERiC von Hand: nach /opt/eric entpacken, ERIC_HOME=/opt/eric in .env
       # - /opt/eric:/opt/eric:ro
-      # ELSTER auf arm64: x86_64-Laufzeit aus deploy/eric-x86_64/einrichten.sh, Zeile einkommentieren, ERIC_WORKER_COMMAND in .env
+      # ELSTER auf arm64: x86_64-Laufzeit aus deploy/eric-x86_64/einrichten.sh, ERIC_WORKER_COMMAND in .env
       # - /opt/haben-x86_64:/opt/haben-x86_64:ro
-      # Automatischer Kontoabruf: privater Schlüssel der Enable-Banking-Anwendung, Zeile einkommentieren
+      # Automatischer Kontoabruf: privater Schlüssel der Enable-Banking-Anwendung
       # - ./enablebanking.pem:/run/secrets/enablebanking.pem:ro
     # KI-Dienst (z. B. Ollama) direkt auf dem Server: unter Linux kennt der Container host.docker.internal nur so
     # extra_hosts:
@@ -123,7 +145,7 @@ services:
     volumes:
       - belege:/belege:ro
       - backups:/backups
-      # Repository über sftp: SSH-Schlüssel einhängen, Zeile einkommentieren
+      # Repository über sftp: SSH-Schlüssel einhängen (in compose.override.yml, wie beim Dienst app beschrieben)
       # - ~/.ssh:/root/.ssh:ro
     healthcheck:
       # Ungesund, wenn der letzte Lauf fehlschlug oder seit zwei Tagen keiner durchlief; vor dem ersten Lauf gesund

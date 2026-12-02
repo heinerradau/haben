@@ -1,18 +1,21 @@
-import { ASSET_ACCOUNTS, type ScheduleAsset, type ScheduleYear } from "./afa.ts";
+import { anlagenKonten } from "./ebilanz-anlagen.ts";
 import { postenForSaldo, type Posten } from "./hgb.ts";
 import { LOHN_KONTEN } from "./lohn-buchung.ts";
 import type { Cents } from "./money.ts";
-import { ACCOUNTS, EXPENSE_CATEGORIES, type ExpenseCategory, type Kontenrahmen } from "./posting.ts";
+import { mitFrueherenKonten } from "./kontenaenderungen.ts";
+import { ACCOUNTS, EXPENSE_CATEGORIES, type Aufwandskategorie, type Kontenrahmen } from "./posting.ts";
 import { STEUER_KONTEN } from "./steuerzahlung.ts";
 import { DARLEHEN_KONTEN } from "./darlehen.ts";
+import { hinzurechnungPositionen } from "./ebilanz-hinzurechnung.ts";
 
 /*
  * Zuordnung der Konten zu den Positionen der E-Bilanz (§ 5b EStG, HGB-Taxonomien 6.9 und 6.10, Kerntaxonomie de-gaap-ci). Die
  * Taxonomie verlangt mehr Gliederung als der Kleinst-Abschluss (hgb.ts): Umsatzerlöse nach Umsatzsteuertatbestand,
  * sonstige Aufwendungen nach Art, Anlagen nach Bilanzposition für den Anlagenspiegel.
  *
- * Die Konten, die Haben selbst bucht, haben eine feste Position (KONTEN). Für alle anderen gilt die Auffangposition des
- * Kleinst-Postens, den der DATEV-Kontenrahmen dem Konto gibt („nicht zuordenbar“ bzw. „übrige“, AUFFANG); für Anlagen,
+ * Die Konten, die Haben selbst bucht, und die der Gewerbesteuer-Hinzurechnung (ebilanz-hinzurechnung.ts) haben eine feste
+ * Position (KONTEN). Für alle anderen gilt die Auffangposition des Kleinst-Postens, den der DATEV-Kontenrahmen dem Konto
+ * gibt („nicht zuordenbar“ bzw. „übrige“, AUFFANG); für Anlagen,
  * Eigenkapital und Steuern gibt es keine, dort muss das Konto zugeordnet sein. Die Positionen sind Blätter der
  * Rechenregeln der Taxonomie; das prüft packages/elster/src/ebilanz/zuordnung.test.ts gegen den Taxonomie-Auszug.
  */
@@ -22,8 +25,6 @@ const SALES = `${IS}.grossTradingProfit.totalOutput.netSales`;
 const GS = `${SALES}.grossSales`;
 const MAT = `${IS}.grossTradingProfit.materialServices`;
 const OC = `${IS}.otherCost`;
-const DEPR = `${IS}.deprAmort.fixAss.tan`;
-const EQUIPM = "bs.ass.fixAss.tan.otherEquipm";
 
 /** Position bei Soll-Saldo, Position bei Haben-Saldo; fehlt die zweite, gilt die erste mit negativem Wert */
 export type EbilanzZiel = readonly [soll: string, haben?: string];
@@ -34,7 +35,7 @@ const UMSATZSTEUER: EbilanzZiel = [VAT_RECEIVABLE, TAX_LIABILITY];
 const GESELLSCHAFTER: EbilanzZiel = ["bs.ass.currAss.receiv.other.shareholders", "bs.eqLiab.liab.shareholders.gmbh"];
 
 /** Aufwand der Ausgabenkategorien; Anlagen (hardware, anlage) stehen bei den Anlagekonten */
-const KATEGORIEN: Record<Exclude<ExpenseCategory, "hardware" | "anlage" | "einfuhrumsatzsteuer">, string> = {
+const KATEGORIEN: Record<Exclude<Aufwandskategorie, "hardware">, string> = {
   // DATEV „Aufwendungen für die zeitlich befristete Überlassung von Rechten (Lizenzen)“; der Empfänger kann im Ausland sitzen
   software: `${OC}.concessLicenses.nonallocable`,
   // DATEV 4806/6495 „Wartungskosten für Hard- und Software“
@@ -43,6 +44,9 @@ const KATEGORIEN: Record<Exclude<ExpenseCategory, "hardware" | "anlage" | "einfu
   reparatur: `${OC}.fixing`,
   // Miete für unbewegliche Wirtschaftsgüter an Dritte (DATEV 4210/6310); an Gesellschafter wäre leaseFix.shareholders
   miete: `${OC}.leaseFix.other`,
+  // Miete bzw. Mietleasing beweglicher Wirtschaftsgüter (DATEV 4960/6835, 4965/6840), wie in ebilanz-hinzurechnung.ts
+  geraeteMiete: `${OC}.leaseMoveable.other`,
+  geraeteLeasing: `${OC}.leasingAll.moveable.other`,
   telefon: `${OC}.communication`,
   internet: `${OC}.communication`,
   porto: `${OC}.communication`,
@@ -67,7 +71,8 @@ const KATEGORIEN: Record<Exclude<ExpenseCategory, "hardware" | "anlage" | "einfu
   kfzBetrieb: `${OC}.vehicles`,
   kfzVersicherung: `${OC}.vehicles`,
   kfzReparatur: `${OC}.vehicles`,
-  kfzLeasing: `${OC}.vehicles`,
+  // Leasing, nicht Fuhrpark: die Taxonomie zählt Kfz-Leasing zum Leasing beweglicher Wirtschaftsgüter (ebilanz-hinzurechnung.ts)
+  kfzLeasing: `${OC}.leasingAll.moveable.other`,
   kfzSonstige: `${OC}.vehicles`,
   kfzSteuer: "is.netIncome.otherTaxes.other",
   versicherung: `${OC}.insurance`,
@@ -156,6 +161,7 @@ const KAPITAL: Record<Kontenrahmen, Record<string, EbilanzZiel>> = {
       ...alle("1381 1382 1383 1665 1666", GMBH_GES),
       ...alle("1507 1508", SONSTIGE_GES),
       ...alle("0755 1667 1668", VERB_GES),
+      ...alle("0860 0868", ["bs.eqLiab.equity.retainedEarnings"]),
     ]),
     // Mit Restlaufzeit: im DATEV-Kontenrahmen nur unter den Verbindlichkeiten
     "0731": [GESELLSCHAFTER[1]!],
@@ -164,8 +170,7 @@ const KAPITAL: Record<Kontenrahmen, Record<string, EbilanzZiel>> = {
     "0800": ["bs.eqLiab.equity.subscribed.corp"],
     // Einbehaltene Kapitalertragsteuer, Soli und Kirchensteuer auf offene Ausschüttungen (ausschuettung.ts)
     "1746": [EB_KAPEST_FORDERUNG, EB_KAPEST_SCHULD],
-    "0860": ["bs.eqLiab.equity.retainedEarnings"],
-    "0868": ["bs.eqLiab.equity.retainedEarnings"],
+    "0846": ["bs.eqLiab.equity.revenueRes.legal"],
   },
   SKR04: {
     ...Object.fromEntries([
@@ -173,13 +178,13 @@ const KAPITAL: Record<Kontenrahmen, Record<string, EbilanzZiel>> = {
       ...alle("1307 1308 1309 3640 3641", GMBH_GES),
       ...alle("1330 1331 1335", SONSTIGE_GES),
       ...alle("3517 3519 3642 3643", VERB_GES),
+      ...alle("2970 2978", ["bs.eqLiab.equity.retainedEarnings"]),
     ]),
     "3511": GESELLSCHAFTER,
     "3514": [GESELLSCHAFTER[1]!],
     "2900": ["bs.eqLiab.equity.subscribed.corp"],
     "3760": [EB_KAPEST_FORDERUNG, EB_KAPEST_SCHULD],
-    "2970": ["bs.eqLiab.equity.retainedEarnings"],
-    "2978": ["bs.eqLiab.equity.retainedEarnings"],
+    "2930": ["bs.eqLiab.equity.revenueRes.legal"],
   },
 };
 
@@ -254,7 +259,6 @@ function darlehenKonten(kontenrahmen: Kontenrahmen): [string, EbilanzZiel][] {
 
 function kontenOf(kontenrahmen: Kontenrahmen): Record<string, EbilanzZiel> {
   const a = ACCOUNTS[kontenrahmen];
-  const anlagen = ASSET_ACCOUNTS[kontenrahmen];
   const entries: [string, EbilanzZiel][] = [
     [a.kasse, ["bs.ass.currAss.cashEquiv.cash"]],
     [a.bank, ["bs.ass.currAss.cashEquiv.bank", "bs.eqLiab.liab.bank.other"]],
@@ -263,6 +267,10 @@ function kontenOf(kontenrahmen: Kontenrahmen): Record<string, EbilanzZiel> {
     // Im Haben: Überzahlungen von Kunden; Verbindlichkeiten im Soll: Guthaben bei Lieferanten (DATEV „A oder B“)
     [a.forderungen, ["bs.ass.currAss.receiv.trade.other", "bs.eqLiab.liab.other.other"]],
     [a.verbindlichkeiten, ["bs.ass.currAss.receiv.other.other", "bs.eqLiab.liab.trade.genOther"]],
+    // HGB-Taxonomien 6.9/6.10: Hauptposten „erhaltene Anzahlungen auf Bestellungen“ (§ 266 Abs. 3 C.3 HGB).
+    // Amtliche Originale: https://www.esteuer.de/download/taxonomie_20250618/german-gaap-taxonomy-v6.9-2025-04-01-xbrl.zip
+    // https://www.esteuer.de/download/taxonomie_20260615/germany-gaap-taxonomy-v6.10-2026-04-01-xbrl.zip
+    [a.erhalteneAnzahlungen, ["bs.eqLiab.liab.advPaym"]],
     ...[
       ...Object.values(a.vorsteuer),
       a.vorsteuerRc,
@@ -272,6 +280,12 @@ function kontenOf(kontenrahmen: Kontenrahmen): Record<string, EbilanzZiel> {
       ...Object.values(a.ustIge),
       a.ustVorauszahlung,
       a.sondervorauszahlung,
+      // Zwischenkonto einer Gutschrift „erstattet bereits Bezahltes“: sonstige Vermögensgegenstände aus Umsatzsteuer,
+      // mit Haben-Saldo (die Berichtigung ist noch nicht gezogen) Verbindlichkeiten aus Umsatzsteuer. Die
+      // Auffangposition des Kontenbereichs (aktiva.B bzw. passiva.C) nennt es nur „nicht zuordenbar“.
+      a.vorsteuerNochNichtAbziehbar,
+      // Geparkte Umsatzsteuer nach § 13b (#2181, „Umsatzsteuer in Folgeperiode fällig“): Verbindlichkeit aus Umsatzsteuer
+      a.ustRcNochNichtEntstanden,
       // Entstandene Einfuhrumsatzsteuer: Vorsteuer wie die übrigen
       EXPENSE_CATEGORIES.einfuhrumsatzsteuer[kontenrahmen],
     ].map((k): [string, EbilanzZiel] => [k, UMSATZSTEUER]),
@@ -281,9 +295,9 @@ function kontenOf(kontenrahmen: Kontenrahmen): Record<string, EbilanzZiel> {
     [a.erloese[1900], [`${GS}.generalRateVAT`]],
     [a.erloese[700], [`${GS}.reducedRateVAT`]],
     [a.erloese[0], [`${GS}.unknownVAT`]],
-    // Leistungsort im Ausland: in Deutschland nicht steuerbar
-    [a.erloeseSonder.reverse_charge, [`${GS}.untaxable`]],
-    [a.erloeseSonder.drittland, [`${GS}.untaxable`]],
+    // Leistungsort im Ausland: in Deutschland nicht steuerbar; Bauleistung im Inland, der Kunde schuldet die Steuer (§ 13b UStG)
+    ...(["reverse_charge", "drittland", "eu_sonstige"] as const).map((k): [string, EbilanzZiel] => [a.erloeseSonder[k], [`${GS}.untaxable`]]),
+    [a.erloeseSonder.bauleistung_13b, [`${GS}.UStG13b`]],
     // Steuerfreie Lieferungen mit Vorsteuerabzug: innergemeinschaftlich an Abnehmer mit USt-IdNr. und Ausfuhr
     [a.erloeseSonder.ig_lieferung, [`${GS}.taxExemptUStG4_1b.VIES_ID`]],
     [a.erloeseSonder.ausfuhr, [`${GS}.taxExemptUStG4_1a`]],
@@ -295,29 +309,22 @@ function kontenOf(kontenrahmen: Kontenrahmen): Record<string, EbilanzZiel> {
     [a.forderungsverluste, [`${OC}.regAllowance`]],
     [a.kursAufwand, [`${OC}.currLoss`]],
     [a.kursErtrag, [`${IS}.otherOpRevenue.currGains`]],
+    // Nicht steuerbare Einnahme (#1131), DATEV „Versicherungsentschädigungen und Schadenersatzleistungen“: Mussfeld der
+    // Taxonomie; die Auffangposition nur, wenn die Buchführung den Sachverhalt nicht trennt (BMF 28.09.2011, Rz. 19)
+    [a.schadenersatz, [`${IS}.otherOpRevenue.insuranceRefunds`]],
     ...(Object.entries(KATEGORIEN) as [keyof typeof KATEGORIEN, string][]).map(([key, position]): [string, EbilanzZiel] => [
       EXPENSE_CATEGORIES[key][kontenrahmen],
       [position],
     ]),
-    [anlagen.anlage.kfz, [`${EQUIPM}.passengerCars`]],
-    [anlagen.anlage.edv, [`${EQUIPM}.office`]],
-    [anlagen.anlage.buero, [`${EQUIPM}.office`]],
-    [anlagen.anlage.sonstiges, [`${EQUIPM}.otherbga`]],
-    [anlagen.anlage.transport, [`${EQUIPM}.otherTransportMeans`]],
-    [anlagen.gwg, [`${EQUIPM}.gwg`]],
-    [anlagen.sammelposten, [`${EQUIPM}.gwgsammelposten`]],
-    [anlagen.afa, [`${DEPR}.other`]],
-    [anlagen.afaKfz, [`${DEPR}.other`]],
-    [anlagen.afaGwg, [`${DEPR}.lowValueAs`]],
-    [anlagen.afaSammelposten, [`${DEPR}.lowValueAsCollItem`]],
-    [anlagen.restbuchwert, [`${OC}.disposFixAss.bookValue.tan.other`]],
+    ...anlagenKonten(kontenrahmen),
     ...Object.entries(ERTRAGSTEUERN[kontenrahmen]),
     ...Object.entries(KAPITAL[kontenrahmen]),
     ...lohnKonten(kontenrahmen),
     ...steuerzahlungKonten(kontenrahmen),
     ...darlehenKonten(kontenrahmen),
+    ...hinzurechnungPositionen(kontenrahmen),
   ];
-  return Object.fromEntries(entries);
+  return mitFrueherenKonten(kontenrahmen, Object.fromEntries(entries));
 }
 
 export const EBILANZ_KONTEN: Record<Kontenrahmen, Readonly<Record<string, EbilanzZiel>>> = {
@@ -380,54 +387,4 @@ export function ebilanzZuordnung(
   return { zuordnung, fehlend };
 }
 
-/** Eine Zeile des Anlagenspiegels: Anschaffungskosten und AfA je Bilanzposition, brutto, Beträge positiv */
-export interface AnlagenspiegelZeile {
-  /** Bilanzposition unter bs.ass.fixAss, z. B. bs.ass.fixAss.tan.otherEquipm.passengerCars */
-  position: string;
-  akAnfang: Cents;
-  zugaenge: Cents;
-  /** Anschaffungskosten der Abgänge */
-  abgaenge: Cents;
-  afaAnfang: Cents;
-  afaJahr: Cents;
-  /** Kumulierte AfA der Abgänge */
-  afaAbgaenge: Cents;
-}
-
-/**
- * Anlagenspiegel einer Anlage im Jahr aus ihrem Abschreibungsplan (afa.ts), brutto mit den Anschaffungskosten. Eine
- * übernommene Anlage bringt ihre Anschaffungskosten mit; die AfA vor der Übernahme ist der Unterschied zum Buchwert.
- * GWG und Sammelposten scheiden aus, sobald sie abgeschrieben sind, im Jahr der letzten AfA (übliche Darstellung, der
- * Buchwert ist dann 0); andere Anlagen bleiben bis zum Abgang. null: im Jahr nicht im Bestand.
- */
-export function anlagenspiegelZeile(
-  kontenrahmen: Kontenrahmen,
-  asset: ScheduleAsset & { account: string },
-  schedule: readonly ScheduleYear[],
-  year: number,
-): AnlagenspiegelZeile | null {
-  const position = EBILANZ_KONTEN[kontenrahmen][asset.account]?.[0];
-  if (!position) throw new Error(`Anlagekonto ${asset.account} hat keine Position in der E-Bilanz`);
-  const start = Number((asset.opening?.date ?? asset.acquisitionDate).slice(0, 4));
-  const row = schedule.find((r) => r.year === year);
-  const last = schedule.at(-1);
-  const written = asset.method === "gwg" || asset.method === "sammelposten";
-  // Abgang im Jahr: verkauft oder entnommen, bei GWG und Sammelposten auch das Jahr der letzten AfA
-  const leaves = (asset.disposalDate && asset.method !== "sammelposten" ? Number(asset.disposalDate.slice(0, 4)) : null) ?? (written ? last?.year : null);
-  if (year < start || (leaves != null && year > leaves)) return null;
-  const cost = asset.cost;
-  const akAnfang = start < year || asset.opening ? cost : 0;
-  const bookValueStart = row ? row.opening : 0;
-  const afaJahr = row?.depreciation ?? 0;
-  const gone = leaves === year;
-  return {
-    position,
-    akAnfang,
-    zugaenge: akAnfang === 0 ? cost : 0,
-    abgaenge: gone ? cost : 0,
-    afaAnfang: akAnfang - bookValueStart,
-    afaJahr,
-    // Beim Abgang ist alles bis auf den Restbuchwert abgeschrieben; der Restbuchwert geht als Aufwand ab
-    afaAbgaenge: gone ? cost - (row?.disposal ?? 0) : 0,
-  };
-}
+export * from "./anlagenspiegel.ts";

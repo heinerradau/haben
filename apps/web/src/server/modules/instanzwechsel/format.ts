@@ -1,0 +1,32 @@
+/*
+ * Kennung und Version der Einstellungsdatei (#488), ohne Datenbank, damit felder.test.ts sie liest. Die Version steigt,
+ * wenn eine ältere Instanz die neue Datei nicht mehr richtig übernähme, etwa weil ein Feld dazukommt, das sie still
+ * verwürfe; der Import muss Dateien älterer Versionen weiter lesen.
+ */
+export const SETTINGS_EXPORT_FORMAT = "haben-einstellungen";
+// 2: Textbausteine mit „Standard für“, die Standard-Einleitungen sind keine Firmendaten mehr (#1494). Eine Datei der
+// Version 1 liest der Import weiter, ihre Einleitungen werden zu Standard-Bausteinen (alteStandardEinleitungen).
+// 3: Artikel mit arbeitskosten (§ 35a EStG, #712). Eine Datei der Version 1 oder 2 liest der Import weiter, ihre Artikel
+// bekommen false (articleInputSchema).
+// 4: Standard-Textbaustein je Mahnstufe statt „mahnung“ (#1678). Ein Standard „mahnung“ einer älteren Datei gilt danach
+// für jede Stufe (alterMahnungsStandard in stammdaten/uebernahme.ts).
+// 5: weitere Zahlungskonten und das bevorzugte Zahlungskonto am Kontakt (#1887). Eine ältere Datei hat keine; ihre Kontakte
+// bekommen den Standard.
+// 6: Adresszusatz am Kontakt (#914). Eine ältere Datei hat keinen; ihre Kontakte bekommen einen leeren (contactSchema).
+// 7: Antwortadresse im E-Mail-Versand (#2045). Eine ältere Datei hat keine; übernommen wird eine leere (mailCommonSchema).
+// 8: Mindestbestand der Liquiditätsvorschau in den Firmendaten (#1381). Eine ältere Datei hat keinen; die Firma bekommt
+// keinen (firmaErgaenzen in stammdaten/uebernahme.ts).
+// 9: Abweichende Postanschrift in den Firmendaten (#923). Eine ältere Datei hat keine; die Firma behält ihre, in einer
+// neuen Instanz also keine (companySchema in stammdaten/company.ts).
+// 10: Zahlungssatz und Schlusssatz in den Firmendaten (#1211). Eine ältere Datei hat keine; die Firma behält ihre, in einer
+// neuen Instanz also die Vorgabe (companySchema in stammdaten/company.ts).
+// 11: Schalter „Lohn in der Liquiditätsvorschau“ in den Firmendaten (#1381). Eine ältere Datei hat keinen; die Firma bekommt
+// „automatisch“ (firmaErgaenzen in stammdaten/uebernahme.ts).
+// 12: Englische Bezeichnung und Beschreibung der Artikel (#2150). Eine ältere Datei hat keine; die Artikel kommen ohne
+// an (articleInputSchema in stammdaten/articles.ts).
+// 13: WEEE-Reg.-Nr. in den Firmendaten. Eine ältere Datei hat keine; die Firma behält ihre, in einer neuen Instanz also
+// keine (companySchema in stammdaten/company.ts).
+// 14: Herkunft aus dem Umzug aus MOCO am Kontakt (mocoId). Eine ältere Datei hat keine; ihre Kontakte bekommen keine
+// (kontaktZusatzSchema in stammdaten/uebernahme.ts).
+// 15: eigene Schriften für eigene Layouts (#1376). Eine ältere Datei hat keine.
+export const SETTINGS_EXPORT_VERSION = 15;

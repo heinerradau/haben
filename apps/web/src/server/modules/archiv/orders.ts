@@ -1,34 +1,32 @@
-import { lexDate, lexToCents, type SevdeskClient, type SevOrder } from "@haben/import";
-import { and, between, desc, eq, ilike, or, sql } from "drizzle-orm";
+import { lexDate, lexToCents, type SevDocumentPos, type SevdeskClient, type SevOrder } from "@haben/import";
+import { and, between, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { ORDER_KINDS, orderSourceName } from "../../../lib/auftraege.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
+import { textebeneAnfrage } from "../../db/volltext.ts";
 import { UserError } from "../../errors.ts";
 import { loadFile, sha256Of, storeFile } from "../../storage.ts";
 import { storeLegacyOrder } from "./legacy-store.ts";
+import { archivPdfIds } from "./search.ts";
 
-export const ORDER_KINDS = { AN: "Angebot", AB: "Auftragsbestätigung", LI: "Lieferschein" } as const;
-export const ORDER_STATUSES: Record<string, string> = {
-  "100": "Entwurf",
-  "200": "Ausgegeben / versendet",
-  "300": "Abgelehnt",
-  "500": "Angenommen",
-  "750": "Teilweise berechnet",
-  "1000": "Vollständig berechnet",
-  draft: "Entwurf",
-  open: "Offen",
-  declined: "Geschlossen / abgelehnt",
-  accepted: "Angenommen",
-  partlyInvoiced: "Teilweise berechnet",
-  invoiced: "Vollständig berechnet",
-};
+export { ORDER_KINDS, ORDER_STATUSES } from "../../../lib/auftraege.ts";
 export class OrderArchiveError extends UserError {}
 
 export function isImportableOrder(order: SevOrder): order is SevOrder & { orderType: keyof typeof ORDER_KINDS } {
   return Object.hasOwn(ORDER_KINDS, order.orderType ?? "") && [100, 200, 300, 500, 750, 1000].includes(Number(order.status));
 }
 
-/** Nur Metadaten-Endpunkte: getPdf kann laut OpenAPI den Quellvorgang verändern. */
-export async function importOrder(actor: string, importId: string, client: SevdeskClient, order: SevOrder): Promise<boolean> {
+/**
+ * Nur Metadaten-Endpunkte: getPdf kann laut OpenAPI den Quellvorgang verändern. `loadPositions` liefert die Positionen, im
+ * Umzug aus dem Massenabruf; ohne sie je Auftrag über die API.
+ */
+export async function importOrder(
+  actor: string,
+  importId: string,
+  client: SevdeskClient,
+  order: SevOrder,
+  loadPositions: (orderId: string) => Promise<SevDocumentPos[]> = (id) => client.orderPositions(id),
+): Promise<boolean> {
   if (!isImportableOrder(order)) return false;
   const externalId = String(order.id);
   const [existing] = await db
@@ -42,7 +40,7 @@ export async function importOrder(actor: string, importId: string, client: Sevde
   // sevDesk Model_OrderResponse: sum*ForeignCurrency sind die Summen in Fremdwährung;
   // fehlende Fremdwährungswerte niemals als EUR-Basisbeträge mit anderem Währungscode anzeigen.
   const foreign = currency !== "EUR";
-  const positions = await client.orderPositions(externalId);
+  const positions = await loadPositions(externalId);
   const relatedObjects = await client.orderRelatedObjects(externalId);
   return withActor(actor, async (tx) => {
     const [contact] = order.contact
@@ -97,28 +95,37 @@ export async function orderArchiveOverview() {
 }
 
 export async function listOrderDocuments(filter: { year: number; search: string; kind?: keyof typeof ORDER_KINDS }) {
+  const o = schema.legacyOrderDocuments;
   const term = filter.search.trim();
+  const anfrage = textebeneAnfrage(term);
   return db
     .select({
-      id: schema.legacyOrderDocuments.id,
-      kind: schema.legacyOrderDocuments.kind,
-      number: schema.legacyOrderDocuments.number,
-      date: schema.legacyOrderDocuments.date,
-      contactName: schema.legacyOrderDocuments.contactName,
-      status: schema.legacyOrderDocuments.status,
-      currency: schema.legacyOrderDocuments.currency,
-      gross: schema.legacyOrderDocuments.gross,
+      id: o.id,
+      kind: o.kind,
+      number: o.number,
+      date: o.date,
+      contactName: o.contactName,
+      status: o.status,
+      currency: o.currency,
+      gross: o.gross,
       files: sql<number>`(select count(*)::int from legacy_order_files f where f.order_id = legacy_order_documents.id)`,
     })
-    .from(schema.legacyOrderDocuments)
+    .from(o)
     .where(
       and(
-        between(schema.legacyOrderDocuments.date, `${filter.year}-01-01`, `${filter.year}-12-31`),
-        filter.kind ? eq(schema.legacyOrderDocuments.kind, filter.kind) : undefined,
-        term ? or(ilike(schema.legacyOrderDocuments.number, `%${term}%`), ilike(schema.legacyOrderDocuments.contactName, `%${term}%`)) : undefined,
+        between(o.date, `${filter.year}-01-01`, `${filter.year}-12-31`),
+        filter.kind ? eq(o.kind, filter.kind) : undefined,
+        term
+          ? or(
+              ilike(o.number, `%${term}%`),
+              ilike(o.contactName, `%${term}%`),
+              // Ab drei Zeichen Text auch im Text der PDFs (#2160)
+              anfrage === null ? undefined : inArray(o.id, archivPdfIds("auftrag", anfrage)),
+            )
+          : undefined,
       ),
     )
-    .orderBy(desc(schema.legacyOrderDocuments.date), desc(schema.legacyOrderDocuments.number));
+    .orderBy(desc(o.date), desc(o.number), desc(o.id));
 }
 
 export async function orderDocumentDetail(id: string) {
@@ -132,22 +139,24 @@ export async function orderDocumentDetail(id: string) {
     .orderBy(schema.legacyOrderPdfAttempts.createdAt);
   const { raw, ...fields } = document;
   const text = (value: unknown) => (typeof value === "string" || typeof value === "number" ? String(value) : "");
-  const positions = Array.isArray(raw.positions)
-    ? raw.positions
+  // sevDesk liefert positions, FastBill ITEMS
+  const items = Array.isArray(raw.positions) ? raw.positions : Array.isArray(raw.ITEMS) ? raw.ITEMS : null;
+  const positions = items
+    ? items
         .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === "object")
         .map((p, index) => ({
-          id: text(p.id) || String(index),
-          name: text(p.name),
-          quantity: text(p.quantity),
-          price: text(p.price),
-          taxRate: text(p.taxRate),
+          id: text(p.id ?? p.ESTIMATE_ITEM_ID) || String(index),
+          name: text(p.name ?? p.DESCRIPTION),
+          quantity: text(p.quantity ?? p.QUANTITY),
+          price: text(p.price ?? p.UNIT_PRICE),
+          taxRate: text(p.taxRate ?? p.VAT_PERCENT),
           text: text(p.text),
         }))
     : [];
   return {
     document: {
       ...fields,
-      sourceName: fields.source === "import" ? text(raw.sourceName) || "JSON-Import" : "sevDesk",
+      sourceName: orderSourceName(fields.source, text(raw.sourceName)),
       sourceExternalId: fields.source === "import" ? text(raw.externalId) : fields.externalId,
       positions,
       relatedObjects: JSON.stringify(raw.relatedObjects ?? []),

@@ -1,36 +1,52 @@
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type ReactNode } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
-  ACCENT_PATTERN,
-  contrastOnWhite,
   DEFAULT_DESIGN,
+  eingebautesLayout,
   LETTERHEAD_FONTS,
+  type LayoutDocumentType,
+  layoutLogo,
+  layoutOptionen,
+  layoutVorgaben,
+  type LayoutVorgaben,
   type LetterheadFont,
-  MIN_TEXT_CONTRAST,
   type LetterheadDesign,
   type LetterheadDesignInput,
   type LogoPosition,
   type LogoSize,
 } from "@haben/core";
+import { fontFamilyOf, fontGroups, fontOfItem, isLetterheadFontChoice } from "../lib/letterhead-font.ts";
 import { useAction } from "../lib/use-action.ts";
 import { useLoadedState } from "../lib/use-loaded-state.ts";
 import { saveLetterheadDesign } from "../server/functions/logo.ts";
+import { AccentField } from "./AccentField.tsx";
+import { Select } from "./Select.tsx";
 import { Field } from "./Field.tsx";
 import { layoutHint, LayoutHintText, layoutHintId, type LayoutHints } from "./LayoutHint.tsx";
 import { LogoUpload } from "./LogoUpload.tsx";
 import { NoticeBanner } from "./NoticeBanner.tsx";
+import { Segmented } from "./Segmented.tsx";
+import { LayoutOptionFields } from "./LayoutOptionFields.tsx";
 
 /** Ungespeicherte Änderungen an der Gestaltung: Die Vorschau zeigt sie sofort, gespeichert wird erst auf Zuruf */
 export function useDesignDraft(initial: LetterheadDesign = DEFAULT_DESIGN) {
   const [saved, setSaved] = useLoadedState(initial);
   const [changes, setChanges] = useState<LetterheadDesignInput>({});
+  const [preview, setPreview] = useState<LetterheadDesignInput | null>(null);
   const design = { ...saved, ...changes };
   return {
     design,
     changes,
+    /** Was das Blatt zeigt: die Änderungen und darüber die Probe; gespeichert werden nur die Änderungen */
+    sheetInput: preview ? { ...changes, ...preview } : changes,
+    preview,
+    setPreview,
     dirty: (Object.keys(changes) as (keyof LetterheadDesignInput)[]).some((key) => changes[key] !== saved[key]),
     set: (input: LetterheadDesignInput) => setChanges((current) => ({ ...current, ...input })),
-    discard: () => setChanges({}),
+    discard: () => {
+      setChanges({});
+      setPreview(null);
+    },
     /** Nach dem Speichern: Der Editor lädt nicht neu, damit getippte Eingaben im Formular bleiben. Was sich seit dem Klick geändert hat, bleibt ungespeichert stehen */
     commit: (sent: LetterheadDesignInput) => {
       setSaved((current) => ({ ...current, ...sent }));
@@ -44,6 +60,24 @@ export function useDesignDraft(initial: LetterheadDesign = DEFAULT_DESIGN) {
 
 export type DesignDraft = ReturnType<typeof useDesignDraft>;
 
+/**
+ * Revision des Blatts: das Logo und die Gestaltung samt Probe. Nach dem Speichern sind die Änderungen leer wie vor der
+ * ersten, das Blatt muss trotzdem neu gesetzt werden und darf kein gemerktes von vorher zeigen. Wird die geprobte Schrift
+ * gewählt, bleibt der Stand derselbe, und das Blatt der Probe gilt weiter
+ */
+export const sheetRevision = (logo: string | null, draft: DesignDraft): string => JSON.stringify([logo, { ...draft.design, ...draft.preview }]);
+
+/** Über dem Blatt, solange es eine Schrift nur zur Probe zeigt: Das Feld nennt weiter die gewählte, am Handy ist es verdeckt */
+export function FontPreviewNote({ draft }: { draft: DesignDraft }) {
+  const font = draft.preview?.font;
+  if (!font || font === draft.design.font) return null;
+  return (
+    <p className="sheet-preview-note" role="status">
+      Probe: {font === "layout" ? "Schrift des Layouts" : LETTERHEAD_FONTS[font].name}. Klick oder Enter übernimmt, Esc nimmt zurück.
+    </p>
+  );
+}
+
 const LOGO_SIZE_OPTIONS: { value: LogoSize; label: string; name: string }[] = [
   { value: "s", label: "S", name: "Klein" },
   { value: "m", label: "M", name: "Mittel" },
@@ -52,6 +86,7 @@ const LOGO_SIZE_OPTIONS: { value: LogoSize; label: string; name: string }[] = [
 
 const LOGO_POSITION_OPTIONS: { value: LogoPosition; label: string; name: string }[] = [
   { value: "links", label: "Links", name: "Links" },
+  { value: "mitte", label: "Mitte", name: "Mitte" },
   { value: "rechts", label: "Rechts", name: "Rechts" },
 ];
 
@@ -59,50 +94,22 @@ const SWITCHES = [
   { key: "foldMarks", label: "Falz- und Lochmarken" },
   { key: "giroCode", label: "GiroCode" },
   { key: "customerNumber", label: "Kundennummer" },
-  { key: "itemNumber", label: "Artikelnummer" },
-  { key: "vatColumn", label: "Spalte USt je Position" },
+  { key: "itemNumber", label: "Artikelnummer", positions: true },
+  { key: "vatColumn", label: "Spalte USt je Position", positions: true },
 ] as const;
 
-const SWATCHES = [
-  { hex: "#1F6F5C", name: "Grün" },
-  { hex: "#1D4E89", name: "Blau" },
-  { hex: "#6B3FA0", name: "Violett" },
-  { hex: "#9B1C1C", name: "Rot" },
-  { hex: "#B45309", name: "Orange" },
-  { hex: "#3F4A44", name: "Grau" },
-];
+/** Ziffern und Eurozeichen, wie sie auf dem Beleg stehen; nur zum Ansehen, kein Teil des Namens */
+const FONT_SAMPLE = "Rechnung 1.234,56 €";
 
-export function Segmented<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-  disabled,
-  describedBy,
-}: {
-  label: string;
-  options: { value: T; label: string; name: string }[];
-  value: T;
-  onChange: (value: T) => void;
-  disabled?: boolean | undefined;
-  describedBy?: string | undefined;
-}) {
+/** Eintrag der Liste „Schrift“: Name und Probezeile in der Schrift; die Probezeile gehört nicht zum Namen */
+function FontItem({ label, font }: { label: string; font: LetterheadFont }) {
   return (
-    <div className="segmented" role="group" aria-label={label} aria-describedby={describedBy}>
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          className="btn btn-sm"
-          title={option.name}
-          aria-pressed={value === option.value}
-          disabled={disabled}
-          onClick={() => onChange(option.value)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
+    <span className="letterhead-font" style={{ fontFamily: fontFamilyOf(font) }}>
+      <span className="letterhead-font-name">{label}</span>
+      <span className="letterhead-font-sample" aria-hidden="true">
+        {FONT_SAMPLE}
+      </span>
+    </span>
   );
 }
 
@@ -111,37 +118,59 @@ export function DesignOptionFields({
   design,
   onChange,
   vatRates = 0,
+  positions = true,
   logoUpload,
   hints,
+  vorgaben,
+  logoStellen,
+  onPreview,
 }: {
   design: LetterheadDesign;
   onChange: (input: LetterheadDesignInput) => void;
+  /** Probe aus der Liste „Schrift“ (Maus oder Pfeiltasten), null = wieder das Gewählte; nur wo ein Blatt daneben steht */
+  onPreview?: ((input: LetterheadDesignInput | null) => void) | undefined;
   /** Steuersätze des geöffneten Belegs; in den Einstellungen gibt es keinen */
   vatRates?: number;
+  /** Ohne Positionen (Mahnung) fehlen die Schalter, die nur auf Positionen wirken */
+  positions?: boolean;
   /** Das Hochladen; deaktiviert es selbst, wenn layoutHint(hints, "logo") aus ist, der Hinweis steht hier */
   logoUpload: ReactNode;
   /** Nur in den Einstellungen: Einstellungen, die ein zugeordnetes eigenes Layout nicht verwendet */
   hints?: LayoutHints | undefined;
+  /** Vorgaben des eingebauten Layouts, wo eines feststeht (Vorschau); nennt die Schrift bei „Wie im Layout“ */
+  vorgaben?: LayoutVorgaben | undefined;
+  /** Stellen, die das eingebaute Layout erlaubt; die anderen sind aus */
+  logoStellen?: readonly LogoPosition[] | undefined;
 }) {
   const hint = (option: string) => layoutHint(hints, option);
+  // Hängt die Liste mit einer Probe aus, ohne zuzuklappen (Layout gewechselt, Spalte geschlossen), gilt wieder das Gewählte
+  const onPreviewRef = useRef(onPreview);
+  onPreviewRef.current = onPreview;
+  useEffect(() => () => onPreviewRef.current?.(null), []);
+  const stellenAus = LOGO_POSITION_OPTIONS.map((option) => option.value).filter(
+    (stelle) => (stelle === "mitte" && hint("logoMitte")?.aus) || (logoStellen && !logoStellen.includes(stelle)),
+  );
   return (
     <>
       <section>
         <h3>Schrift</h3>
         <Field label="Schrift" hideLabel hint={hint("font")?.text}>
           {(control) => (
-            <select
+            <Select
               {...control}
               value={design.font}
               disabled={hint("font")?.aus}
-              onChange={(event) => onChange({ font: event.target.value as LetterheadFont })}
-            >
-              {(Object.keys(LETTERHEAD_FONTS) as LetterheadFont[]).map((font) => (
-                <option key={font} value={font}>
-                  {LETTERHEAD_FONTS[font].name}
-                </option>
-              ))}
-            </select>
+              groups={fontGroups(vorgaben?.font)}
+              renderLabel={(item) => {
+                // „Wie im Layout“ und das geschlossene Feld bleiben in der Schrift der Oberfläche
+                const font = fontOfItem(item.key);
+                return font ? FontItem({ label: item.label, font }) : undefined;
+              }}
+              // Offen zum Vergleichen nur neben dem Blatt; in den Einstellungen steht keine Vorschau daneben
+              keepOpen={onPreview !== undefined}
+              onPreview={onPreview && ((value) => onPreview(value !== null && isLetterheadFontChoice(value) ? { font: value } : null))}
+              onChange={(value) => isLetterheadFontChoice(value) && onChange({ font: value })}
+            />
           )}
         </Field>
       </section>
@@ -150,98 +179,74 @@ export function DesignOptionFields({
         {logoUpload}
         <LayoutHintText option="logo" hint={hint("logo")} />
         <div className="design-logo-row">
-          <Segmented
-            label="Größe des Logos"
-            options={LOGO_SIZE_OPTIONS}
-            value={design.logoSize}
-            onChange={(logoSize) => onChange({ logoSize })}
-            disabled={hint("logoSize")?.aus}
-            describedBy={layoutHintId("logoSize", hint("logoSize"))}
-          />
-          <Segmented
-            label="Seite des Logos"
-            options={LOGO_POSITION_OPTIONS}
-            value={design.logoPosition}
-            onChange={(logoPosition) => onChange({ logoPosition })}
-            disabled={hint("logoPosition")?.aus}
-            describedBy={layoutHintId("logoPosition", hint("logoPosition"))}
-          />
+          <fieldset className="field">
+            <legend>Größe</legend>
+            <Segmented
+              label="Größe des Logos"
+              options={LOGO_SIZE_OPTIONS}
+              value={design.logoSize}
+              onChange={(logoSize) => onChange({ logoSize })}
+              disabled={hint("logoSize")?.aus}
+              describedBy={layoutHintId("logoSize", hint("logoSize"))}
+            />
+          </fieldset>
+          <fieldset className="field">
+            <legend>Stelle</legend>
+            <Segmented
+              label="Stelle des Logos"
+              options={LOGO_POSITION_OPTIONS}
+              value={design.logoPosition}
+              onChange={(logoPosition) => onChange({ logoPosition })}
+              disabled={hint("logoPosition")?.aus}
+              disabledValues={stellenAus}
+              describedBy={
+                [layoutHintId("logoPosition", hint("logoPosition")), layoutHintId("logoMitte", hint("logoMitte"))].filter(Boolean).join(" ") || undefined
+              }
+            />
+          </fieldset>
         </div>
         <LayoutHintText option="logoSize" hint={hint("logoSize")} />
         <LayoutHintText option="logoPosition" hint={hint("logoPosition")} />
+        <LayoutHintText option="logoMitte" hint={hint("logoMitte")} />
       </section>
       <section>
         <h3>Auf dem Blatt</h3>
-        {SWITCHES.map(({ key, label }) => {
-          const entry = hint(key);
-          const box = (
-            <label key={key} className="checkbox">
-              <input
-                type="checkbox"
-                checked={design[key]}
-                disabled={entry?.aus}
-                aria-describedby={layoutHintId(key, entry)}
-                onChange={(event) => onChange({ [key]: event.target.checked })}
-              />
-              {label}
-            </label>
-          );
-          // Hinweis außerhalb des Labels, sonst zählte er zum Namen (DESIGN.md)
-          return entry ? (
-            <div key={key} className="checkbox-hinted">
-              {box}
-              <LayoutHintText option={key} hint={entry} />
-            </div>
-          ) : (
-            box
-          );
-        })}
+        <div>
+          {SWITCHES.filter((entry) => positions || !("positions" in entry)).map(({ key, label }) => {
+            const entry = hint(key);
+            const box = (
+              <label key={key} className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={design[key]}
+                  disabled={entry?.aus}
+                  aria-describedby={layoutHintId(key, entry)}
+                  onChange={(event) => onChange({ [key]: event.target.checked })}
+                />
+                {label}
+              </label>
+            );
+            // Hinweis außerhalb des Labels, sonst zählte er zum Namen (DESIGN.md)
+            return entry ? (
+              <div key={key} className="checkbox-hinted">
+                {box}
+                <LayoutHintText option={key} hint={entry} />
+              </div>
+            ) : (
+              box
+            );
+          })}
+        </div>
         {!design.vatColumn && vatRates > 1 && (
           <div className="banner banner-info" role="status">
             Dieser Beleg hat mehrere Steuersätze, deshalb bleibt die Spalte USt stehen.
           </div>
         )}
-        <p className="small muted">Bei mehreren Steuersätzen bleibt die Spalte USt stehen. Pflichtangaben und Summen lassen sich hier nicht ausblenden.</p>
+        <p className="small muted">
+          {positions && "Bei mehreren Steuersätzen bleibt die Spalte USt stehen. "}Pflichtangaben und Summen lassen sich hier nicht ausblenden.
+        </p>
       </section>
     </>
-  );
-}
-
-function AccentField({ accent, onChange }: { accent: string; onChange: (accent: string) => void }) {
-  const weak = ACCENT_PATTERN.test(accent) && contrastOnWhite(accent) < MIN_TEXT_CONTRAST;
-  const custom = !SWATCHES.some((swatch) => swatch.hex === accent.toUpperCase());
-  return (
-    <section>
-      <h3>Farbe</h3>
-      <div className="color-swatches">
-        <label className="color-swatch color-swatch-custom" title="Eigene Farbe wählen" data-active={custom || undefined}>
-          <span>{custom && <span className="color-swatch-dot" style={{ background: accent }} />}</span>
-          <input type="color" aria-label="Eigene Farbe wählen" value={accent.toLowerCase()} onChange={(event) => onChange(event.target.value.toUpperCase())} />
-        </label>
-        {SWATCHES.map((swatch) => (
-          <button
-            key={swatch.hex}
-            type="button"
-            className="color-swatch"
-            aria-label={swatch.name}
-            aria-pressed={accent.toUpperCase() === swatch.hex}
-            onClick={() => onChange(swatch.hex)}
-          >
-            <span style={{ background: swatch.hex }} />
-          </button>
-        ))}
-      </div>
-      {custom && (
-        <p className="small muted">
-          Eigene Farbe <span className="mono">{accent}</span>
-        </p>
-      )}
-      {weak && (
-        <div className="banner banner-info" role="status">
-          Diese Farbe ist auf weißem Papier schwer zu lesen.
-        </div>
-      )}
-    </section>
   );
 }
 
@@ -249,11 +254,17 @@ function AccentField({ accent, onChange }: { accent: string; onChange: (accent: 
 export function DesignPanel({
   draft,
   vatRates,
+  positions = true,
   logo,
   onLogoChanged,
+  layoutType,
 }: {
   draft: DesignDraft;
   vatRates: number;
+  /** Belegart der Vorschau; ihr Layout bestimmt Optionen, Vorgaben und erlaubte Stellen des Logos */
+  layoutType: LayoutDocumentType;
+  /** Ohne Positionen (Mahnung) fehlen Artikelnummer und Spalte USt */
+  positions?: boolean;
   logo: string | null;
   onLogoChanged: (sha256: string | null) => void;
 }) {
@@ -267,20 +278,35 @@ export function DesignPanel({
       draft.commit(sent);
     }, "Gespeichert. Gilt für alles, was ab jetzt erzeugt wird.");
 
+  const ref = draft.design.layouts[layoutType];
+  const layout = ref.kind === "eingebaut" ? eingebautesLayout(ref.id) : undefined;
+  const optionen = layout ? layoutOptionen(layout, draft.design.layoutOptions[layout.id]) : {};
+  const vorgaben = layout ? layoutVorgaben(layout, optionen) : undefined;
+
   return (
     <aside className="design-panel" aria-label="Gestaltung">
       <div className="design-panel-body">
-        <AccentField accent={draft.design.accent} onChange={(accent) => draft.set({ accent })} />
+        <section className="layout-options">
+          <h3>Layout: {layout ? layout.name : "eigenes"}</h3>
+          <p className="small muted">Ändern unter Einstellungen › Beleggestaltung</p>
+          {layout && <LayoutOptionFields layoutId={layout.id} design={draft.design} onChange={(layoutOptions) => draft.set({ layoutOptions })} />}
+        </section>
+        <AccentField accent={draft.design.accent} fromLayout={draft.design.accentFromLayout} layoutAccent={vorgaben?.accent} onChange={draft.set} />
         <DesignOptionFields
+          vorgaben={vorgaben}
+          logoStellen={layout ? layoutLogo(layout, optionen) : undefined}
           design={draft.design}
           onChange={draft.set}
+          onPreview={draft.setPreview}
           vatRates={vatRates}
+          positions={positions}
           logoUpload={<LogoUpload sha256={logo} onChanged={onLogoChanged} />}
         />
       </div>
       <div className="design-panel-foot">
         <p className="small muted">
-          Standardgestaltung: gilt für alles, was ab jetzt erzeugt wird, auch für offene Entwürfe. Festgeschriebene PDFs bleiben unverändert.
+          Gilt für alles, was ab jetzt erzeugt wird, auch für offene Entwürfe; ohne Speichern ist es nur eine Vorschau. Festgeschriebene PDFs bleiben
+          unverändert.
           {draft.dirty && " Beim Schließen der Vorschau gehen ungespeicherte Änderungen verloren."}
         </p>
         <NoticeBanner notice={notice} />
@@ -289,7 +315,7 @@ export function DesignPanel({
             Verwerfen
           </button>
           <button type="button" className="btn btn-primary" disabled={busy || !draft.dirty} onClick={() => void onSave()}>
-            Für alle Belege speichern
+            Gestaltung speichern
           </button>
         </div>
       </div>

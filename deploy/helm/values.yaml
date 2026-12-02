@@ -1,0 +1,178 @@
+# Haben in Kubernetes: App mit täglichem Backup im selben Pod, auf Wunsch mit eigener PostgreSQL.
+# Anleitung: https://haben.app/kubernetes.html
+
+# Domain ohne https://, unter der Haben läuft (BETTER_AUTH_URL). Passkeys hängen daran; später nicht mehr ändern.
+domain: ""
+
+image:
+  # Version von Haben in Anführungszeichen, etwa "0.9.0" (https://github.com/Speicherstadt/haben/releases). Gilt für App,
+  # Backup und Datenbank. Für ein Update: Backup, dann anheben.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+app:
+  image: docker.io/tristanteu/haben
+  # Geheime Umgebungsvariablen; das Chart legt daraus ein Secret an. Pflicht sind die beiden Schlüssel
+  # (je `openssl rand -base64 32`, zusätzlich im Passwortmanager sichern), ohne postgresql.enabled auch DATABASE_URL,
+  # für getrennte Datenbankrollen dazu MIGRATION_DATABASE_URL. Weitere geheime Werte wie ANTHROPIC_API_KEY,
+  # OIDC_CLIENT_SECRET, EXTRACTION_API_KEY, ENABLE_BANKING_KEY, HABEN_SETUP_CODE oder HABEN_METRICS_TOKEN gehören
+  # ebenfalls hierher.
+  secretEnv:
+    BETTER_AUTH_SECRET: ""
+    HABEN_ENCRYPTION_KEY: ""
+  # Oder ein vorhandenes Secret mit den Variablen als Schlüsseln, etwa aus Sealed Secrets oder External Secrets; dann
+  # gilt secretEnv nicht. Mit postgresql.enabled gehören DATABASE_URL und MIGRATION_DATABASE_URL hinein.
+  existingSecret: ""
+  # Übrige Umgebungsvariablen, jeder Wert in Anführungszeichen; siehe
+  # https://haben.app/installation-konfiguration.html#umgebungsvariablen
+  env: {}
+    # ERIC_AUTO_INSTALL: "ja"
+    # EXTRACTION_BASE_URL: "http://ollama.ki.svc:11434/v1"
+    # EXTRACTION_MODEL: "qwen2.5vl:7b"
+  persistence:
+    # Belegdateien; gehören ins Backup
+    belege:
+      size: 10Gi
+      storageClass: ""
+    # Von Haben heruntergeladenes ERiC; ein Wechsel der Version braucht neben der alten rund 800 MB
+    eric:
+      size: 2Gi
+      storageClass: ""
+  # /tmp liegt im Arbeitsspeicher und zählt gegen limits.memory: ELSTER-Zertifikat bei jedem Aufruf von ERiC und
+  # Arbeitskopien beim Auslesen von PDFs
+  resources: {}
+  # Obergrenze für /tmp, etwa "256Mi"; leer: bis zum Memory-Limit der App, ohne Limit bis zum Speicher des Knotens
+  tmpSizeLimit: ""
+  # Etwa ERiC von Hand (ERIC_HOME) oder die x86_64-Laufzeit für ELSTER auf arm64 (ERIC_WORKER_COMMAND), aus extraVolumes
+  extraVolumeMounts: []
+
+postgresql:
+  # false: eigene Datenbank, etwa CloudNativePG; die Zugänge dann in app.secretEnv
+  enabled: true
+  image: docker.io/tristanteu/haben-db
+  # Gilt für Datenbank und Backup, ohne Angabe image.tag. Beim Zurücknehmen eines Updates hier die neue Version
+  # eintragen: haben-db hebt den Bestand auf eine neue PostgreSQL-Version an und kann nicht zurück, und das Backup
+  # braucht deren pg_dump.
+  tag: ""
+  # Eigentümer haben und App-Rolle haben_app, nur Buchstaben und Ziffern: je `openssl rand -hex 24`. Die Datenbank legt
+  # die App-Rolle bei ihrem ersten Start an; danach ändert eine neue Angabe hier kein Passwort in der Datenbank.
+  password: ""
+  appPassword: ""
+  # Oder ein vorhandenes Secret mit den Schlüsseln POSTGRES_PASSWORD und APP_PASSWORD; dann auch app.existingSecret
+  existingSecret: ""
+  persistence:
+    # Ein Upgrade auf eine neue PostgreSQL-Version braucht vorübergehend den doppelten Platz
+    size: 10Gi
+    storageClass: ""
+  resources: {}
+
+backup:
+  # Tägliches Backup von Datenbank und Belegen mit restic im Pod der App
+  enabled: true
+  image: docker.io/tristanteu/haben-backup
+  # RESTIC_PASSWORD ist Pflicht (`openssl rand -base64 32`, im Passwortmanager sichern). Dazu für S3 AWS_ACCESS_KEY_ID
+  # und AWS_SECRET_ACCESS_KEY, ohne postgresql.enabled PGPASSWORD des Eigentümers.
+  secretEnv:
+    RESTIC_PASSWORD: ""
+  # Oder ein vorhandenes Secret mit diesen Variablen als Schlüsseln
+  existingSecret: ""
+  # Jeder Wert in Anführungszeichen; siehe https://haben.app/installation-backup.html#backup-und-wiederherstellen
+  env: {}
+    # RESTIC_REPOSITORY: "s3:s3.eu-central-1.amazonaws.com/bucket/haben"
+    # rclone-Ziele (WebDAV, OneDrive, SMB ...): RESTIC_REPOSITORY: "rclone:<abschnitt>:<pfad>", dazu die rclone.conf
+    # einhängen (extraVolumeMounts/extraVolumes unten); Vorgabepfad im Image ist /var/lib/haben-backup/rclone.conf
+    # BACKUP_TIME: "03:15"
+    # BACKUP_HOST: "haben"
+    # RESTORE_CHECK_DAYS: "7"
+    # Ohne postgresql.enabled: Eigentümerzugang zur Datenbank
+    # PGHOST: "haben-db-rw.datenbank.svc"
+    # PGUSER: "haben"
+    # PGDATABASE: "haben"
+  # Zusätzliche Volumes für den Backup-Container, etwa die rclone-Konfiguration. Der Vorgabepfad im Image ist
+  # /var/lib/haben-backup/rclone.conf; ohne subPath überschreibt ein Mount das Verzeichnis mit dem Dump und dem
+  # Zustand von backup.sh. Ein Secret reicht nur für Ziele ohne Anmeldung (WebDAV, SMB, SFTP): rclone schreibt einen
+  # erneuerten Token zurück und braucht dafür ein schreibbares Verzeichnis, also ein PVC (docs/installation-backup.md).
+  extraVolumeMounts: []
+    # - name: rclone-conf
+    #   mountPath: /var/lib/haben-backup/rclone.conf
+    #   subPath: rclone.conf
+    #   readOnly: true
+  extraVolumes: []
+    # - name: rclone-conf
+    #   secret:
+    #     secretName: haben-rclone
+  persistence:
+    # restic-Repository unter /backups, solange RESTIC_REPOSITORY nicht gesetzt ist. Liegt im selben Cluster; gegen
+    # dessen Verlust gehört das Repository auf ein zweites System. Ohne Volume ist RESTIC_REPOSITORY Pflicht.
+    enabled: true
+    size: 20Gi
+    storageClass: ""
+  resources: {}
+
+# true: App aus, dafür ein Pod zum Wiederherstellen mit restore.sh. Danach wieder false.
+restore:
+  enabled: false
+
+ingress:
+  enabled: false
+  className: ""
+  # Upload-Grenze, Wartezeit und Sicherheits-Header je nach Controller, siehe Anleitung
+  annotations: {}
+  # Secret mit dem Zertifikat, etwa von cert-manager; leer: ohne tls-Abschnitt
+  tlsSecret: ""
+
+# Gateway API statt Ingress; setzt Sicherheits-Header und Wartezeit selbst
+httpRoute:
+  enabled: false
+  parentRefs: []
+    # - name: gateway
+    #   namespace: gateway-system
+    #   sectionName: https
+
+# Metriken unter /api/metrics (https://haben.app/installation-ueberwachung.html). Braucht HABEN_METRICS_TOKEN
+# (mindestens 32 Zeichen, `openssl rand -hex 32`) in app.secretEnv oder app.existingSecret.
+metrics:
+  serviceMonitor:
+    # ServiceMonitor für den Prometheus Operator, etwa aus kube-prometheus-stack; braucht dessen CRDs
+    enabled: false
+    # Leer: Vorgabe des Prometheus. Höchstens "2m": Prometheus sieht einen Wert nur 5 Minuten lang, danach greifen
+    # Alarmregeln und Dashboard nicht mehr
+    interval: ""
+    scrapeTimeout: ""
+    # Labels, nach denen der Prometheus ServiceMonitore auswählt (serviceMonitorSelector), etwa
+    # release: kube-prometheus-stack
+    labels: {}
+  prometheusRule:
+    # Alarmregeln aus files/prometheus-regeln.yml als PrometheusRule; bei mehreren Installationen im Cluster nur bei
+    # einer einschalten, die Regeln gelten für alle
+    enabled: false
+    # Labels, nach denen der Prometheus Regeln auswählt (ruleSelector), etwa release: kube-prometheus-stack
+    labels: {}
+
+# Wie das eigene Netz in Compose: An die App kommen nur die Pods aus ingressFrom (und metricsFrom), an die mitgelieferte
+# Datenbank nur App und Wiederherstellen; eine eigene Datenbank braucht eine eigene Richtlinie. Braucht ein
+# Netzwerk-Plugin, das NetworkPolicy umsetzt (in k3s eingebaut).
+networkPolicy:
+  enabled: false
+  # Pods des Ingress-Controllers oder Gateways, als Einträge für from einer NetworkPolicy. In k3s mit Traefik:
+  ingressFrom: []
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: kube-system
+    #   podSelector:
+    #     matchLabels:
+    #       app.kubernetes.io/name: traefik
+  # Pods von Prometheus, die /api/metrics abfragen; sie dürfen dann wie ingressFrom an Port 3000 der App, also nur
+  # diese Pods angeben, nicht den ganzen Namespace
+  metricsFrom: []
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: monitoring
+    #   podSelector:
+    #     matchLabels:
+    #       app.kubernetes.io/name: prometheus
+
+extraVolumes: []
+nodeSelector: {}
+tolerations: []
+affinity: {}

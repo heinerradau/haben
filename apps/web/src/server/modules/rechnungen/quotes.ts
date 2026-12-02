@@ -1,8 +1,7 @@
 import { UserError } from "../../errors.ts";
 import {
   addDays,
-  alternativeMain,
-  chosenLines,
+  chosenWithLayout,
   computeInvoice,
   countsInTotal,
   discountColumns,
@@ -32,24 +31,34 @@ import {
   quoteInvoiceProblem,
   quoteStatus as coreQuoteStatus,
   type QuoteListStatus,
+  outgoingTaxIssues,
+  treatmentIssues,
 } from "@haben/core";
-import { buildQuotePdf, texts, type QuoteDocument, type QuoteDocumentLine } from "@haben/einvoice";
+import { buildQuotePdf, texts, type QuoteDocument, type QuoteDocumentLine } from "@haben/dokumente";
 import { and, asc, desc, eq, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { loadCompany, sellerIssues } from "../stammdaten/index.ts";
+import { ansprechpartnerSnapshot, contactPersonProblem, contactRoleProblem, loadCompany, sellerIssues, standardTexte } from "../stammdaten/index.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { loadLetterhead, withCustomLayout } from "../stammdaten/index.ts";
-import { circleFor, documentNumber, peekNumber, takeNumber } from "./number-counter.ts";
-import { quoteDraftLineSchema } from "./draft-line.ts";
-import { buyerFrom, effectivePriceMode, insertDraft, invoiceDiscountOf, lineDiscountOf, openAbschlaege, sellerFrom, type Invoice } from "./invoices.ts";
+import { assertNumberingCurrent, circleContact, circleFor, customerNumberConflict, documentNumber, peekNumber, takeNumber } from "./number-counter.ts";
+import { lineLayout, quoteDraftLineSchema } from "./draft-line.ts";
+import { openAbschlaege } from "./advance-deductions.ts";
+import { effectivePriceMode } from "./draft-schema.ts";
+import { bankverbindungFuerEntwurf, uebernommeneBankverbindung } from "./beleg-bankverbindung.ts";
+import type { ExternalReference } from "./external-reference.ts";
+import { buyerFrom, buyerIssues, draftSeller, invoiceDiscountOf, lineDiscountOf, lineLayoutOf } from "./invoice-document.ts";
+import { insertDraft } from "./invoice-drafts.ts";
+import type { Invoice } from "./invoices.ts";
 import { removeFiles, unusedFiles } from "./attachment-store.ts";
 import { attachStoredToQuote, copyQuoteAttachments, quoteAttachmentFiles } from "./quote-attachments.ts";
 import { listQuoteDefaultAttachments } from "./quote-default-attachments.ts";
 import { quoteChoices, storeQuoteChoices } from "./quote-choices.ts";
 import { documentReferences, referenceColumns, referenceFieldsSchema, referencesFromQuote } from "./order-references.ts";
 import { defaultSkonto } from "./skonto.ts";
+import { outgoingTaxColumns, outgoingTaxDetailsSchema } from "./tax-details.ts";
+import { angebotMitPlatzhaltern, mitVorlage, textMitVorlage } from "./beleg-platzhalter.ts";
 
 /**
  * Angebote: eigener Nummernkreis (AN-2026-001), PDF mit der Rechnungsvorlage, keine Buchung.
@@ -67,6 +76,10 @@ const isoDate = z.iso.date();
 export const quoteDraftSchema = z
   .object({
     contactId: z.uuid().nullable(),
+    /** Ansprechpartner des Kunden (#424); der Stand beim Festschreiben steht im Käufer des Angebots */
+    contactPersonId: z.uuid().nullable().default(null),
+    /** Zahlungskonto (#1887); null = Standard, fehlt = bisheriges bzw. bevorzugtes des Kontakts (bankverbindungFuerEntwurf) */
+    bankverbindungId: z.uuid().nullable().optional(),
     issueDate: isoDate,
     validUntil: isoDate,
     serviceFrom: isoDate.nullable(),
@@ -78,8 +91,11 @@ export const quoteDraftSchema = z
     ...referenceFieldsSchema,
     taxTreatment: z.enum(TAX_TREATMENT_KEYS).default("regulaer"),
     exemptionReason: z.string().trim().max(300).default(""),
+    taxDetails: outgoingTaxDetailsSchema,
     /** Einzelpreise netto oder brutto inkl. USt; brutto nur bei regulärer Besteuerung */
     priceMode: z.enum(PRICE_MODES).default("netto"),
+    /** Positionen gegliedert nummeriert (#2259): 1, 2.1, 2.2 ab Überschriften */
+    groupedNumbering: z.boolean().default(false),
     /** Sprache des PDFs für den Kunden */
     language: z.enum(["de", "en"]).default("de"),
     lines: z.array(quoteDraftLineSchema).max(200),
@@ -123,7 +139,7 @@ export type { QuoteListStatus };
 /** Positionen einer Abschlagsrechnung aus einer Zeile des Zahlungsplans, mit der Zeile (quote-plan.ts) */
 export interface AbschlagPlanLines {
   row: number;
-  lines: { description: string; quantity: number; unit: UnitLabel; unitPrice: number; taxRate: 1900 | 700 | 0 }[];
+  lines: { description: string; quantity: number; unit: UnitLabel; unitPrice: number; taxRate: 1900 | 700 | 0; arbeitskosten?: boolean }[];
 }
 
 /** Berechnet die Positionen in der Transaktion, die das Angebot gesperrt hat, nach der Auswahl des Kunden */
@@ -160,15 +176,18 @@ function lineRows(quoteId: string, input: QuoteDraftInput) {
     net: lineNets[index]!,
     ...discountColumns(line.discount),
     kind: line.kind ?? null,
+    arbeitskosten: line.arbeitskosten ?? false,
+    ...lineLayout(line),
   }));
 }
 
-function draftValues(input: QuoteDraftInput) {
+function draftValues(input: QuoteDraftInput, bankverbindungId: string | null) {
   const priceMode = effectivePriceMode(input);
   const { totals } = quoteCalculation(input.lines, priceMode, input.discount ?? null);
-  const treatment = input.taxTreatment ?? "regulaer";
   return {
     contactId: input.contactId,
+    contactPersonId: input.contactPersonId ?? null,
+    bankverbindungId,
     issueDate: input.issueDate,
     validUntil: input.validUntil,
     serviceFrom: input.serviceFrom,
@@ -176,9 +195,9 @@ function draftValues(input: QuoteDraftInput) {
     intro: input.intro ?? "",
     note: input.note,
     ...referenceColumns(input),
-    taxTreatment: treatment,
-    exemptionReason: treatment !== "regulaer" ? (input.exemptionReason ?? "").trim() : "",
+    ...outgoingTaxColumns(input),
     priceMode,
+    groupedNumbering: input.groupedNumbering ?? false,
     language: input.language ?? "de",
     ...discountColumns(input.discount),
     paymentPlan: input.paymentPlan ?? [],
@@ -191,17 +210,40 @@ function draftValues(input: QuoteDraftInput) {
 }
 
 /** Legt den Entwurf an; parsed ist schon durch quoteDraftSchema gelaufen */
-async function insertQuoteDraft(tx: Tx, parsed: z.output<typeof quoteDraftSchema>): Promise<Quote> {
-  const [quote] = await tx.insert(schema.quotes).values(draftValues(parsed)).returning();
+async function insertQuoteDraft(tx: Tx, parsed: z.output<typeof quoteDraftSchema>, reference?: ExternalReference): Promise<Quote> {
+  const personProblem = await contactPersonProblem(tx, parsed.contactId, parsed.contactPersonId);
+  if (personProblem) throw new QuoteError(personProblem);
+  const bankverbindungId = await bankverbindungFuerEntwurf(tx, parsed.bankverbindungId, parsed.contactId, null, (m) => new QuoteError(m));
+  const [quote] = await tx
+    .insert(schema.quotes)
+    .values({ ...draftValues(parsed, bankverbindungId), ...reference })
+    .returning();
   if (parsed.lines.length > 0) await tx.insert(schema.quoteLines).values(lineRows(quote!.id, parsed));
   return quote!;
 }
 
+/** Angebote gehen an Kunden; ein Lieferant oder ein unbekannter Kontakt passt nicht */
+async function checkCustomer(tx: Tx, contactId: string | null) {
+  if (!contactId) return;
+  const problem = await contactRoleProblem(tx, contactId, "kunde");
+  if (problem) throw new QuoteError(problem);
+}
+
+export async function findQuoteIdByReference(reference: ExternalReference): Promise<string | undefined> {
+  const { quotes } = schema;
+  const [quote] = await db
+    .select({ id: quotes.id })
+    .from(quotes)
+    .where(and(eq(quotes.externalSource, reference.externalSource), eq(quotes.externalId, reference.externalId)));
+  return quote?.id;
+}
+
 /** Neuer Entwurf; er bekommt die Standardanhänge aus den Einstellungen (#415) als eigene Anhänge */
-export async function createQuoteDraft(actor: string, input: QuoteDraftInput): Promise<Quote> {
+export async function createQuoteDraft(actor: string, input: QuoteDraftInput, reference?: ExternalReference): Promise<Quote> {
   const parsed = quoteDraftSchema.parse(input);
   return withActor(actor, async (tx) => {
-    const quote = await insertQuoteDraft(tx, parsed);
+    await checkCustomer(tx, parsed.contactId);
+    const quote = await insertQuoteDraft(tx, parsed, reference);
     // Mit ihrem Zeitpunkt aus den Einstellungen, wie beim Kopieren: so bleibt deren Reihenfolge
     await attachStoredToQuote(tx, quote.id, await listQuoteDefaultAttachments(tx));
     return quote;
@@ -220,10 +262,16 @@ export async function lockDraft(tx: Tx, id: string): Promise<Quote> {
 export async function updateQuoteDraft(actor: string, id: string, input: QuoteDraftInput): Promise<Quote> {
   const parsed = quoteDraftSchema.parse(input);
   return withActor(actor, async (tx) => {
-    await lockDraft(tx, id);
+    const draft = await lockDraft(tx, id);
+    // Nur ein neuer Kunde wird geprüft: ein Kontakt, der inzwischen kein Kunde mehr ist, bleibt am Angebot
+    if (parsed.contactId !== draft.contactId) await checkCustomer(tx, parsed.contactId);
+    // Die schon gewählte Person bleibt, auch wenn sie inzwischen deaktiviert ist; eine neue muss aktiv sein und zum Kunden gehören
+    const personProblem = await contactPersonProblem(tx, parsed.contactId, parsed.contactPersonId, draft.contactPersonId);
+    if (personProblem) throw new QuoteError(personProblem);
     await tx.delete(schema.quoteLines).where(eq(schema.quoteLines.quoteId, id));
     if (parsed.lines.length > 0) await tx.insert(schema.quoteLines).values(lineRows(id, parsed));
-    const [updated] = await tx.update(schema.quotes).set(draftValues(parsed)).where(eq(schema.quotes.id, id)).returning();
+    const bankverbindungId = await bankverbindungFuerEntwurf(tx, parsed.bankverbindungId, parsed.contactId, draft, (m) => new QuoteError(m));
+    const [updated] = await tx.update(schema.quotes).set(draftValues(parsed, bankverbindungId)).where(eq(schema.quotes.id, id)).returning();
     return updated!;
   });
 }
@@ -241,18 +289,20 @@ export async function deleteQuoteDraft(actor: string, id: string): Promise<void>
 
 /** Neues Angebot mit den Vorgaben aus den Firmendaten */
 export async function newQuoteDefaults(today: string) {
-  const company = await loadCompany();
+  // Standard-Textbausteine für Angebote (#1494): Kopftext als Einleitung, Fußtext als Hinweis
+  const [company, standard] = await Promise.all([loadCompany(), standardTexte("angebot")]);
   return {
     contactId: null,
     issueDate: today,
     validUntil: addDays(today, QUOTE_VALID_DAYS),
     serviceFrom: null,
     serviceTo: null,
-    intro: company.quoteIntro,
-    note: "",
+    intro: standard.kopf,
+    note: standard.fuss,
     taxTreatment: (company.kleinunternehmer ? "kleinunternehmer" : "regulaer") as TaxTreatment,
     exemptionReason: "",
     priceMode: "netto" as PriceMode,
+    groupedNumbering: false,
     language: "de" as const,
     lines: [{ description: "", quantity: 1000, unit: "Std." as UnitLabel, unitPrice: 0, taxRate: (company.kleinunternehmer ? 0 : 1900) as 1900 | 0 }],
     discount: null,
@@ -314,23 +364,27 @@ export function quoteStatus(quote: Pick<Quote, "status" | "decision" | "invoiceI
   return coreQuoteStatus(quote, today);
 }
 
-export async function listQuotes(today: string) {
+/** Angebotsliste; mit id nur dieses eine Angebot (REST-API), wie listInvoices */
+export async function listQuotes(today: string, id?: string) {
   const rows = await db
     .select({
       id: schema.quotes.id,
       status: schema.quotes.status,
       number: schema.quotes.number,
+      contactId: schema.quotes.contactId,
       issueDate: schema.quotes.issueDate,
       validUntil: schema.quotes.validUntil,
       net: schema.quotes.net,
       gross: schema.quotes.gross,
       decision: schema.quotes.decision,
       invoiceId: schema.quotes.invoiceId,
+      invoiceNumber: sql<string | null>`(select i.number from invoices i where i.id = ${schema.quotes.invoiceId})`,
       contactName: schema.contacts.name,
       buyerName: sql<string | null>`${schema.quotes.buyer} ->> 'name'`,
     })
     .from(schema.quotes)
     .leftJoin(schema.contacts, eq(schema.contacts.id, schema.quotes.contactId))
+    .where(id ? eq(schema.quotes.id, id) : undefined)
     .orderBy(sql`${schema.quotes.number} desc nulls first`, desc(schema.quotes.createdAt));
   return rows.map((row) => ({ ...row, customer: row.buyerName ?? row.contactName ?? "–", listStatus: quoteStatus(row, today) }));
 }
@@ -348,7 +402,8 @@ export const calcLines = (lines: QuoteLine[]) =>
  * Positionen; ohne Auswahl die Hauptpositionen. Grundlage für Rechnung, Abschläge, Zahlungsplan und Auftragsbestätigung.
  */
 export function orderLines(lines: QuoteLine[], choices: number[]): QuoteLine[] {
-  return chosenLines(lines, choices).map((line) => ({ ...line, kind: null }));
+  // Mit der Gliederung einer nicht gewählten Position (#2084)
+  return chosenWithLayout(lines, choices).map((line) => ({ ...line, kind: null }));
 }
 
 /** Summen des Auftrags nach der Auswahl, mit den Rabatten des Angebots */
@@ -394,7 +449,8 @@ export function quoteDocumentFor(
         net: calc.lineNets[i]!,
         ...lineDiscountOf(line),
         ...(line.kind ? { kind: line.kind } : {}),
-        ...(line.kind === "alternative" ? { alternativeTo: alternativeMain(lines, line.position) ?? 0 } : {}),
+        ...(line.arbeitskosten ? { arbeitskosten: true } : {}),
+        ...lineLayoutOf(line),
       }),
     ),
     totals: calc.totals,
@@ -406,6 +462,7 @@ export function quoteDocumentFor(
     ...(quote.taxTreatment !== "regulaer" ? { taxTreatment: quote.taxTreatment } : {}),
     ...(quote.exemptionReason ? { exemptionReason: quote.exemptionReason } : {}),
     ...(quote.priceMode === "brutto" ? { priceMode: quote.priceMode } : {}),
+    ...(quote.groupedNumbering ? { groupedNumbering: true } : {}),
     language: quote.language,
   };
 }
@@ -417,10 +474,20 @@ export async function quoteIssues(id: string): Promise<string[]> {
   const { quote, lines, contact } = data;
   const company = await loadCompany();
   const issues = sellerIssues(company).map((issue) => `Firmendaten: ${issue}`);
-  if (company.kleinunternehmer && quote.taxTreatment !== "kleinunternehmer") issues.push("Als Kleinunternehmer bietest du ohne Umsatzsteuer an (§ 19 UStG)");
-  if (!company.kleinunternehmer && quote.taxTreatment === "kleinunternehmer") issues.push("Kleinunternehmer ist in den Einstellungen nicht eingeschaltet");
+  issues.push(...outgoingTaxIssues(quote.taxTreatment, quote.taxDetails, company.kleinunternehmer));
+  issues.push(
+    ...treatmentIssues(quote.taxTreatment, {
+      rates: lines.map((line) => line.taxRate),
+      sellerUstId: company.ustId,
+      buyerUstId: contact?.ustId,
+      buyerCountry: contact?.land,
+      buyerPostalCode: contact?.plz,
+      foreignPlace: quote.taxDetails?.foreignPlace,
+      exemptionReason: quote.exemptionReason,
+    }),
+  );
   if (quote.taxTreatment === "steuerfrei" && !quote.exemptionReason) issues.push("Befreiungsvorschrift fehlt");
-  if (!contact) issues.push("Kunde fehlt");
+  issues.push(...buyerIssues(company.quoteNumberFormat, contact));
   if (lines.length === 0) issues.push("Keine Positionen");
   if (lines.some((line) => lineAmount(line.quantity, line.unitPrice) === 0)) issues.push("Position ohne Betrag");
   if (quote.gross <= 0) issues.push("Angebotssumme muss positiv sein");
@@ -442,16 +509,27 @@ export async function finalizeQuote(actor: string, id: string): Promise<Quote> {
     const company = await loadCompany(tx);
     const lines = await tx.select().from(schema.quoteLines).where(eq(schema.quoteLines.quoteId, id)).orderBy(asc(schema.quoteLines.position));
     const [contact] = await tx.select().from(schema.contacts).where(eq(schema.contacts.id, quote.contactId!));
-    // Wie bei Rechnungen: Nummer lesen, PDF erzeugen, erst dann schreiben (number-counter.ts)
+    const seller = await draftSeller(tx, company, quote);
+    const buyer = buyerFrom(contact!, await ansprechpartnerSnapshot(tx, quote.contactPersonId));
+    // Wie bei Rechnungen: Nummer lesen, PDF erzeugen, erst dann schreiben (number-counter.ts); {KUNDENNR} wird zur
+    // Kundennummer des Käufers, der Kreis beim Zähler je Kunde der des Kunden (#1426)
     const circle = await circleFor(tx, "angebot", quote.issueDate);
-    const counter = await peekNumber(tx, "angebot", circle);
-    const number = await documentNumber(tx, "angebot", company.quoteNumberFormat, quote.issueDate, counter);
-    const seller = sellerFrom(company);
-    const buyer = buyerFrom(contact!);
-    const doc = quoteDocumentFor(quote, lines, seller, buyer, number);
+    const numberContactId = circleContact(company.quoteCounterPerCustomer, quote.contactId!);
+    if (numberContactId !== null) {
+      const conflict = await customerNumberConflict(tx, contact!);
+      if (conflict) {
+        throw new QuoteError(`Die Kundennummer ${contact!.kundennummer} hat auch „${conflict}“; mit Zähler je Kunde muss sie eindeutig sein.`);
+      }
+    }
+    const counter = await peekNumber(tx, "angebot", circle, numberContactId);
+    const number = await documentNumber(tx, "angebot", company.quoteNumberFormat, quote.issueDate, counter, buyer.kundennummer);
+    // Platzhalter in Einleitung und Hinweis (#1334) auflösen; so stehen sie auch im Angebot
+    const doc = angebotMitPlatzhaltern(quoteDocumentFor(quote, lines, seller, buyer, number), company);
     const pdf = await withCustomLayout("angebot", await loadLetterhead(), (letterhead) => buildQuotePdf({ ...doc, ...letterhead }));
     const now = new Date();
-    await takeNumber(tx, "angebot", circle, counter);
+    await takeNumber(tx, "angebot", circle, counter, numberContactId);
+    const used = { format: company.quoteNumberFormat, date: quote.issueDate, year: circle, contactId: numberContactId };
+    await assertNumberingCurrent(tx, "angebot", used, quote.contactId!);
     const [finalized] = await tx
       .update(schema.quotes)
       .set({
@@ -459,12 +537,16 @@ export async function finalizeQuote(actor: string, id: string): Promise<Quote> {
         number,
         numberYear: circle,
         numberCounter: counter,
+        numberContactId,
         contactVersion: contact!.version,
         seller,
+        // Ab hier gilt die Kopie des Zahlungskontos im Verkäufer; ohne Verweis lässt sich das Konto löschen (#1887)
+        bankverbindungId: null,
         buyer,
         net: doc.totals.net,
         tax: doc.totals.tax,
         gross: doc.totals.gross,
+        ...textMitVorlage(quote, doc),
         pdf: Buffer.from(pdf),
         pdfSha256: sha256(pdf),
         lockedAt: now,
@@ -539,28 +621,37 @@ export async function quoteToInvoice(
       unitPrice: 0,
       taxRate: (mainRate ?? 0) as 1900 | 700 | 0,
     };
-    const deducts =
+    const advances =
       variant === "schluss"
-        ? (await openAbschlaege(null, tx))
-            .filter((a) => a.quoteId === id && a.contactId === locked.contactId && a.taxTreatment === locked.taxTreatment)
-            .map((a) => a.id)
+        ? (await openAbschlaege(null, tx)).filter((a) => a.quoteId === id && a.contactId === locked.contactId && a.taxTreatment === locked.taxTreatment)
         : [];
+    const deducts = advances.map((a) => a.id);
+    // Angebotsdaten sind geplant, keine bestätigte Schlussleistung. Neue Schlussrechnungen schlagen heute vor;
+    // das tatsächliche Leistungsdatum lässt sich vor der Festschreibung im Entwurf berichtigen.
+    const newFinal = advances.some((a) => a.advanceType !== null);
+    // Die Person des Angebots geht in die Rechnung über, solange sie noch aktiv ist; sonst wählt man in der Rechnung neu
+    const contactPersonId =
+      locked.contactPersonId && (await contactPersonProblem(tx, locked.contactId, locked.contactPersonId)) === null ? locked.contactPersonId : null;
     const invoice = await insertDraft(
       tx,
       {
         contactId: locked.contactId,
+        contactPersonId,
+        bankverbindungId: await uebernommeneBankverbindung(tx, locked),
         issueDate: today,
-        serviceFrom: locked.serviceFrom,
-        serviceTo: locked.serviceTo,
+        serviceFrom: newFinal ? today : locked.serviceFrom,
+        serviceTo: newFinal ? null : locked.serviceTo,
         paymentTermDays: company.paymentTermDays,
         skonto: defaultSkonto(company, contact, company.paymentTermDays),
         format: contact?.defaultFormat ?? (contact?.leitwegId ? "xrechnung-cii" : company.defaultFormat),
-        intro: locked.intro,
+        intro: mitVorlage(locked).intro,
         note: texts(locked.language).fromQuote(locked.number ?? "", texts(locked.language).date(locked.issueDate)),
         ...referencesFromQuote(locked),
         taxTreatment: locked.taxTreatment,
         exemptionReason: locked.exemptionReason,
+        taxDetails: locked.taxDetails,
         priceMode: locked.priceMode,
+        groupedNumbering: locked.groupedNumbering,
         language: locked.language,
         variant,
         deducts,
@@ -579,6 +670,8 @@ export async function quoteToInvoice(
                 unitPrice: line.unitPrice,
                 taxRate: line.taxRate as 1900 | 700 | 0,
                 ...lineDiscountOf(line),
+                arbeitskosten: line.arbeitskosten,
+                ...lineLayout(line),
               })),
       },
       planned ? { paymentPlanRow: planned.row } : {},
@@ -601,16 +694,21 @@ export async function copyQuote(actor: string, id: string, today: string): Promi
   const validDays = Math.max(0, Math.round((Date.parse(quote.validUntil) - Date.parse(quote.issueDate)) / 86_400_000));
   const input: QuoteDraftInput = {
     contactId: quote.contactId,
+    bankverbindungId: await uebernommeneBankverbindung(db, quote),
+    // Eine Kopie behält die Person, solange sie noch aktiv ist
+    contactPersonId: quote.contactPersonId && (await contactPersonProblem(db, quote.contactId, quote.contactPersonId)) === null ? quote.contactPersonId : null,
     issueDate: today,
     validUntil: addDays(today, validDays || QUOTE_VALID_DAYS),
     serviceFrom: null,
     serviceTo: null,
-    intro: quote.intro,
-    note: quote.note,
+    // Mit Platzhaltern, wie im Entwurf des Originals, nicht mit dessen Werten (#1334)
+    ...mitVorlage(quote),
     ...referenceColumns(quote),
     taxTreatment: quote.taxTreatment,
     exemptionReason: quote.exemptionReason,
+    taxDetails: quote.taxDetails,
     priceMode: quote.priceMode,
+    groupedNumbering: quote.groupedNumbering,
     language: quote.language,
     discount: discountFromColumns(quote.discountPercent, quote.discountAmount),
     paymentPlan: quote.paymentPlan,
@@ -625,6 +723,8 @@ export async function copyQuote(actor: string, id: string, today: string): Promi
       taxRate: line.taxRate as 1900 | 700 | 0,
       kind: line.kind,
       ...lineDiscountOf(line),
+      arbeitskosten: line.arbeitskosten,
+      ...lineLayout(line),
     })),
   };
   const parsed = quoteDraftSchema.parse(input);

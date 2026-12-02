@@ -6,10 +6,12 @@
  * Zeile im Journal steht und DATEV sie sonst ein zweites Mal herausrechnen würde.
  */
 
+import { voucherField, type Cents } from "@haben/core";
+
 export interface DatevExportLine {
   account: string;
-  debit: number;
-  credit: number;
+  debit: Cents;
+  credit: Cents;
 }
 
 export interface DatevExportEntry {
@@ -37,7 +39,7 @@ export interface DatevExportHeader {
 }
 
 export interface DatevBookingRow {
-  amount: number;
+  amount: Cents;
   side: "S" | "H";
   account: string;
   contraAccount: string;
@@ -53,12 +55,18 @@ export interface DatevBookingRow {
  * die Sachentnahme (Entnahme durch den Unternehmer für Zwecke außerhalb des Unternehmens (Waren) 19 % bzw. 7 % USt) und die
  * private Kfz-Nutzung mit Umsatzsteuer (Verwendung von Gegenständen … 19 % USt (Fahrzeug-Nutzung)). Das Konto der
  * Kfz-Nutzung ohne Umsatzsteuer (SKR03 8924, SKR04 4639) ist ein KU-Konto ohne Automatik. SKR04 4630 („Verwendung von
- * Gegenständen … 7 % USt“, ebenfalls AM) trägt Sachentnahmen 7 %, die Haben vor #598 dort gebucht hat. Quelle: DATEV-Kontenrahmen
+ * Gegenständen … 7 % USt“, ebenfalls AM) trägt Sachentnahmen 7 %, die Haben vor #598 dort gebucht hat. Die Entnahme einer
+ * Anlage (#1970) und ihr Verkauf per Rechnung mit 19 % (#2022) buchen auf „Erlöse aus Verkäufen Sachanlagevermögen 19 % USt“
+ * bei Buchgewinn bzw. Buchverlust (SKR03 8820/8801, SKR04 4845/6885, AM); die Konten ohne USt (8829/8800, 4849/6889) haben
+ * keine Automatik. Die steuerfreien Verkaufskonten nach § 4 Nr. 1a und 1b UStG (SKR03 8827/8828, SKR04 4844/4848) sind
+ * AM-Konten ohne Steuer: Wie bei den Erlösen aus Ausfuhr und innergemeinschaftlicher Lieferung (8120/8125 bzw. 4120/4125)
+ * rechnet DATEV dort keine Steuer heraus und ordnet nur die Kennzahl zu, deshalb kein BU 40. Ein Verkauf zu 7 %, steuerfrei
+ * nach § 4 Nr. 8 ff., nach § 13b, ins Drittland oder nicht steuerbar bleibt auf dem normalen Erlöskonto. Quelle: DATEV-Kontenrahmen
  * SKR03 Art.-Nr. 11174 und SKR04 Art.-Nr. 11175, gültig für 2026.
  */
 export const DATEV_AUTOMATIC_ACCOUNTS: Record<DatevExportHeader["kontenrahmen"], ReadonlySet<string>> = {
-  SKR03: new Set(["8400", "8300", "8910", "8915", "8921"]),
-  SKR04: new Set(["4400", "4300", "4620", "4610", "4630", "4645"]),
+  SKR03: new Set(["8400", "8300", "8910", "8915", "8921", "8820", "8801"]),
+  SKR04: new Set(["4400", "4300", "4620", "4610", "4630", "4645", "4845", "6885"]),
 };
 
 /**
@@ -177,9 +185,27 @@ export const DATEV_COLUMNS = [
 
 const text = (value: string) => `"${value.replace(/"/g, '""').replace(/[\r\n]+/g, " ")}"`;
 const compact = (iso: string) => iso.replace(/-/g, "");
-const amount = (cents: number) => `${Math.floor(cents / 100)},${String(cents % 100).padStart(2, "0")}`;
-/** Belegfeld 1 erlaubt laut DATEV nur bestimmte Zeichen, höchstens 36 */
-const voucherField = (value: string) => value.replace(/[^A-Za-z0-9$&%*+\-/.]/g, "").slice(0, 36);
+const amount = (cents: Cents) => `${Math.floor(cents / 100)},${String(cents % 100).padStart(2, "0")}`;
+const nummern = (values: string[]) => {
+  const quoted = values.map((v) => `„${v}“`);
+  return `${quoted.slice(0, -1).join(", ")} und ${quoted.at(-1)}`;
+};
+
+/**
+ * Belegfeld 1 ist in DATEV der Schlüssel für den Ausgleich offener Posten. Ergeben verschiedene Nummern nach dem Bereinigen
+ * dasselbe Feld, nennt der Export sie (#675).
+ */
+function voucherWarnings(rows: DatevBookingRow[]): string[] {
+  const byField = new Map<string, Set<string>>();
+  for (const { voucher } of rows) {
+    if (!voucher) continue;
+    const field = voucherField(voucher);
+    byField.set(field, (byField.get(field) ?? new Set()).add(voucher));
+  }
+  return [...byField]
+    .filter(([, vouchers]) => vouchers.size > 1)
+    .map(([field, vouchers]) => `${nummern([...vouchers].sort())} stehen im Belegfeld 1 als „${field}“; DATEV kann ihre offenen Posten verwechseln.`);
+}
 
 const germanTime = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Europe/Berlin",
@@ -235,6 +261,9 @@ function headerLine(h: DatevExportHeader): string {
   return fields.join(";");
 }
 
+/** Buchungstext im DATEV-Stapel: Das Feld fasst 60 Zeichen; gekürzt wird am Ende, der Anfang bleibt stehen (#1356) */
+const BUCHUNGSTEXT_LENGTH = 60;
+
 function bookingLine(row: DatevBookingRow): string {
   const fields: string[] = new Array(DATEV_COLUMNS.length).fill("");
   const set = (column: (typeof DATEV_COLUMNS)[number], value: string) => {
@@ -248,7 +277,7 @@ function bookingLine(row: DatevBookingRow): string {
   set("BU-Schlüssel", row.buKey ? text(row.buKey) : "");
   set("Belegdatum", `${row.date.slice(8, 10)}${row.date.slice(5, 7)}`);
   set("Belegfeld 1", text(voucherField(row.voucher)));
-  set("Buchungstext", text(row.text.slice(0, 60)));
+  set("Buchungstext", text(row.text.slice(0, BUCHUNGSTEXT_LENGTH)));
   set("Festschreibung", row.locked ? "1" : "0");
   return fields.join(";");
 }
@@ -294,10 +323,14 @@ export function encodeCp1252(value: string): Uint8Array {
   return out.subarray(0, i);
 }
 
-export function buildDatevBuchungsstapel(header: DatevExportHeader, entries: DatevExportEntry[]): { bytes: Uint8Array; rows: DatevBookingRow[] } {
+/** `warnings`: Nummern, die nach dem Bereinigen dasselbe Belegfeld 1 ergeben */
+export function buildDatevBuchungsstapel(
+  header: DatevExportHeader,
+  entries: DatevExportEntry[],
+): { bytes: Uint8Array; rows: DatevBookingRow[]; warnings: string[] } {
   if (!/^\d{4,7}$/.test(header.beraterNr)) throw new Error("Die Beraternummer hat 4 bis 7 Ziffern.");
   if (!/^\d{1,5}$/.test(header.mandantNr)) throw new Error("Die Mandantennummer hat 1 bis 5 Ziffern.");
   const rows = entries.flatMap((entry) => splitEntry(entry, header.kontenrahmen));
   const lines = [headerLine(header), DATEV_COLUMNS.map(text).join(";"), ...rows.map(bookingLine)];
-  return { bytes: encodeCp1252(`${lines.join("\r\n")}\r\n`), rows };
+  return { bytes: encodeCp1252(`${lines.join("\r\n")}\r\n`), rows, warnings: voucherWarnings(rows) };
 }

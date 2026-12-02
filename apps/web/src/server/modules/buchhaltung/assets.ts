@@ -1,89 +1,41 @@
 import { UserError } from "../../errors.ts";
 import {
   currentYear,
-  ACCOUNTS,
-  ASSET_ACCOUNTS,
-  ASSET_KIND_KEYS,
-  ASSET_METHOD_KEYS,
   assetAccount,
   assetIssues,
-  depreciationAccount,
+  AssetError,
   depreciationSchedule,
-  CAR_DRIVE_KEYS,
   privateUseMonth,
   privateUseMonths,
-  privateUsePosting,
   type CarPrivateUse,
-  type PostingLine,
-  type EuerDepreciation,
   type EuerWithdrawals,
   type ScheduleAsset,
   type ScheduleYear,
+  iabAbgangZuFrueh,
   isKapitalgesellschaft,
 } from "@haben/core";
 import { asc, eq, inArray } from "drizzle-orm";
-import { z } from "zod";
+import type { z } from "zod";
 import { kleinunternehmerHistory, lastDayOfMonth, loadCompany, type Company } from "../stammdaten/index.ts";
+import { iabHerabsetzungen } from "./iab.ts";
 import { withActor } from "../../db/actor.ts";
+// Für Aufrufer, die das Buchen hier suchen (Tests); gebucht wird in assets-buchen.ts
+export { bookDepreciation } from "./assets-buchen.ts";
 import { elektroIssues, methodValues, switchToLinearProblem } from "./asset-methoden.ts";
-import { stapelOpeningCovering } from "./eroeffnung.ts";
-import { openBooks, post } from "./ledger.ts";
+import { documentInputVat, sameWithdrawal, withdrawalForYear, withdrawalProblem } from "./asset-entnahme.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
+
+import type { AssetInput, assetUpdateSchema } from "./asset-schema.ts";
+export { assetInputSchema, assetUpdateSchema, type AssetInput } from "./asset-schema.ts";
 
 export type Asset = typeof schema.assets.$inferSelect;
 
 export class AssetUserError extends UserError {}
 
-const isoDate = z.iso.date();
-
-/**
- * Anlage aus der Vorgänger-Buchhaltung übernehmen (z. B. aus dem Anlagenverzeichnis von Lexoffice).
- * Neue Anschaffungen entstehen beim Buchen eines Belegs mit Kategorie „Anlagegut“.
- */
-export const assetInputSchema = z.object({
-  name: z.string().trim().min(1, "Bezeichnung fehlt").max(200),
-  kind: z.enum(ASSET_KIND_KEYS),
-  method: z.enum(ASSET_METHOD_KEYS),
-  acquisitionDate: isoDate,
-  cost: z.number().int().min(1).max(100_000_000_00),
-  usefulLifeMonths: z.number().int().min(1).max(600).nullable(),
-  /** Nur bei degressiv: Satz in Basispunkten; ohne Angabe der Höchstsatz */
-  degressiveRate: z.number().int().min(1).max(3000).nullable().default(null),
-  /** Nur bei degressiv: ab diesem Jahr linear (§ 7 Abs. 3 EStG) */
-  linearFromYear: z.number().int().min(2000).max(2200).nullable().default(null),
-  /** Erinnerungswert von 1 € bis zum Abgang */
-  memoValue: z.boolean().default(false),
-  openingDate: isoDate,
-  openingBookValue: z.number().int().min(0).max(100_000_000_00),
-  disposalDate: isoDate.nullable(),
-  /** Nur bei Fahrzeugen: private Nutzung nach der Listenpreismethode */
-  privateUse: z
-    .object({
-      listPrice: z.number().int().min(100).max(100_000_000_00),
-      drive: z.enum(CAR_DRIVE_KEYS),
-      rate: z.union([z.literal(100), z.literal(50), z.literal(25)]),
-      vat: z.boolean(),
-    })
-    .nullable()
-    .default(null),
-  note: z.string().max(2000),
-});
-
-export type AssetInput = z.input<typeof assetInputSchema>;
-
-/** Was an einer Anlage nach der Anlage noch geändert werden darf */
-export const assetUpdateSchema = assetInputSchema.partial().extend({
-  name: z.string().trim().min(1).max(200),
-  // Ohne Vorgabe, damit eine Änderung ohne diese Felder sie nicht zurücksetzt
-  degressiveRate: z.number().int().min(1).max(3000).nullable().optional(),
-  linearFromYear: z.number().int().min(2000).max(2200).nullable().optional(),
-  memoValue: z.boolean().optional(),
-});
-
-function scheduleInput(asset: Asset): ScheduleAsset {
+function scheduleInput(asset: Asset, herabsetzung = 0): ScheduleAsset {
   return {
     acquisitionDate: asset.acquisitionDate,
-    cost: asset.cost,
+    cost: asset.cost - herabsetzung,
     method: asset.method,
     kind: asset.kind,
     usefulLifeMonths: asset.usefulLifeMonths,
@@ -96,9 +48,12 @@ function scheduleInput(asset: Asset): ScheduleAsset {
 }
 
 /** Plan bis mindestens untilYear: Mit Erinnerungswert hat jedes Jahr bis dahin seine Zeile mit 1 € Buchwert */
-function scheduleOf(asset: Asset, untilYear: number): ScheduleYear[] {
+export function scheduleOf(asset: Asset, untilYear: number, tax = false, herabsetzung = 0): ScheduleYear[] {
   try {
-    return depreciationSchedule(scheduleInput(asset), untilYear);
+    return depreciationSchedule(
+      { ...scheduleInput(asset, tax ? herabsetzung : 0), specialDepreciation: tax ? asset.specialDepreciation : undefined },
+      untilYear,
+    );
   } catch {
     return [];
   }
@@ -107,7 +62,7 @@ function scheduleOf(asset: Asset, untilYear: number): ScheduleYear[] {
 /** Kleinunternehmer je Monat (Stand am Monatsende, wie die Voranmeldung) */
 type KleinunternehmerInMonth = (month: number) => boolean;
 
-async function kleinunternehmerInYear(year: number, q: Db | Tx = db): Promise<KleinunternehmerInMonth> {
+export async function kleinunternehmerInYear(year: number, q: Db | Tx = db): Promise<KleinunternehmerInMonth> {
   const history = await kleinunternehmerHistory(q);
   return (month) => history(lastDayOfMonth(year, month));
 }
@@ -131,12 +86,20 @@ function privateUseForYear(asset: Asset, year: number, kleinunternehmer: Kleinun
   };
 }
 
-/** Was im Jahr zu buchen ist: AfA laut Plan und Privatnutzung */
-function yearPlan(asset: Asset, year: number, kleinunternehmer?: KleinunternehmerInMonth) {
-  const row = scheduleOf(asset, year).find((r) => r.year === year) ?? null;
+/** Was im Jahr zu buchen ist: AfA laut Plan, Privatnutzung und Entnahme der Anlage */
+export function yearPlan(asset: Asset, year: number, kleinunternehmer: KleinunternehmerInMonth = () => false, tax = false, herabsetzung = 0) {
+  const minderung = tax && asset.acquisitionDate.slice(0, 4) === String(year) ? herabsetzung : 0;
+  const row = scheduleOf(asset, year, tax, herabsetzung).find((r) => r.year === year) ?? null;
   const privateUse = privateUseForYear(asset, year, kleinunternehmer);
-  const hasWork = Boolean((row && (row.depreciation !== 0 || row.disposal !== 0)) || (privateUse && privateUse.withdrawal !== 0));
-  return { row, privateUse, hasWork };
+  const withdrawal = withdrawalForYear(asset, year, kleinunternehmer);
+  const hasWork =
+    minderung > 0 ||
+    Boolean(
+      (row && (row.depreciation !== 0 || (row.specialDepreciation ?? 0) !== 0 || row.disposal !== 0)) ||
+        (privateUse && privateUse.withdrawal !== 0) ||
+        (withdrawal && withdrawal.value !== 0),
+    );
+  return { row, privateUse, withdrawal, hasWork, minderung };
 }
 
 async function bookedYears(ids: string[], q: Db | Tx = db): Promise<Map<string, number[]>> {
@@ -154,23 +117,32 @@ async function bookedYears(ids: string[], q: Db | Tx = db): Promise<Map<string, 
 }
 
 /** Anlagenverzeichnis zum Jahr: Plan des Jahres und ob die AfA schon gebucht ist */
-export async function listAssets(year: number, q: Db | Tx = db) {
+export async function listAssets(year: number, q: Db | Tx = db, ansatz: "standard" | "steuerlich" = "standard") {
   const assets = await q.select().from(schema.assets).orderBy(asc(schema.assets.acquisitionDate), asc(schema.assets.name));
   const booked = await bookedYears(
     assets.map((a) => a.id),
     q,
   );
   const kleinunternehmer = await kleinunternehmerInYear(year, q);
+  const tax = ansatz === "steuerlich" || !isKapitalgesellschaft((await loadCompany(q)).rechtsform);
+  const minderungen = tax
+    ? await iabHerabsetzungen(
+        assets.map((asset) => asset.id),
+        q,
+      )
+    : new Map<string, number>();
   return assets.map((asset) => {
-    const schedule = scheduleOf(asset, year);
+    const minderung = minderungen.get(asset.id) ?? 0;
+    const schedule = scheduleOf(asset, year, tax, minderung);
     const row = schedule.find((r) => r.year === year) ?? null;
     const first = schedule[0]?.year ?? Number(asset.acquisitionDate.slice(0, 4));
     // Nach dem Plan: Buchwert 0 bzw. vor Beginn kein Eintrag; zur Anzeige den Stand am Jahresende
     const closing = row?.closing ?? (year < first ? null : 0);
     const years = booked.get(asset.id) ?? [];
-    const plan = yearPlan(asset, year, kleinunternehmer);
+    const plan = yearPlan(asset, year, kleinunternehmer, tax, minderung);
     return {
       ...asset,
+      steuerlicheAnschaffungskosten: asset.cost - minderung,
       schedule,
       year: row,
       privateUseYear: plan.privateUse,
@@ -188,8 +160,9 @@ export async function getAsset(id: string) {
   const booked = (await bookedYears([id])).get(id) ?? [];
   return {
     asset,
-    schedule: scheduleOf(asset, currentYear()),
+    schedule: scheduleOf(asset, currentYear(), !isKapitalgesellschaft((await loadCompany()).rechtsform), (await iabHerabsetzungen([id])).get(id)),
     bookedYears: booked.sort((a, b) => a - b),
+    documentInputVat: asset.documentId ? await documentInputVat(asset.documentId) : null,
   };
 }
 
@@ -206,8 +179,11 @@ export async function insertAsset(tx: Tx, input: AssetInput): Promise<Asset> {
     ...input,
     ...methodValues(input.method, input),
     privateUse: privateUseValue(input.kind, input.privateUse ?? null, company),
+    disposalWithdrawal: input.disposalWithdrawal ?? null,
     account: assetAccount(input.kind, input.method, company.kontenrahmen),
   };
+  const withdrawal = withdrawalProblem({ disposalDate: input.disposalDate, disposalWithdrawal: values.disposalWithdrawal }, company.rechtsform);
+  if (withdrawal) throw new AssetUserError(withdrawal);
   const issues = [...assetIssues(scheduleInput({ ...values, openingEntryId: null } as Asset)), ...elektroIssues(values, company.rechtsform)];
   if (issues.length > 0) throw new AssetUserError(`${issues.join(", ")}.`);
   const [created] = await tx.insert(schema.assets).values(values).returning();
@@ -234,15 +210,9 @@ export async function updateAsset(actor: string, id: string, input: z.infer<type
       name: input.name,
       note: input.note ?? asset.note,
     };
-    if (input.disposalDate !== undefined) {
-      if (lastBooked !== null && input.disposalDate !== asset.disposalDate) {
-        const changedYear = Math.min(...[input.disposalDate, asset.disposalDate].filter((d): d is string => d !== null).map((d) => Number(d.slice(0, 4))));
-        if (changedYear <= lastBooked) {
-          throw new AssetUserError(`Für ${lastBooked} ist die AfA schon gebucht; der Abgang kann nur in einem späteren Jahr liegen.`);
-        }
-      }
-      next.disposalDate = input.disposalDate;
-    }
+    applyDisposal(next, input, lastBooked);
+    const withdrawal = withdrawalProblem(next, company.rechtsform);
+    if (withdrawal) throw new AssetUserError(withdrawal);
 
     if (!booked) {
       // Grundlagen: bei Belegen stehen Art, Methode, Datum und Kosten durch die Belegbuchung fest
@@ -274,7 +244,41 @@ export async function updateAsset(actor: string, id: string, input: z.infer<type
       }
     }
 
-    const issues = [...assetIssues(scheduleInput(next)), ...elektroIssues(next, company.rechtsform)];
+    if (input.specialDepreciation !== undefined) {
+      const amounts = [...input.specialDepreciation].sort((a, b) => a.year - b.year);
+      const locked = (entries: typeof amounts) => entries.filter(({ year }) => lastBooked !== null && year <= lastBooked);
+      if (JSON.stringify(locked(amounts)) !== JSON.stringify(locked(asset.specialDepreciation))) {
+        throw new AssetUserError("Sonder-AfA für bereits gebuchte Jahre lässt sich nicht mehr ändern.");
+      }
+      next.specialDepreciation = amounts;
+    }
+    const iab = (await iabHerabsetzungen([id], tx)).get(id);
+    if (iab !== undefined && iabAbgangZuFrueh(next.acquisitionDate, next.disposalDate)) {
+      throw new AssetUserError("Nimm vor einem Abgang innerhalb der Nutzungsfrist zuerst die IAB-Zuordnung zurück.");
+    }
+    if (iab !== undefined && (next.cost !== asset.cost || next.acquisitionDate !== asset.acquisitionDate || next.openingDate !== asset.openingDate)) {
+      throw new AssetUserError("Anschaffungskosten, Anschaffungsdatum und Eröffnungswert sind durch die IAB-Zuordnung gebunden.");
+    }
+    if (next.specialDepreciation.length > 0) {
+      try {
+        const taxSchedule = depreciationSchedule({
+          ...scheduleInput(next, iab),
+          specialDepreciation: next.specialDepreciation,
+        });
+        if (next.openingDate && !isKapitalgesellschaft(company.rechtsform) && (taxSchedule[0]?.opening ?? 0) !== next.openingBookValue) {
+          throw new AssetUserError("Der übernommene Buchwert muss zum steuerlichen Plan einschließlich der bisherigen Sonder-AfA passen.");
+        }
+      } catch (error) {
+        if (error instanceof AssetError) throw new AssetUserError(error.message);
+        throw error;
+      }
+    }
+
+    const bookInput = {
+      ...scheduleInput(next, isKapitalgesellschaft(company.rechtsform) ? 0 : iab),
+      specialDepreciation: isKapitalgesellschaft(company.rechtsform) ? undefined : next.specialDepreciation,
+    };
+    const issues = [...assetIssues(bookInput), ...elektroIssues(next, company.rechtsform)];
     if (issues.length > 0) throw new AssetUserError(`${issues.join(", ")}.`);
     const { id: _id, createdAt: _createdAt, ...values } = next;
     const [updated] = await tx
@@ -284,6 +288,22 @@ export async function updateAsset(actor: string, id: string, input: z.infer<type
       .returning();
     return updated!;
   });
+}
+
+/**
+ * Abgang mit Datum und Entnahme: nur in ein Jahr, für das noch keine AfA gebucht ist (der Trigger haben_reject_booked_asset
+ * prüft dasselbe). Ohne Abgangsdatum fällt die Entnahme weg.
+ */
+function applyDisposal(next: Asset, input: z.infer<typeof assetUpdateSchema>, lastBooked: number | null): void {
+  const date = input.disposalDate !== undefined ? input.disposalDate : next.disposalDate;
+  const withdrawal = date === null ? null : input.disposalWithdrawal !== undefined ? input.disposalWithdrawal : next.disposalWithdrawal;
+  const changed = date !== next.disposalDate || !sameWithdrawal(withdrawal, next.disposalWithdrawal);
+  if (changed && lastBooked !== null) {
+    const changedYear = Math.min(...[date, next.disposalDate].filter((d): d is string => d !== null).map((d) => Number(d.slice(0, 4))));
+    if (changedYear <= lastBooked) throw new AssetUserError(`Für ${lastBooked} ist die AfA schon gebucht; der Abgang kann nur in einem späteren Jahr liegen.`);
+  }
+  next.disposalDate = date;
+  next.disposalWithdrawal = withdrawal;
 }
 
 function samePrivateUse(a: CarPrivateUse | null, b: CarPrivateUse | null): boolean {
@@ -314,6 +334,9 @@ export async function deleteAsset(actor: string, id: string): Promise<void> {
       .where(eq(schema.assetDepreciations.assetId, id))
       .limit(1);
     if (booked || asset.openingEntryId) throw new AssetUserError("Für die Anlage ist schon gebucht; sie kann nicht mehr gelöscht werden.");
+    if ((await iabHerabsetzungen([id], tx)).has(id)) {
+      throw new AssetUserError("Nimm zuerst die IAB-Zuordnung zurück.");
+    }
     await tx.delete(schema.assets).where(eq(schema.assets.id, id));
   });
 }
@@ -323,167 +346,17 @@ export function canBookYear(year: number, today: string): boolean {
   return today >= `${year}-12-01`;
 }
 
-/**
- * Bucht die Abschreibungen eines Jahres für alle Anlagen, festgeschrieben: AfA an Anlagekonto,
- * beim Abgang zusätzlich Restbuchwert an Anlagekonto. Übernommene Anlagen bekommen bei der
- * ersten Buchung ihre Eröffnungsbuchung (Anlagekonto an Saldenvortrag). Frühere Jahre müssen
- * zuerst gebucht sein.
- */
-export async function bookDepreciation(actor: string, year: number, today: string): Promise<{ booked: number }> {
-  if (!canBookYear(year, today)) throw new AssetUserError(`Die AfA für ${year} lässt sich ab dem 1. Dezember ${year} buchen.`);
-  return withActor(actor, async (tx) => {
-    const assets = await tx.select().from(schema.assets).orderBy(asc(schema.assets.acquisitionDate)).for("update");
-    const books = await openBooks(tx);
-    const kr = books.kontenrahmen;
-    const rows = assets.length
-      ? await tx
-          .select()
-          .from(schema.assetDepreciations)
-          .where(
-            inArray(
-              schema.assetDepreciations.assetId,
-              assets.map((a) => a.id),
-            ),
-          )
-      : [];
-    const done = new Set(rows.map((r) => `${r.assetId}|${r.year}`));
-    const kleinunternehmer = await kleinunternehmerInYear(year);
-
-    const missing: string[] = [];
-    const todo: { asset: Asset; plan: ReturnType<typeof yearPlan> }[] = [];
-    for (const asset of assets) {
-      const start = Number((asset.openingDate ?? asset.acquisitionDate).slice(0, 4));
-      const earlier: number[] = [];
-      for (let y = start; y < year; y++) if (yearPlan(asset, y).hasWork && !done.has(`${asset.id}|${y}`)) earlier.push(y);
-      if (earlier.length > 0) missing.push(`${asset.name} (${earlier.join(", ")})`);
-      const plan = yearPlan(asset, year, kleinunternehmer);
-      if (plan.hasWork && !done.has(`${asset.id}|${year}`)) todo.push({ asset, plan });
-    }
-    if (missing.length > 0) throw new AssetUserError(`Zuerst die AfA früherer Jahre buchen: ${missing.join("; ")}.`);
-    if (todo.length === 0) throw new AssetUserError(`Für ${year} ist keine AfA (mehr) zu buchen.`);
-
-    for (const { asset, plan } of todo) {
-      const row: ScheduleYear = plan.row ?? {
-        year,
-        opening: 0,
-        addition: 0,
-        depreciation: 0,
-        disposal: 0,
-        closing: 0,
-      };
-      if (asset.openingDate && !asset.openingEntryId) {
-        // Steht die Anlage schon in der Eröffnung aus dem DATEV-Stapel, verweist sie darauf statt noch einmal zu buchen
-        const covering = await stapelOpeningCovering(tx, asset.acquisitionDate);
-        const openingEntryId =
-          covering?.id ??
-          (await post(tx, books, {
-            date: asset.openingDate,
-            description: `Eröffnung Anlage · ${asset.name}`,
-            sourceType: "asset",
-            sourceId: asset.id,
-            lines: [
-              { account: asset.account, debit: asset.openingBookValue!, credit: 0, taxCode: null },
-              { account: ACCOUNTS[kr].saldenvortrag, debit: 0, credit: asset.openingBookValue!, taxCode: null },
-            ],
-          }));
-        await tx.update(schema.assets).set({ openingEntryId }).where(eq(schema.assets.id, asset.id));
-      }
-      const disposalInYear = asset.disposalDate && Number(asset.disposalDate.slice(0, 4)) === year;
-      let entryId: string | null = null;
-      if (row.depreciation !== 0 || row.disposal !== 0) {
-        const lines: PostingLine[] = [];
-        if (row.depreciation !== 0) {
-          lines.push(
-            { account: depreciationAccount(asset.kind, asset.method, kr), debit: row.depreciation, credit: 0, taxCode: null },
-            { account: asset.account, debit: 0, credit: row.depreciation, taxCode: null },
-          );
-        }
-        if (row.disposal !== 0) {
-          lines.push(
-            { account: ASSET_ACCOUNTS[kr].restbuchwert, debit: row.disposal, credit: 0, taxCode: null },
-            { account: asset.account, debit: 0, credit: row.disposal, taxCode: null },
-          );
-        }
-        entryId = await post(tx, books, {
-          date: disposalInYear ? asset.disposalDate! : `${year}-12-31`,
-          description: `AfA ${year} · ${asset.name}${row.disposal ? " (Abgang)" : ""}`,
-          sourceType: "asset",
-          sourceId: asset.id,
-          lines,
-        });
-      }
-
-      // Privatnutzung: je Monat eine Entnahme zum Monatsende
-      if (plan.privateUse) {
-        for (const [index, month] of plan.privateUse.months.entries()) {
-          const end = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
-          const useId = await post(tx, books, {
-            date: end,
-            description: `Privatnutzung ${String(month).padStart(2, "0")}/${year} · ${asset.name}`,
-            sourceType: "asset",
-            sourceId: asset.id,
-            lines: privateUsePosting(plan.privateUse.byMonth[index]!, kr),
-          });
-          entryId ??= useId;
-        }
-      }
-
-      await tx.insert(schema.assetDepreciations).values({
-        assetId: asset.id,
-        year,
-        depreciation: row.depreciation,
-        disposal: row.disposal,
-        privateUse: plan.privateUse?.withdrawal ?? 0,
-        privateUseVat: plan.privateUse?.vat ?? 0,
-        entryId: entryId!,
-      });
-    }
-    return { booked: todo.length };
-  });
-}
-
-/** Abschreibungen eines Jahres für die EÜR, aus dem Plan (gebucht oder nicht) */
-export async function depreciationForEuer(year: number, q: Db | Tx = db): Promise<EuerDepreciation> {
-  const assets = await q.select().from(schema.assets);
-  const result: EuerDepreciation = {
-    afa: 0,
-    gwg: 0,
-    sammelposten: 0,
-    restbuchwert: 0,
-  };
-  for (const asset of assets) {
-    const row = scheduleOf(asset, year).find((r) => r.year === year);
-    if (!row) continue;
-    if (asset.method === "gwg") result.gwg += row.depreciation;
-    else if (asset.method === "sammelposten") result.sammelposten += row.depreciation;
-    else result.afa += row.depreciation;
-    result.restbuchwert += row.disposal;
-  }
-  return result;
-}
-
-/** Jahre mit noch nicht gebuchter AfA, die sich schon buchen lassen (Vorjahr, im Dezember auch das laufende) */
-export async function pendingDepreciation(today: string): Promise<{ year: number; count: number }[]> {
-  const current = Number(today.slice(0, 4));
-  const result: { year: number; count: number }[] = [];
-  for (const year of [current - 1, current]) {
-    if (!canBookYear(year, today)) continue;
-    const count = (await listAssets(year)).filter((a) => a.pending).length;
-    if (count > 0) result.push({ year, count });
-  }
-  return result;
-}
-
-/** Private Kfz-Nutzung eines Jahres für die EÜR */
+/** Private Kfz-Nutzung und entnommene Anlagen eines Jahres für die EÜR, je mit der Umsatzsteuer darauf */
 export async function withdrawalsForEuer(year: number, q: Db | Tx = db): Promise<EuerWithdrawals> {
   const assets = await q.select().from(schema.assets);
-  const result: EuerWithdrawals = { privateKfz: 0, ustEntnahmen: 0 };
+  const result: EuerWithdrawals = { privateKfz: 0, anlagenabgang: 0, ustEntnahmen: 0 };
   const kleinunternehmer = await kleinunternehmerInYear(year, q);
   for (const asset of assets) {
     const use = privateUseForYear(asset, year, kleinunternehmer);
-    if (!use) continue;
-    result.privateKfz += use.withdrawal;
-    result.ustEntnahmen += use.vat;
+    const withdrawal = withdrawalForYear(asset, year, kleinunternehmer);
+    result.privateKfz += use?.withdrawal ?? 0;
+    result.anlagenabgang += withdrawal?.value ?? 0;
+    result.ustEntnahmen += (use?.vat ?? 0) + (withdrawal?.umsatz.vat ?? 0);
   }
   return result;
 }

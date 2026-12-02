@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { detectStatementFormat, PSP_FORMATS, parseStatement, StatementParseError, withDedupHashes } from "./index.ts";
+import { detectStatementFormat, PSP_FORMATS, parseStatement, StatementParseError, transactionHash, withDedupHashes } from "./index.ts";
 
 const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`../test-fixtures/${name}`, import.meta.url)));
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -119,6 +119,40 @@ describe("Etsy-Monatsabrechnung", () => {
     ]);
     expect(s.transactions.map((t) => t.type)).toEqual(["Gebühr", "Gebühr", "Gebühr", "Verkauf", "Gebühr", "Erstattung", "Gebühr", "Werbung", "Auszahlung"]);
     expect(s.warnings).toEqual([]);
+  });
+
+  it("deutsche Abrechnung mit englischem Monatsnamen im Datum (#1090): Oktober, Dezember, März und Mai", () => {
+    // So kommen echte Dateien aus einem Konto mit deutscher Oberfläche: deutscher Tag, englischer Monat
+    const zeile = (datum: string) => `"${datum}",Fee,"Listing fee","Listing #1500000002",EUR,--,-€0.18,-€0.18,--`;
+    const s = parseStatement(
+      german([
+        zeile("30. May 2024"),
+        zeile("31. May 2023"),
+        zeile("31. March 2024"),
+        zeile("31. März 2024"),
+        zeile("31. December 2023"),
+        zeile("31. October 2022"),
+        zeile("31. Oktober 2022"),
+        zeile("05. November 2026"),
+      ]),
+      "etsy_statement_2024_5.csv",
+    );
+    expect(s.transactions.map((t) => t.bookingDate)).toEqual([
+      "2022-10-31",
+      "2022-10-31",
+      "2023-05-31",
+      "2023-12-31",
+      "2024-03-31",
+      "2024-03-31",
+      "2024-05-30",
+      "2026-11-05",
+    ]);
+  });
+
+  it("bricht bei einem unbekannten Monatsnamen weiter ab, statt zu raten", () => {
+    const lesen = () => parseStatement(german([`"31. Brumaire 2022",Fee,"Listing fee","Listing #1",EUR,--,-€0.18,-€0.18,--`]), "etsy.csv");
+    expect(lesen).toThrow(StatementParseError);
+    expect(lesen).toThrow(/Ungültiges Datum „31\. Brumaire 2022“/);
   });
 
   it("Gutschriften und Erstattungen tragen das Vorzeichen aus den Beträgen, nicht aus der Art (dylancaponi im Issue #296)", () => {
@@ -319,6 +353,35 @@ describe("Etsy-Monatsabrechnung", () => {
     expect(brief(s)).toEqual([["2025-03-31", -495, "Etsy", "Shipping label · USPS label · Order #1"]]);
     expect(s.transactions[0]!.type).toBe("Shipping label");
     expect(s.warnings).toEqual(["1 Zeile mit unbekannter Art (Shipping label) mit dem Nettobetrag übernommen."]);
+  });
+
+  // Die Art „Zahlung“ sind zwei Vorgänge, die der Etsy-Zahlungsverlauf getrennt führt (#1313): der Einzug von der Karte
+  // (billing_payment) und der Ausgleich des negativen Guthabens nach einer Erstattung (RECOUP). Beides ist keine Gebühr.
+  it("liest „Zahlung“ als Karteneinzug oder Ausgleich, je nach Titel, und nicht als Gebühr", () => {
+    const s = parseStatement(
+      german([
+        `"02. October 2022",Zahlung,"Gebühr für Rückerstattung 2618701358",,EUR,€6.62,--,€6.62,--`,
+        `"23. August 2022",Zahlung,Kartenzahlung,"Visa mit den Endziffern 7950",EUR,--,€0.20,€0.20,--`,
+      ]),
+    );
+    expect(s.transactions.map((t) => [t.bookingDate, t.amount, t.type, t.purpose])).toEqual([
+      ["2022-08-23", 20, "Karteneinzug", "Zahlung · Kartenzahlung · Visa mit den Endziffern 7950"],
+      ["2022-10-02", 662, "Ausgleich", "Zahlung · Gebühr für Rückerstattung 2618701358"],
+    ]);
+    expect(s.warnings).toEqual([]);
+  });
+
+  it("lässt den Zweck der „Zahlung“-Zeilen wie bisher, damit ein schon importierter Monat nicht doppelt ankommt", () => {
+    // Der Dedup-Hash rechnet mit dem Zweck (dedup.ts); vor #1313 hieß er „Zahlung · …“
+    const s = parseStatement(german([`"23. August 2022",Zahlung,Kartenzahlung,"Visa mit den Endziffern 7950",EUR,--,€0.20,€0.20,--`]));
+    const vorher = { bookingDate: "2022-08-23", amount: 20, purpose: "Zahlung · Kartenzahlung · Visa mit den Endziffern 7950" };
+    expect(withDedupHashes(s.transactions).map((t) => t.dedupHash)).toEqual([transactionHash(vorher, 0)]);
+  });
+
+  it("meldet eine „Zahlung“ mit unbekanntem Titel weiter als unbekannte Art", () => {
+    const s = parseStatement(english([`"March 31, 2025",Payment,"Something new",,EUR,€1.00,--,€1.00,--`]));
+    expect(s.transactions.map((t) => [t.amount, t.type])).toEqual([[100, "Payment"]]);
+    expect(s.warnings).toEqual(["1 Zeile mit unbekannter Art (Payment) mit dem Nettobetrag übernommen."]);
   });
 
   it("gleiche Zeilen am selben Tag bleiben erhalten und bekommen verschiedene Hashes", () => {

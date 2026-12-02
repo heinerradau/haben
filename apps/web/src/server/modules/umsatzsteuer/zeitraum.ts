@@ -2,6 +2,8 @@ import {
   computeUstva,
   frequencyAt,
   monthsOfPeriod,
+  openFilingPeriod,
+  parsePeriodKey,
   periodLabel,
   periodMatchesFrequency,
   suggestFrequency,
@@ -13,6 +15,7 @@ import {
 } from "@haben/core";
 import { and, eq, gte, min, sql } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
+import { kleinunternehmerHistory, lastDayOfMonth } from "../stammdaten/index.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { computeVatFigures } from "./vat-figures.ts";
 import { VatError } from "./vat.ts";
@@ -28,6 +31,31 @@ export async function loadFrequencies(q: Db | Tx = db): Promise<VatFrequencySett
     .select({ year: schema.vatFrequencies.year, fromMonth: schema.vatFrequencies.fromMonth, frequency: schema.vatFrequencies.frequency })
     .from(schema.vatFrequencies)
     .orderBy(schema.vatFrequencies.year, schema.vatFrequencies.fromMonth);
+}
+
+/** Erster Buchungsmonat (JJJJ-MM), ab dem Fristen zählen: davor war noch nichts in Haben; ohne Buchung der Monat von `today` (JJJJ-MM-TT) */
+export async function ersterBuchungsmonat(today: string, q: Db | Tx = db): Promise<string> {
+  const [first] = await q.select({ date: min(schema.journalEntries.date) }).from(schema.journalEntries);
+  return (first?.date ?? today).slice(0, 7);
+}
+
+/** Erster Buchungsmonat als Zeitraum, für `zeitraumZaehlt` und `zaehlendeZeitraeume` im Kern */
+export async function ersterBuchungszeitraum(today: string, q: Db | Tx = db): Promise<VatPeriod> {
+  return parsePeriodKey(await ersterBuchungsmonat(today, q))!;
+}
+
+/**
+ * Der älteste abgelaufene Zeitraum ohne Abgabe ab dem ersten Buchungsmonat, wie bei den Fristen (#2103); null, wenn alle
+ * abgegeben sind. Für /umsatzsteuer und die Liquiditätsvorschau; `today` als JJJJ-MM-TT.
+ */
+export async function aeltesterOffenerZeitraum(today: string): Promise<VatPeriod | null> {
+  const [settings, start, abgegeben, kleinunternehmerAm] = await Promise.all([
+    loadFrequencies(),
+    ersterBuchungszeitraum(today),
+    abgegebeneZeitraeume(),
+    kleinunternehmerHistory(),
+  ]);
+  return openFilingPeriod(settings, parsePeriodKey(today.slice(0, 7))!, abgegeben, start, (m) => kleinunternehmerAm(lastDayOfMonth(m.year, m.month)));
 }
 
 export interface FrequencyInput {
@@ -50,24 +78,27 @@ export function withFrequency(settings: readonly VatFrequencySetting[], input: F
  * sich aber nicht mehr senden; `orphanedDrafts` nennt sie.
  */
 export async function saveFrequency(actor: string, input: FrequencyInput): Promise<{ orphanedDrafts: string[] }> {
-  return withActor(actor, async (tx) => {
-    const next = withFrequency(await loadFrequencies(tx), input);
-    const returns = await tx
-      .select({ id: schema.vatReturns.id, year: schema.vatReturns.year, month: schema.vatReturns.month, status: schema.vatReturns.status })
-      .from(schema.vatReturns)
-      .where(gte(schema.vatReturns.year, input.year));
-    const conflicts = returns.filter((r) => !periodMatchesFrequency(next, r));
-    const sent = conflicts.filter((r) => r.status === "sent");
-    if (sent.length > 0) {
-      const labels = [...new Set(sent.map((r) => periodLabel(r)))].join(", ");
-      throw new VatError(
-        `Für ${labels} ist schon eine Voranmeldung gesendet, die zu diesem Zeitraum nicht passt. Gesendete Voranmeldungen bleiben, wie sie sind; wähle den Wechsel ab einem späteren Quartal.`,
-      );
-    }
-    await tx.delete(schema.vatFrequencies).where(and(eq(schema.vatFrequencies.year, input.year), gte(schema.vatFrequencies.fromMonth, input.fromMonth)));
-    await tx.insert(schema.vatFrequencies).values({ ...input, updatedAt: new Date() });
-    return { orphanedDrafts: conflicts.map((r) => periodLabel(r)) };
-  });
+  return withActor(actor, (tx) => saveFrequencyIn(tx, input));
+}
+
+/** Wie saveFrequency, in der Transaktion des Aufrufers (Fragen zur Einrichtung, #266) */
+export async function saveFrequencyIn(tx: Tx, input: FrequencyInput): Promise<{ orphanedDrafts: string[] }> {
+  const next = withFrequency(await loadFrequencies(tx), input);
+  const returns = await tx
+    .select({ id: schema.vatReturns.id, year: schema.vatReturns.year, month: schema.vatReturns.month, status: schema.vatReturns.status })
+    .from(schema.vatReturns)
+    .where(gte(schema.vatReturns.year, input.year));
+  const conflicts = returns.filter((r) => !periodMatchesFrequency(next, r));
+  const sent = conflicts.filter((r) => r.status === "sent");
+  if (sent.length > 0) {
+    const labels = [...new Set(sent.map((r) => periodLabel(r)))].join(", ");
+    throw new VatError(
+      `Für ${labels} ist schon eine Voranmeldung gesendet, die zu diesem Zeitraum nicht passt. Gesendete Voranmeldungen bleiben, wie sie sind; wähle den Wechsel ab einem späteren Quartal.`,
+    );
+  }
+  await tx.delete(schema.vatFrequencies).where(and(eq(schema.vatFrequencies.year, input.year), gte(schema.vatFrequencies.fromMonth, input.fromMonth)));
+  await tx.insert(schema.vatFrequencies).values({ ...input, updatedAt: new Date() });
+  return { orphanedDrafts: conflicts.map((r) => periodLabel(r)) };
 }
 
 /** Steuer eines Jahres aus den Buchungen: Summe der Zahllast der vier Quartale, negativ = Überschuss */
@@ -121,4 +152,12 @@ export function periodProblem(settings: readonly VatFrequencySetting[], period: 
   if (frequency === "keine")
     return `Für ${periodLabel(period)} ist keine Voranmeldung eingestellt (befreit). Ändere den Voranmeldungszeitraum, wenn das nicht stimmt.`;
   return `Für ${periodLabel(period)} passt die Voranmeldung nicht zum eingestellten Zeitraum (${frequency === "vierteljaehrlich" ? "vierteljährlich" : "monatlich"}).`;
+}
+
+/**
+ * Abgegebene Voranmeldungszeiträume: über ERiC gesendet oder als außerhalb von Haben abgegeben vermerkt; der Vermerk
+ * setzt ebenso `status = sent` (vermerk.ts). Offen ist, was keins von beiden hat (#1102).
+ */
+export async function abgegebeneZeitraeume(q: Db | Tx = db): Promise<VatPeriod[]> {
+  return q.selectDistinct({ year: schema.vatReturns.year, month: schema.vatReturns.month }).from(schema.vatReturns).where(eq(schema.vatReturns.status, "sent"));
 }

@@ -1,9 +1,10 @@
-import { currentYear } from "@haben/core";
 import { Link, createFileRoute, notFound, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
+import { AbschlussAblauf } from "../../../components/abschluss/AbschlussAblauf.tsx";
 import { BilanzGuv } from "../../../components/BilanzGuv.tsx";
 import { Ebilanz } from "../../../components/Ebilanz.tsx";
+import { EricHinweis } from "../../../components/EricHinweis.tsx";
 import { Hinterlegung } from "../../../components/Hinterlegung.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { KapgSteuern } from "../../../components/KapgSteuern.tsx";
@@ -14,7 +15,8 @@ import { useAction } from "../../../lib/use-action.ts";
 import { closeYearFn, getJahresabschluss } from "../../../server/functions/abschluss.ts";
 import styles from "../../../styles/auswertungen.css?url";
 import { ConfirmDialog } from "../../../components/ConfirmDialog.tsx";
-import { Field } from "../../../components/Field.tsx";
+import { JahrAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { jahrSchritt, naheJahre } from "../../../lib/jahre.ts";
 
 export const Route = createFileRoute("/_app/abschluss/$jahr")({
   loader: ({ params }) => {
@@ -32,8 +34,8 @@ type Kapitalgesellschaft = Extract<Data, { kapitalgesellschaft: true }>;
 function AbschlussPage() {
   const data = Route.useLoaderData();
   const navigate = useNavigate();
-  const thisYear = currentYear();
-  const years = [...new Set([data.year, thisYear, thisYear - 1, thisYear - 2])].sort((a, b) => b - a);
+  const zurueck = jahrSchritt(data.year, -1);
+  const vor = jahrSchritt(data.year, 1);
   return (
     <>
       <div className="page-head">
@@ -41,17 +43,20 @@ function AbschlussPage() {
           <div className="eyebrow">Jahresabschluss</div>
           <h1>Geschäftsjahr {data.year}</h1>
         </div>
-        <Field label="Jahr">
-          {(control) => (
-            <select {...control} value={data.year} onChange={(e) => navigate({ to: "/abschluss/$jahr", params: { jahr: e.target.value } })}>
-              {years.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+        <div className="actions">
+          <Zeitraumwahl
+            label="Jahr wählen"
+            fokus="abschluss-jahr"
+            zurueck={zurueck ? { label: zurueck.label, link: { to: "/abschluss/$jahr", params: { jahr: String(zurueck.jahr) } } } : null}
+            vor={vor ? { label: vor.label, link: { to: "/abschluss/$jahr", params: { jahr: String(vor.jahr) } } } : null}
+          >
+            <JahrAuswahl
+              jahr={data.year}
+              jahre={naheJahre(data.year)}
+              onWahl={(jahr) => void navigate({ to: "/abschluss/$jahr", params: { jahr: String(jahr) } })}
+            />
+          </Zeitraumwahl>
+        </div>
       </div>
       {data.kapitalgesellschaft ? (
         <Report data={data} />
@@ -75,6 +80,7 @@ function Report({ data }: { data: Kapitalgesellschaft }) {
 
   return (
     <div className="stack" style={{ gap: 24 }}>
+      <AbschlussAblauf data={data} />
       <div className="banner banner-info" role="note">
         <Icon name="info" />
         <span>
@@ -148,9 +154,10 @@ function Report({ data }: { data: Kapitalgesellschaft }) {
         <NoticeBanner notice={notice} />
       </section>
 
-      {data.ebilanz && <Ebilanz year={data.year} ebilanz={data.ebilanz} setup={data.elster} closed={Boolean(data.status)} />}
+      {data.ebilanz && data.elster.mode === "simuliert" && <EricHinweis />}
+      {data.ebilanz && <Ebilanz year={data.year} today={data.today} ebilanz={data.ebilanz} setup={data.elster} closed={Boolean(data.status)} />}
 
-      {data.hinterlegung && <Hinterlegung year={data.year} stand={data.hinterlegung} closed={Boolean(data.status)} />}
+      {data.hinterlegung && <Hinterlegung year={data.year} today={data.today} stand={data.hinterlegung} closed={Boolean(data.status)} />}
     </div>
   );
 }

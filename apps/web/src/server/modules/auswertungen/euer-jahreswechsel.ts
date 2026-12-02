@@ -6,9 +6,8 @@ import { buchungen, type Buchung } from "./euer-journal-buchungen.ts";
 
 /*
  * Umsatzsteuer-Vorauszahlung für Dezember bzw. das vierte Quartal, gezahlt vom 1. bis 10. Januar: In der EÜR zählt sie im
- * Vorjahr (§ 11 Abs. 2 Satz 2 EStG, ustVorauszahlungImVorjahr in @haben/core, #583). Beide Wege der EÜR verschieben dieselben
- * Zuordnungen: die Nebenbücher (euerPayments in reports.ts) und das Journal (euer-journal.ts, euer-formel.ts); der Abgleich
- * (abgleich.ts) rechnet die Buchungen ebenso um. Die Buchung selbst behält ihr Datum, Voranmeldung und Konten bleiben gleich.
+ * Vorjahr (§ 11 Abs. 2 Satz 2 EStG, ustVorauszahlungImVorjahr in @haben/core, #583). Die EÜR aus dem Journal
+ * (euer-journal.ts) und der Gewinn nach der DATEV-Formel (euer-formel.ts) verschieben dieselben Zuordnungen. Die Buchung selbst behält ihr Datum, Voranmeldung und Konten bleiben gleich.
  *
  * GoBD: Eine übermittelte Anlage EÜR bzw. Einkommensteuererklärung oder ein abgeschlossenes Jahr ändert Haben nicht, auch nicht
  * über später geänderte Einstellungen wie die Dauerfristverlängerung. Jede Übermittlung hält dafür im Kennzeichen
@@ -17,6 +16,7 @@ import { buchungen, type Buchung } from "./euer-journal-buchungen.ts";
  *   Gesetz hinein, nennt die Vorprüfung des Zahlungsjahres sie (vorauszahlungVorjahrHinweis). Ebenso bei einem Vorjahr, das
  *   beim Zuordnen schon abgeschlossen war.
  * - Sonst, wenn das Jahr der Zahlung übermittelt ist: Zuordnungen, die es dabei schon gab, zählen, wie es sie übermittelt hat.
+ * Ein Vermerk einer außerhalb von Haben abgegebenen Anlage EÜR zählt wie eine Übermittlung und hält das Kennzeichen ebenso fest.
  * Erklärungen, die Haben vor dieser Regel übermittelt hat, tragen kein Kennzeichen; sie zählten jede Zahlung am Buchungstag.
  */
 
@@ -58,7 +58,8 @@ async function uebermittlungen(year: number, q: Db | Tx): Promise<Uebermittlung[
   const rows = await q
     .select({ createdAt: s.createdAt, figures: s.figures })
     .from(s)
-    .where(and(eq(s.year, year), inArray(s.form, ["euer", "est"]), eq(s.kind, "send"), eq(s.ok, true)));
+    // Auch eine außerhalb von Haben abgegebene und vermerkte EÜR hält ihr Kennzeichen fest (jahreserklaerung/vermerk.ts)
+    .where(and(eq(s.year, year), inArray(s.form, ["euer", "est"]), inArray(s.kind, ["send", "vermerk"]), eq(s.ok, true)));
   return rows.map((r) => ({ createdAt: r.createdAt, kennzeichen: kennzeichen(r.figures) }));
 }
 
@@ -149,12 +150,12 @@ export async function zehnTageKennzeichen(year: number, q: Db | Tx = db): Promis
   return { herein: [...herein].sort(), hinaus: [...hinaus].sort() };
 }
 
-/** Die Buchungen dazu; die hereingenommenen mit Datum 31.12. des Jahres */
+/** Die Buchungen dazu; die hereingenommenen mit Datum 31.12. des Jahres, ihr Tag im Journal bleibt in `buchungsdatum` */
 export async function verschobeneBuchungen(year: number, q: Db | Tx): Promise<{ herein: Buchung[]; hinaus: Buchung[] }> {
   const { herein, hinaus } = await euerVerschiebung(year, q);
   const e = schema.journalEntries;
   const laden = async (ids: Set<string>) => (ids.size === 0 ? [] : buchungen(q, and(eq(e.sourceType, "allocation"), inArray(e.sourceId, [...ids]))));
-  return { herein: (await laden(herein)).map((b) => ({ ...b, date: `${year}-12-31` })), hinaus: await laden(hinaus) };
+  return { herein: (await laden(herein)).map((b) => ({ ...b, date: `${year}-12-31`, buchungsdatum: b.date })), hinaus: await laden(hinaus) };
 }
 
 /** Buchungen des Jahres nach Datum (`jahr`), wie sie in der EÜR zählen: ohne die hinaus, mit den herein verschobenen */

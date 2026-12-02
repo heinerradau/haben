@@ -1,4 +1,5 @@
-import { altersvorsorgeQuote, arbeitslohnErgebnis, type Arbeitslohn } from "./arbeitnehmer.ts";
+import { altersvorsorgeQuote, arbeitnehmerPauschbetrag, arbeitslohnErgebnis, type Arbeitslohn } from "./arbeitnehmer.ts";
+import { basisBeitrag, bescheinigt, gesamtbetragEinkuenfte, kistUeberhang, summe, vorsorgeUeberhang, type Basisvorsorge } from "./erstattungsueberhang.ts";
 import { kirchensteuerSatzBasispunkte } from "./lohnsteuer/kirchensteuer.ts";
 import type { Cents } from "./money.ts";
 import type { Bundesland } from "./steuernummer.ts";
@@ -141,14 +142,13 @@ export function kirchensteuerpflichtig(religion: string | undefined): boolean {
   return Boolean(religion) && religion !== "11" && religion !== "10";
 }
 
-export interface PrognoseVorsorge {
+export interface PrognoseVorsorge extends Basisvorsorge {
   rentenversicherung?: Cents;
-  gkv?: Cents;
-  gpv?: Cents;
   gkvZusatz?: Cents;
-  pkv?: Cents;
-  ppv?: Cents;
-  pkvErstattung?: Cents;
+  /** Zertifizierte Basisrente (Rürup); zählt zur Altersvorsorge, nicht zum Höchstbetrag der übrigen Vorsorge */
+  basisrente?: Cents;
+  /** Privat: Wahlleistungen über der Basisabsicherung; gehört zur übrigen Vorsorge */
+  pkvWahlleistungen?: Cents;
 }
 
 export interface PrognoseAngaben {
@@ -157,6 +157,8 @@ export interface PrognoseAngaben {
   krankheitskosten?: Cents;
   haushaltsnah: { minijobs?: Cents; dienstleistungen?: Cents; handwerker?: Cents };
   kinder: { kinderbetreuung?: Cents }[];
+  /** Einkommensersatzleistungen je Person, die dem Progressionsvorbehalt unterliegen (§ 32b EStG) */
+  ersatzleistungen?: { a?: Cents; b?: Cents };
   /** Arbeitslohn je Person (Anlage N) */
   arbeitnehmer?: { a?: Arbeitslohn; b?: Arbeitslohn };
 }
@@ -177,6 +179,8 @@ export interface Prognose {
   /** Einkünfte aus nichtselbständiger Arbeit nach Werbungskosten bzw. Pauschbetrag */
   einkuenfteArbeit: Cents;
   gesamtbetragEinkuenfte: Cents;
+  /** Überhang nach § 10 Abs. 4b Satz 3 EStG aus Basisbeiträgen und Kirchensteuer, im Gesamtbetrag der Einkünfte enthalten */
+  erstattungsueberhang: Cents;
   vorsorge: Cents;
   sonderausgaben: Cents;
   kinderbetreuung: Cents;
@@ -200,53 +204,48 @@ export interface Prognose {
   jeQuartal: Cents;
 }
 
-const sum = (...values: (Cents | undefined)[]) => values.reduce<number>((acc, v) => acc + (v ?? 0), 0);
-
 /**
  * Abziehbare Vorsorgeaufwendungen (§ 10 Abs. 1 Nr. 2, 3, 3a und Abs. 3, 4 EStG). Altersvorsorge bis zum
  * Höchstbetrag des Jahres, davon der Arbeitgeberanteil ab. Übrige Vorsorge: Höchstbetrag 2.800 € für
  * Selbständige, 1.900 € für Arbeitnehmer (Zuschuss des Arbeitgebers zur Krankenversicherung). Beiträge
  * laut Lohnsteuerbescheinigung: Rentenversicherung mit Arbeitgeberanteil abzüglich dieses Anteils,
- * Krankenversicherung ohne den Anteil für Krankengeld (4 %).
+ * Krankenversicherung ohne den Anteil für Krankengeld (4 %). Rürup-Beiträge zählen zur Altersvorsorge und
+ * teilen sich den Höchstbetrag mit der gesetzlichen Rentenversicherung. Wahlleistungen einer privaten
+ * Krankenversicherung gehören zur übrigen Vorsorge, die steuerfreien Arbeitgeberzuschüsse mindern den
+ * abzugsfähigen Betrag der Basisabsicherung. Übersteigen Erstattungen und Zuschüsse die Basisbeiträge der Veranlagung,
+ * gibt es keinen negativen Abzug: der Überhang wird nach § 10 Abs. 4b Satz 3 EStG dem Gesamtbetrag der Einkünfte
+ * hinzugerechnet und deshalb neben dem Abzug zurückgegeben.
  */
-function vorsorgeAbzug(year: number, personen: { v: PrognoseVorsorge; an?: Arbeitslohn }[], sonstige: Cents | undefined): Cents {
-  const lstb = (an: Arbeitslohn | undefined, pick: (b: Arbeitslohn["bescheinigungen"][number]) => Cents | undefined) =>
-    an ? sum(...an.bescheinigungen.map(pick)) : 0;
-  const ag = sum(...personen.map(({ an }) => lstb(an, (b) => b.rvArbeitgeber)));
-  const eigen = sum(...personen.map(({ v, an }) => lstb(an, (b) => b.rvArbeitnehmer) + (v.rentenversicherung ?? 0)));
+function vorsorgeAbzug(year: number, personen: { v: PrognoseVorsorge; an?: Arbeitslohn }[], sonstige: Cents | undefined): { abzug: Cents; ueberhang: Cents } {
+  const ag = summe(...personen.map(({ an }) => bescheinigt(an, (b) => b.rvArbeitgeber)));
+  const eigen = summe(...personen.map(({ v, an }) => bescheinigt(an, (b) => b.rvArbeitnehmer) + (v.rentenversicherung ?? 0) + (v.basisrente ?? 0)));
   const hoechstAlter = tarif(year).altersvorsorgeHoechst * personen.length * 100;
   const alter = Math.max(0, Math.floor(Math.min(eigen + ag, hoechstAlter) * altersvorsorgeQuote(year)) - ag);
-  const basis = Math.max(
-    0,
-    sum(
-      ...personen.map(({ v, an }) => {
-        const kvAn = lstb(an, (b) => b.kvArbeitnehmer);
-        return (
-          sum(
-            v.gkv,
-            v.gpv,
-            v.pkv,
-            v.ppv,
-            Math.floor(kvAn * 0.96),
-            lstb(an, (b) => b.pvArbeitnehmer),
-          ) - (v.pkvErstattung ?? 0)
-        );
-      }),
-    ),
-  );
-  const weitere = sum(
+  const basisJePerson = personen.map(basisBeitrag);
+  const basis = Math.max(0, summe(...basisJePerson));
+  const ueberhang = vorsorgeUeberhang(basisJePerson);
+  const weitere = summe(
     sonstige,
     ...personen.map(({ v, an }) => {
-      const kvAn = lstb(an, (b) => b.kvArbeitnehmer);
-      return sum(
+      const kvAn = bescheinigt(an, (b) => b.kvArbeitnehmer);
+      return summe(
         v.gkvZusatz,
+        v.pkvWahlleistungen,
         kvAn - Math.floor(kvAn * 0.96),
-        lstb(an, (b) => b.avArbeitnehmer),
+        bescheinigt(an, (b) => b.avArbeitnehmer),
       );
     }),
   );
-  const hoechst = sum(...personen.map(({ an }) => (an && an.bescheinigungen.length > 0 ? 1_900_00 : 2_800_00)));
-  return alter + Math.max(basis, Math.min(basis + weitere, hoechst));
+  const hoechst = summe(...personen.map(({ an }) => (an && an.bescheinigungen.length > 0 ? 1_900_00 : 2_800_00)));
+  return { abzug: alter + Math.max(basis, Math.min(basis + weitere, hoechst)), ueberhang };
+}
+
+/**
+ * Gewinn, den die Vorauszahlungsseite aus der Prognose zurückrechnet: Gesamtbetrag der Einkünfte abzüglich Arbeitslohn
+ * und abzüglich des Erstattungsüberhangs, der ihm nach § 10 Abs. 4b Satz 3 EStG hinzugerechnet wurde.
+ */
+export function gewinnAusPrognose(p: Pick<Prognose, "gesamtbetragEinkuenfte" | "einkuenfteArbeit" | "erstattungsueberhang">): Cents {
+  return p.gesamtbetragEinkuenfte - p.einkuenfteArbeit - p.erstattungsueberhang;
 }
 
 /** Zumutbare Belastung (§ 33 Abs. 3 EStG), stufenweise nach BFH */
@@ -272,12 +271,11 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
   const arbeit = (zusammen ? [x.arbeitnehmer?.a, x.arbeitnehmer?.b] : [x.arbeitnehmer?.a])
     .filter((an): an is Arbeitslohn => Boolean(an && an.bescheinigungen.length > 0))
     .map((an) => arbeitslohnErgebnis(year, an));
-  const einkuenfteArbeit = sum(...arbeit.map((a) => a.einkuenfte));
-  const steuerabzug = sum(...arbeit.map((a) => a.steuerabzug));
-  const gde = Math.max(0, input.gewinn + einkuenfteArbeit);
+  const einkuenfteArbeit = summe(...arbeit.map((a) => a.einkuenfte));
+  const steuerabzug = summe(...arbeit.map((a) => a.steuerabzug));
   const kinder = x.kinder.length;
 
-  const vorsorge = vorsorgeAbzug(
+  const { abzug: vorsorge, ueberhang } = vorsorgeAbzug(
     year,
     zusammen
       ? [
@@ -287,8 +285,15 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
       : [{ v: x.vorsorge.a, an: x.arbeitnehmer?.a }],
     x.vorsorge.sonstige,
   );
-  const kist = Math.max(0, sum(x.sonderausgaben.kirchensteuerGezahlt) - sum(x.sonderausgaben.kirchensteuerErstattet));
-  const spenden = Math.min(sum(x.sonderausgaben.spenden), Math.floor(gde * 0.2));
+  // § 10 Abs. 4b Satz 3 EStG: der Überhang aus Erstattungen und Zuschüssen wird dem Gesamtbetrag der Einkünfte
+  // hinzugerechnet, bevor die Sonderausgaben abgezogen werden; Nr. 4 der Vorschrift nennt die Kirchensteuer
+  // daneben (siehe erstattungsueberhang.ts).
+  const kistGezahlt = summe(x.sonderausgaben.kirchensteuerGezahlt);
+  const kistErstattet = summe(x.sonderausgaben.kirchensteuerErstattet);
+  const kistUeberhangBetrag = kistUeberhang(kistGezahlt, kistErstattet);
+  const gde = gesamtbetragEinkuenfte(input.gewinn, einkuenfteArbeit, ueberhang, kistUeberhangBetrag);
+  const kist = Math.max(0, kistGezahlt - kistErstattet);
+  const spenden = Math.min(summe(x.sonderausgaben.spenden), Math.floor(gde * 0.2));
   // Kinderbetreuung: bis 2024 zwei Drittel, höchstens 4.000 €; ab 2025 80 %, höchstens 4.800 € je Kind
   const kinderbetreuung = x.kinder.reduce((acc, k) => {
     const kosten = k.kinderbetreuung ?? 0;
@@ -296,7 +301,7 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
   }, 0);
   // Der Sonderausgaben-Pauschbetrag (§ 10c EStG) deckt auch die Kinderbetreuung ab
   const sonderausgaben = Math.max(kist + spenden, (zusammen ? 72 : 36) * 100 - kinderbetreuung);
-  const aussergewoehnlich = Math.max(0, sum(x.krankheitskosten) - zumutbareBelastung(gde, zusammen, kinder));
+  const aussergewoehnlich = Math.max(0, summe(x.krankheitskosten) - zumutbareBelastung(gde, zusammen, kinder));
 
   const einkommen = Math.max(0, gde - vorsorge - sonderausgaben - kinderbetreuung - aussergewoehnlich);
 
@@ -304,8 +309,21 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
   const anteil = zusammen ? 1 : 0.5;
   const kfb = Math.round(kinder * t.kinderfreibetrag * anteil) * 100;
   const kindergeld = Math.round(kinder * t.kindergeld * 12 * anteil) * 100;
-  const ohneKfb = einkommensteuer(einkommen, year, zusammen);
-  const mitKfb = einkommensteuer(Math.max(0, einkommen - kfb), year, zusammen);
+  // § 32b: Der besondere Steuersatz kommt aus der Steuer auf zvE plus Leistungen, angewandt auf das zvE.
+  // Je Person mindert der Arbeitnehmer-Pauschbetrag ihre Leistungen, soweit er nicht beim Arbeitslohn
+  // abziehbar ist (§ 32b Abs. 2 Satz 1 Nr. 1 EStG): ohne Arbeitslohn voll, sonst um den Teil über dem Lohn.
+  const pausch = arbeitnehmerPauschbetrag(year);
+  const leistungenVon = (leistung: Cents | undefined, an: Arbeitslohn | undefined) => {
+    const brutto = an && an.bescheinigungen.length > 0 ? arbeitslohnErgebnis(year, an).brutto : 0;
+    return Math.max(0, (leistung ?? 0) - Math.max(0, pausch - brutto));
+  };
+  const leistungen = leistungenVon(x.ersatzleistungen?.a, x.arbeitnehmer?.a) + (zusammen ? leistungenVon(x.ersatzleistungen?.b, x.arbeitnehmer?.b) : 0);
+  const satz = (basis: number) =>
+    leistungen > 0 && basis + leistungen > 0
+      ? Math.floor((einkommensteuer(basis + leistungen, year, zusammen) * basis) / (basis + leistungen))
+      : einkommensteuer(basis, year, zusammen);
+  const ohneKfb = satz(einkommen);
+  const mitKfb = satz(Math.max(0, einkommen - kfb));
   const kinderfreibetrag = kinder > 0 && ohneKfb - mitKfb > kindergeld;
   const zvE = kinderfreibetrag ? Math.max(0, einkommen - kfb) : einkommen;
   const tariflich = kinderfreibetrag ? mitKfb + kindergeld : ohneKfb;
@@ -314,9 +332,9 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
   const h = x.haushaltsnah;
   const ermaessigung35a = Math.min(
     tariflich,
-    Math.min(Math.floor(sum(h.minijobs) * 0.2), 510_00) +
-      Math.min(Math.floor(sum(h.dienstleistungen) * 0.2), 4_000_00) +
-      Math.min(Math.floor(sum(h.handwerker) * 0.2), 1_200_00),
+    Math.min(Math.floor(summe(h.minijobs) * 0.2), 510_00) +
+      Math.min(Math.floor(summe(h.dienstleistungen) * 0.2), 4_000_00) +
+      Math.min(Math.floor(summe(h.handwerker) * 0.2), 1_200_00),
   );
   const est = tariflich - ermaessigung35a;
 
@@ -333,6 +351,7 @@ export function steuerPrognose(input: PrognoseInput): Prognose {
     year,
     einkuenfteArbeit,
     gesamtbetragEinkuenfte: gde,
+    erstattungsueberhang: ueberhang + kistUeberhangBetrag,
     vorsorge,
     sonderausgaben,
     kinderbetreuung,

@@ -1,116 +1,192 @@
 ---
-title: "Buchungslogik: Konten, Buchungssätze und GoBD"
+title: "Buchungslogik: Konten, Steuerschlüssel und GoBD"
 description: >-
-  Wie Haben bucht: Konten nach SKR03 und SKR04, Buchungssätze je Vorgang, doppelte Buchführung im
+  Wie Haben bucht: Konten nach SKR03 und SKR04, Steuerschlüssel, doppelte Buchführung im
   Hintergrund und die GoBD-Unveränderbarkeit per Hash-Kette.
 ---
 
 # Buchhaltung in Haben (Buchungslogik)
 
-Diese Seite beschreibt, wie Haben bucht: welche Konten es verwendet, welcher Vorgang welchen Buchungssatz erzeugt und wie die Unveränderbarkeit nach GoBD technisch abgesichert ist. Sie richtet sich an Nutzer, die ihre Buchungen nachvollziehen wollen, und an Steuerberatungen.
+Diese Seite richtet sich an Nutzer, die ihre Buchungen nachvollziehen wollen, und an Steuerberatungen.
 
 ## Grundsätze
 
 - **Beträge in Cent.** Alle Geldbeträge sind ganze Cent (`integer`), Steuersätze Basispunkte (1900 = 19 %). Es gibt keine Gleitkommarechnung mit Geld. Rechnungen runden die Steuer je Steuersatz auf die Summe der Positionen, nicht je Position.
-- **Doppelte Buchführung im Hintergrund.** Jeder buchungsrelevante Vorgang erzeugt eine Buchung (`journal_entries`) mit mindestens zwei Zeilen (`journal_lines`), je Zeile Konto, Soll oder Haben und Steuerschlüssel. Ab dem [Stichjahr](umsatzsteuer.md#wie-die-kennzahlen-entstehen) rechnet Haben die Voranmeldung und, im Einzelunternehmen, die EÜR aus dem Journal; Rechnungen, Zahlungen und Belege (die Nebenbücher) sind dann die Gegenprobe. Davor rechnet es aus den Nebenbüchern, und das Journal dokumentiert dieselben Vorgänge in Kontenform. Ein [Abgleich](#abgleich-von-journal-umsatzsteuer-und-eür) prüft, dass beides übereinstimmt.
+- **Doppelte Buchführung im Hintergrund.** Jede Betragsbuchung (`journal_entries`) enthält mindestens zwei Zeilen (`journal_lines`), je Zeile Konto, Soll oder Haben und Steuerschlüssel. Reine Meldebuchungen können nur eine Zeile ohne Soll- oder Habenbetrag mit Steuerschlüssel und Bemessungsgrundlage enthalten. Haben rechnet die Voranmeldung und die EÜR aus dem Journal ([Wie die Kennzahlen entstehen](umsatzsteuer.md#wie-die-kennzahlen-entstehen)). Ein [Abgleich](#abgleich-im-journal) prüft das Journal gegen gespeicherte Daten wie Rechnungen, gesendete Anmeldungen und Kontoauszüge.
 - **Festschreibung ab Entstehung.** Eine Buchung wird in derselben Datenbanktransaktion angelegt und festgeschrieben, in der der Vorgang passiert. Geschrieben wird das Journal nur an einer Stelle, dem Hauptbuch (`ledger.post` in `apps/web/src/server/modules/buchhaltung/ledger.ts`). Beim Festschreiben prüft ein Trigger, dass Soll gleich Haben ist und die Buchung mindestens eine Zeile hat; eine Buchung, die beim Commit nicht festgeschrieben ist, lehnt die Datenbank ab.
 - **Korrektur nur per Gegenbuchung.** Festgeschriebene Buchungen, Rechnungen, Belege und gesendete Voranmeldungen lassen sich nicht ändern oder löschen. Eine Rechnung wird storniert oder korrigiert, eine Zahlungszuordnung per Gegenzeile und Gegenbuchung aufgehoben, eine Voranmeldung berichtigt.
 - **Ein Kontenrahmen je Buchung.** Jede Buchung speichert den Kontenrahmen, mit dem sie entstanden ist, und das ist immer der aus den Firmendaten (die Datenbank prüft das beim Einfügen). Ein Wechsel des Kontenrahmens in den Einstellungen gilt nur für künftige Buchungen und ist nur möglich, solange es im laufenden Jahr noch keine Buchung gibt; bei GmbH und UG nur vor der ersten Buchung überhaupt.
 
 ## GoBD: Unveränderbarkeit in der Datenbank
 
-Die Sperren stecken nicht nur im Anwendungscode, sondern als Trigger in Postgres (`apps/web/drizzle/0001_festschreibung.sql` und folgende `*_trigger.sql`). Sie greifen also auch bei SQL von Hand, etwa mit `psql`. Gegen Absicht schützen sie nicht: Wer als Eigentümer der Tabellen verbunden ist, wie die App selbst, kann Trigger abschalten. Bei einer selbst gehosteten Installation hat der Betreiber ohnehin vollen Zugriff auf den Server; die Trigger verhindern Versehen und Programmfehler.
+Die Sperren stecken nicht nur im Anwendungscode, sondern als Trigger in Postgres (`apps/web/drizzle/0001_festschreibung.sql` und folgende `*_trigger.sql`). Sie greifen auch bei SQL von Hand, etwa mit `psql`. Mit [getrennten Datenbankrollen](installation-konfiguration.md#getrennte-datenbankrollen) kann die laufende App diese Trigger weder abschalten noch Tabellen und Funktionen ändern oder löschen. Die Eigentümerverbindung bleibt für Migration und Betrieb vorgesehen. Ohne die Trennung hat die App weiterhin Eigentümerrechte; **Einstellungen › Prüfung und Betrieb › Datenbankzugriff** warnt dann. Der Betreiber hat weiterhin vollen Zugriff auf Server und Datenbank; den Nachweis tragen zusätzlich Prüfwerte und Backups.
 
 | Art | Tabellen | Wirkung |
 | --- | --- | --- |
 | Festschreibung | `journal_entries`, `invoices`, `documents`, `vat_returns` | `UPDATE` und `DELETE` werden abgelehnt, sobald `locked_at` gesetzt ist |
 | Abhängige Zeilen | `journal_lines`, `invoice_lines`, `invoice_taxes`, `quote_lines`, `document_amounts` | Einfügen, Ändern und Löschen abgelehnt, wenn die Buchung, Rechnung bzw. der Beleg festgeschrieben ist; auch das Umhängen einer Zeile aus einer festgeschriebenen Buchung oder in sie hinein |
-| Nur anhängen | `audit_log`, `seals`, `vat_return_submissions`, `contact_versions`, `bank_imports`, `bank_transactions`, `allocations`, `archive_files`, `datev_bookings`, `lexoffice_vouchers`, `lexoffice_voucher_files`, `asset_depreciations`, `pauschalen`, `cash_entries` | `UPDATE` und `DELETE` immer abgelehnt |
+| Nur anhängen | `audit_log`, `seals`, `app_versions`, `vat_return_submissions`, `contact_versions`, `bank_imports`, `bank_transactions`, `allocations`, `archive_files`, `datev_bookings`, `lexoffice_vouchers`, `lexoffice_voucher_files`, `asset_depreciations`, `pauschalen`, `cash_entries` | `UPDATE` und `DELETE` immer abgelehnt |
 | Kontakte | `contacts` | Löschen abgelehnt; jede Änderung erhöht die Version und legt eine Kopie in `contact_versions` ab |
 | Angebote | `quotes` | Nach dem Festschreiben nur noch Antwort des Kunden und Verweis auf die Rechnung änderbar, Löschen abgelehnt |
 | Nummernkreis | `invoice_number_counters`, `quote_number_counters` | Zähler darf nicht sinken, Zeilen nicht gelöscht werden |
-| Anlagen | `assets` | Sobald AfA oder Eröffnung gebucht ist, sind Art, Abschreibung, Konto, Datum, Kosten, Nutzungsdauer, degressiver Satz, Erinnerungswert und Übernahmewerte fest; der Wechsel von degressiver zu linearer AfA nur in ein noch nicht gebuchtes Jahr; Löschen nur ohne Buchung und ohne Beleg |
+| Anlagen | `assets` | Sobald AfA oder Eröffnung gebucht ist, sind Art, Abschreibung, Konto, Datum, Kosten, Nutzungsdauer, Beleg, Übernahmewerte, Privatnutzung, degressiver Satz, Erinnerungswert und der Verweis auf die Eröffnungsbuchung (auch noch leer) fest; Abgang, Sonder-AfA und der Wechsel von degressiver zu linearer AfA gehen nur in ein noch nicht gebuchtes Jahr; Löschen nur ohne Buchung und ohne Beleg |
 | Zuordnungen | `allocations` | Vorzeichen muss dem Bankumsatz entsprechen, die Summe darf den Umsatz nicht übersteigen |
 | Hauptbuch | `journal_entries` | Eine Buchung ist beim Commit festgeschrieben, sonst wird die Transaktion abgelehnt; ihr Kontenrahmen ist der aus den Firmendaten (`0065_hauptbuch_sperren.sql`) |
-| Firmendaten | `company` | Kontenrahmen, Versteuerung und das Einschalten von § 19 UStG werden abgelehnt, sobald im laufenden Jahr (deutsche Zeit) gebucht ist; die Rechtsform, sobald es überhaupt eine Buchung gibt (`0096_rechtsform_trigger.sql`), bei GmbH und UG ebenso der Kontenrahmen (`0101_kontenrahmen_kapg.sql`). Diese Sperren vergleichen bei `UPDATE` alten und neuen Wert; damit Löschen und neu Anlegen der Zeile nicht an ihnen vorbeigeht, ist `DELETE` ab der ersten Buchung abgelehnt (`0202_company_loeschen_sperre.sql`). Nicht abgedeckt ist, wer die Zeile vor der ersten Buchung löscht, an Haben vorbei per SQL bucht und sie danach neu anlegt; Haben selbst legt die Firmendaten vor jeder Buchung an |
+| Firmendaten | `company` | Kontenrahmen, Versteuerung und das Einschalten von § 19 UStG werden abgelehnt, sobald im laufenden Jahr (deutsche Zeit) gebucht ist; die Rechtsform ab der ersten Buchung irgendeines Jahres oder einer festgeschriebenen neuen Anzahlungsanforderung im Bilanzverfahren (`0224_anzahlung_rechtsform.sql`), bei GmbH und UG der Kontenrahmen ab der ersten Buchung (`0101_kontenrahmen_kapg.sql`). Diese Sperren vergleichen bei `UPDATE` alten und neuen Wert; damit Löschen und neu Anlegen der Zeile nicht an ihnen vorbeigeht, ist `DELETE` ab der ersten Buchung abgelehnt (`0202_company_loeschen_sperre.sql`). Nicht abgedeckt ist, wer die Zeile vor der ersten Buchung löscht, an Haben vorbei per SQL bucht und sie danach neu anlegt; Haben selbst legt die Firmendaten vor jeder Buchung an |
 | Leeren | jede Tabelle, deren Zeilen ein Trigger gegen Löschen schützt (alle oben, alle versiegelten und alle, die nur anhängen), und jede, deren Löschen das Änderungsprotokoll aufzeichnet (etwa `company`, `vat_frequencies`, `user`); `apps/web/src/server/db/truncate.test.ts` prüft die Liste am Katalog | `TRUNCATE` abgelehnt, auch als `CASCADE` von einer anderen Tabelle aus. Zeilen-Trigger feuern bei `TRUNCATE` nicht; deshalb hat jede dieser Tabellen einen eigenen Trigger vor `TRUNCATE` (`0201_truncate_sperre_trigger.sql`, für `audit_log`, `seals` und `audit_chain` schon `0001` und `0063`; `external_imports` nur, solange sie Zeilen hat, `0198`) |
 
 ### Änderungsprotokoll
 
-Trigger schreiben jede Änderung an den wichtigen Tabellen mit altem und neuem Wert als JSON in `audit_log`: Firmendaten, Zertifikate, Voranmeldungen und Übermittlungen, Kontakte, Rechnungen, Buchungen, Nummernkreis, Belege, Bankkonten, Importe, Zuordnungen, Archivdateien, Lexoffice-Abrufe und -Verbindung. Weggelassen werden Binärdaten und große Nachrichten, die unveränderlich in ihrer eigenen Tabelle stehen, sowie verschlüsselte Inhalte, nämlich die Spalten `pdf`, `protocol_pdf`, `xml`, `logo`, `request_xml`, `response_xml`, `server_response_xml`, `abholung` (VaSt), `ciphertext` und `pin_ciphertext`. Bei Tabellen ohne `id` (Nummernkreise, Angaben zur Einkommensteuer) steht das Jahr als Zeilenkennung im Protokoll.
+Trigger schreiben jede Änderung an den wichtigen Tabellen mit altem und neuem Wert als JSON in `audit_log`: Firmendaten, Zertifikate, Voranmeldungen und Übermittlungen, Kontakte, Rechnungen, Buchungen, Nummernkreis, Belege, Bankkonten und -umsätze, Importe, Zuordnungen, Archivdateien, Lexoffice-Abrufe und -Verbindung, Belege aus Umzügen sowie eingesetzte Programmversionen (`app_versions`). Weggelassen werden Binärdaten und große Nachrichten, die unveränderlich in ihrer eigenen Tabelle stehen, sowie verschlüsselte Inhalte, nämlich die Spalten `pdf`, `protocol_pdf`, `xml`, `logo`, `background` (Briefpapier), `request_xml`, `response_xml`, `server_response_xml`, `abholung` (VaSt), `ciphertext` und `pin_ciphertext`. Bei den nur anhängbaren Tabellen steht statt einer solchen Spalte ab `0356` ihr SHA-256 unter `omitted_sha256` im Eintrag, bei `abholung` ab `0358` dazu ihr JSON-Typ unter `omitted_jsonb_type`. Bei Tabellen ohne `id` (Nummernkreise, Angaben zur Einkommensteuer) steht das Jahr als Zeilenkennung im Protokoll; der Kundenkreis des Zählers je Kunde trägt `Jahr:Kontakt-ID`. Ohne beides (etwa Umrechnungskurse, Steuerzeilen einer Rechnung) bleibt sie leer; der Schlüssel steht in den Werten.
 
-Jede schreibende Aktion läuft in einer Transaktion, die vorher `haben.actor` auf die ID des angemeldeten Nutzers setzt (`withActor` in `apps/web/src/server/db/actor.ts`). Der Trigger übernimmt diesen Wert in die Spalte `actor`. So ist jede Änderung einer Person zugeordnet.
+Beim Start über `migrate.ts` hält Haben fest, welche Haben- und PostgreSQL-Version (`server_version`) mit welchem Startzeitpunkt im Einsatz ist, sobald sich die Haben- oder die PostgreSQL-Version gegenüber dem letzten Eintrag geändert hat — auch beim Zurückrollen auf einen älteren Stand; ein erneuter Start mit denselben Versionen schreibt nichts. Auf Bestandsinstanzen trägt der erste Eintrag nach der Einführung ausdrücklich den Hinweis, dass für die Zeit davor keine Aufzeichnung vorliegt. So bleibt auch im Nachhinein nachvollziehbar, welche Programmlogik zu einem Buchungszeitpunkt aktiv war (GoBD, BMF-Schreiben vom 28.11.2019, Rz. 150 und Rz. 154); einsehbar ist der Verlauf unter **Einstellungen › Prüfung und Betrieb › Version** und im Jahresarchiv (`protokoll/versionen.csv`).
+
+Jede schreibende Aktion läuft in einer Transaktion, die vorher `haben.actor` auf die ID des angemeldeten Nutzers setzt (`withActor` in `apps/web/src/server/db/actor.ts`). Der Trigger übernimmt diesen Wert in die Spalte `actor`.
 
 ### Manipulationserkennung: Hash-Kette und Siegel
 
 Die Trigger oben verhindern Versehen, aber wer die Datenbank direkt ändern kann (Betreiber, Wiederherstellung eines Backups), kommt an ihnen vorbei. Damit solche Änderungen auffallen, verkettet Haben das Änderungsprotokoll und versiegelt festgeschriebene Datensätze (`apps/web/drizzle/0063_hash_kette_trigger.sql`).
 
 - **Hash-Kette:** Jeder Eintrag in `audit_log` bekommt eine lückenlose Nummer `seq`, den Hash seines Vorgängers `prev_hash` und seinen eigenen `row_hash` = SHA-256(`prev_hash` ‖ Inhalt). Der Inhalt sind Nummer, Zeitpunkt (UTC), Nutzer, Tabelle, Zeile, Aktion, alter und neuer Wert, so wie sie gespeichert sind. Der Trigger nimmt eine Sperre bis zum Ende der Transaktion; parallele Transaktionen verketten also nacheinander, und die Kette verzweigt nie. Unter `REPEATABLE READ` oder `SERIALIZABLE` lehnt er ab, weil dort der Vorgänger aus einer anderen Transaktion unsichtbar sein könnte (Haben selbst arbeitet immer mit `READ COMMITTED`). Den Kopf der Kette (letzte Nummer und Hash) hält die einzeilige Tabelle `audit_chain`; ein Trigger schreibt ihn beim Commit fort, sonst darf sie niemand ändern. Er zeigt, ob am Ende der Kette Einträge fehlen.
-- **Siegel:** Wird eine Buchung, Rechnung, ein Beleg oder eine Voranmeldung festgeschrieben, legt ein Trigger in `seals` einen SHA-256 über den Datensatz und seine abhängigen Zeilen ab: Buchungszeilen, Rechnungspositionen und Steuerbeträge je Satz, bei Rechnungen ab Haben-Migration `0125` auch die [zusätzlichen Anhänge](rechnungen.md#zusätzliche-anhänge) (Dateiname, Größe, SHA-256 der Datei), Beträge des Belegs, bei Voranmeldungen ab `0138` der [Abgabevermerk](umsatzsteuer.md#abgabe-außerhalb-von-haben-vermerken) (Tag, Transferticket, Kz 83, SHA-256 des Protokolls). Das PDF einer Rechnung zählt mit, nicht nur seine Prüfsumme. Diese Zeilen stehen sonst nicht im Audit-Log. Das Siegel merkt sich, über welche Spalten es gebildet ist; Spalten, die eine spätere Version von Haben ergänzt, ändern es nicht. Kassenbuch, Zuordnungen, Pauschalen und AfA sind ohnehin nur anhängbar; jede ihrer Zeilen bekommt ihr Siegel schon beim Anlegen. Betrag, Datum und Konto stecken zusätzlich in der versiegelten Buchung, das Siegel der Zeile schützt auch, was nur dort steht: laufende Nummer, Art und Text im Kassenbuch samt Rechnung und Steueranteil einer Bareinnahme, Rechnung oder Beleg einer Zuordnung, Angaben einer Pauschale (Kilometer, Tage), Abgang und Privatnutzung der AfA. Das Siegel steht selbst als Eintrag in der Kette.
-- **Bestand:** Beim Update verkettet die Migration die vorhandenen Einträge in der Reihenfolge ihrer ID und versiegelt alles schon Festgeschriebene (`genesis = true`). Ein Eintrag der Migration im Protokoll weist darauf hin. Für die Zeit davor bezeugt die Kette nichts.
+- **Siegel:** Wird eine Buchung, Rechnung, ein Beleg oder eine Voranmeldung festgeschrieben, legt ein Trigger in `seals` einen SHA-256 über den Datensatz und seine abhängigen Zeilen ab: Buchungszeilen, Rechnungspositionen und Steuerbeträge je Satz, bei Rechnungen ab Haben-Migration `0125` auch die [zusätzlichen Anhänge](rechnungen.md#zusätzliche-anhänge) (Dateiname, Größe, SHA-256 der Datei), Beträge des Belegs und ab `0129` seine Positionen ([Aufteilung](belege.md#auf-mehrere-kategorien-aufteilen), Privatanteil), bei Voranmeldungen ab `0138` der [Abgabevermerk](umsatzsteuer.md#abgabe-außerhalb-von-haben-vermerken) (Tag, Transferticket, Kz 83, SHA-256 des Protokolls). Das PDF einer Rechnung zählt mit, nicht nur seine Prüfsumme. Die Buchungszeilen stehen nur im Siegel, die übrigen Zeilen mit jeder Änderung auch im Audit-Log, Rechnungspositionen, Steuerbeträge und Beträge des Belegs ab `0340`. Das Siegel merkt sich, über welche Spalten es gebildet ist; Spalten, die eine spätere Version von Haben ergänzt, ändern es nicht. An einem schon festgeschriebenen Datensatz bleiben sie leer oder bei ihrem Standardwert, und Anhänge, Aufteilung oder Abgabevermerk, die sein Siegel noch nicht kennt, kommen nicht mehr dazu; steht dort doch etwas, meldet es die Prüfung. Kassenbuch, Zuordnungen, Pauschalen und AfA sind ohnehin nur anhängbar; jede ihrer Zeilen bekommt ihr Siegel schon beim Anlegen. Betrag, Datum und Konto stecken zusätzlich in der versiegelten Buchung, das Siegel der Zeile schützt auch, was nur dort steht: laufende Nummer, Art und Text im Kassenbuch samt Rechnung und Steueranteil einer Bareinnahme, Rechnung oder Beleg einer Zuordnung, Angaben einer Pauschale (Kilometer, Tage), Abgang und Privatnutzung der AfA. Das Siegel steht selbst als Eintrag in der Kette.
+- **Angebote und Anlagen (ab `0353`):** Ein Angebot bekommt sein Siegel beim Festschreiben, samt Positionen, Anhängen und PDF, ohne Antwort des Kunden und Verweis auf die Rechnung. Eine Anlage bekommt ihr Siegel bei der ersten Buchung (AfA oder Eröffnung) über die Grundlagen, die dann fest sind (Tabelle oben). Bezeichnung, Notiz, Abgang, Sonder-AfA und der Wechsel zur linearen AfA gehören nicht dazu. Die letzten drei nimmt das Siegel der AfA eines Jahres auf, soweit sie bis zu diesem Jahr reichen; Siegel von AfA, die vor `0353` gebucht wurde, haben diesen Teil nicht.
+- **Nur anhängbare Tabellen ohne Siegel:** Bankumsätze, Mahnungen, Übermittlungen an ELSTER, Verrechnungen, Kontaktversionen, Umzugsdaten und die übrigen Tabellen, die sich nur ergänzen lassen, schreibt ihr Trigger beim Einfügen ins Audit-Log. Die Prüfung vergleicht jede Zeile mit dem Eintrag, mit dem sie dorthin kam (`0339_abgleich_audit_log.sql`); ein später angehängter Eintrag ändert daran nichts. PDF und XML, etwa einer Mahnung, einer Übermittlung an ELSTER oder einer SEPA-Datei, vergleicht sie ab `0356` über ihren SHA-256 im Eintrag (bei einem PDF den der Datei), JSON wie `abholung` ab `0358` auch über seinen Typ, wenn der Eintrag ihn nennt. Maßgeblich ist je Zeile ein Eintrag, den niemand anhängen kann: bei Zeilen von vor dem Update der Nachtrag des Updates, sonst der erste Eintrag der Zeile nach dem Stichtag (`audit_hash_since`), also der des Triggers. Er nennt jede dieser Spalten. An älteren Einträgen bleiben Spalten ungeprüft, die eine spätere Version von Haben ergänzt hat.
+- **Bestand:** Beim Update verkettet die Migration die vorhandenen Einträge in der Reihenfolge ihrer ID und versiegelt alles schon Festgeschriebene (`genesis = true`). Ein Eintrag der Migration im Protokoll weist darauf hin. Für die Zeit davor bezeugt die Kette nichts. Ebenso tragen die Updates auf `0339` Zeilen nur anhängbarer Tabellen, die noch nicht im Audit-Log stehen, vor allem Bankumsätze, und auf `0356` die SHA-256 von PDF und XML vorhandener Zeilen, die schon im Audit-Log stehen, nachträglich ein, jeweils mit einem Hinweis in der Kette; sie bezeugen den Stand ab dem Update. Das Update auf `0353` versiegelt festgeschriebene Angebote und gebuchte Anlagen ebenso nachträglich.
+- **Dateien:** Belege, Anhänge, Bescheide und andere Dateien liegen nicht in der Datenbank, sondern unter ihrem SHA-256 im Dateisystem (`DOCUMENTS_DIR`, siehe [Architektur](architektur.md#dateiablage)); der Datensatz trägt den Hash, bei einem gebuchten Beleg im Siegel. Einmal am Tag liest Haben jede Datei, auf die ein Datensatz verweist, und vergleicht sie mit ihrem Hash. Nach den GoBD genügt die Ablage im Dateisystem der Unveränderbarkeit nur mit zusätzlichen Maßnahmen ([BMF-Schreiben vom 28.11.2019](https://www.lfst.bayern.de/fileadmin/RESSOURCEN/INFORMATIONEN/Steuerinfos/Weitere_Themen/Aussenpruefung/2019-11-28-GoBD-1.pdf), Rz. 110); die Prüfung macht eine gelöschte oder veränderte Datei sichtbar, zurück holt sie nur ein [Backup](installation-backup.md).
 
-**Prüfen** unter **Einstellungen › Export › Änderungsprotokoll prüfen**: „Kette prüfen“ rechnet jeden Hash und jedes Siegel nach und meldet geänderte, gelöschte oder fehlende Einträge, einen Kopf, der nicht zum Ende passt, festgeschriebene Datensätze ohne oder mit abweichendem Siegel, aufgehobene Festschreibungen und Siegel, die nicht zu ihrem Eintrag in der Kette passen.
+**Prüfen** unter **Einstellungen › Prüfung und Betrieb › Änderungsprotokoll prüfen**: „Kette prüfen“ rechnet jeden Hash und jedes Siegel nach und meldet:
+
+- geänderte, gelöschte oder fehlende Einträge und einen Kopf, der nicht zum Ende passt,
+- gelöschte festgeschriebene Datensätze, festgeschriebene ohne oder mit abweichendem Siegel, aufgehobene Festschreibungen sowie Werte und Zeilen, die ein älteres Siegel nicht abdeckt, und einen Standardwert einer solchen Spalte, der sich nicht auswerten lässt; die Werte dieser Spalte vergleicht die Prüfung erst, wenn der Standardwert zurückgesetzt ist,
+- Siegel, die nicht zu ihrem Eintrag in der Kette passen oder trotz Eintrag fehlen,
+- Zeilen nur anhängbarer Tabellen, die trotz Eintrag im Audit-Log fehlen, von ihm abweichen, auch in PDF oder XML, dort gar nicht oder ohne Hash von PDF und XML stehen, und eine solche Tabelle, die sich nicht abgleichen lässt,
+- einen fehlenden oder nicht belegten Stichtag der Hashes (`audit_hash_since`): Belegt ist er nur durch genau einen Eintrag im Audit-Log zu `audit_hash_since`, einen INSERT-Eintrag, der nach dem Stichtag liegt und ihn nennt; sonst zählt auch der Nachtrag des Updates nicht,
+- abgeschaltete, fehlende oder veränderte Trigger und Funktionen von Haben (Sperren, Änderungsprotokoll, Siegel), veränderte Standardwerte in den versiegelten Tabellen, im Änderungsprotokoll und bei den Siegeln, zusätzliche Trigger auf dem Änderungsprotokoll, Zeilensicherheit, Regeln sowie fremde Objekte, die Aufrufe von Haben übernehmen können,
+- eine abgebrochene Prüfung von Kette und Siegeln, etwa an einer fehlenden Prüffunktion; die übrigen Prüfungen laufen weiter, über Kette und Siegel sagt der Bericht dann nichts aus.
+
+Dazu zeigt „Kette prüfen“ den letzten Lauf der Dateiprüfung mit Zeitpunkt und je fehlender, veränderter oder nicht lesbarer Datei den Datensatz und den Dateinamen; „Dateien prüfen“ liest alle Dateien sofort, was bei vielen Belegen dauern kann.
+
+Für die Trigger, Funktionen und Standardwerte vergleicht Haben den PostgreSQL-Katalog lesend mit einem ausgelieferten Sollbestand aus frisch angewendeten Migrationen; geprüft werden die vollständigen Triggerdefinitionen, die Funktionsrümpfe samt Sprache, lokalen Einstellungen und Ausführungskontext und die Standardwerte der Spalten aller Tabellen, die in ein Siegel eingehen, sowie von `audit_log`, `audit_chain` und `seals`. Ein dort geänderter, entfernter oder neu gesetzter Standardwert ist ein Befund. In den versiegelten Tabellen misst die Prüfung an ihm, was ein älteres Siegel nicht abdeckt; die Zeitpunkte von Einträgen und Siegeln setzt Haben selbst, dort datiert ein geänderter Standardwert also nichts zurück. Zusätzliche Betreibertrigger erscheinen nur als Hinweis, außer auf `audit_log` und `audit_chain`: Dort ist jeder ein Befund. Auf `audit_log` kann ein Trigger einen Eintrag verwerfen oder vor dem Hashen ändern, ohne dass die Kette bricht; `audit_chain` hält den Kopf der Kette ([PostgreSQL](https://www.postgresql.org/docs/18/trigger-definition.html)). Zeilensicherheit und Policies auf Tabellen in `public` sind Befunde: Sie können Datensätze samt Siegel verbergen ([PostgreSQL](https://www.postgresql.org/docs/18/ddl-rowsecurity.html)). Ebenso jede Regel (`CREATE RULE`) in `public` außer der Abfrage einer Sicht: Sie schreibt eine Anweisung um, bevor ein Trigger feuert, und kann so etwa jeden Eintrag ins Änderungsprotokoll verwerfen, ohne dass die Kette bricht ([PostgreSQL](https://www.postgresql.org/docs/18/rules-update.html)). Außerdem meldet die Prüfung, was jemand selbst angelegt hat (OID ab 16384, auch als Mitglied einer Erweiterung) und Aufrufe von Haben übernehmen kann: Funktionen und Operatoren mit dem Namen eines eingebauten Objekts oder einer Funktion von Haben, alle in `pg_catalog`, jeden Cast, Relationen in `pg_catalog` oder mit dem Namen einer Tabelle von Haben im temporären Schema der Sitzung, weitere Schemas im Suchpfad der prüfenden Verbindung oder `pg_catalog` nicht vorn darin. PostgreSQL zieht eine Funktion mit genau passenden Argumenttypen einer eingebauten mit anderen Argumenttypen vor, egal an welcher Stelle des Suchpfads sie steht ([Function Type Resolution](https://www.postgresql.org/docs/18/typeconv-func.html)). Andere eigene Funktionen und Operatoren sind nur Hinweise; aus Erweiterungen lässt sie nur die Objekte aus, die eine frische Installation hat. Eingebaute Funktionen, die ein Superuser an Ort und Stelle durch eigenen Code ersetzt, erkennt sie unter PostgreSQL 19 am Sollbestand; auf anderen Hauptversionen steht dafür ein Hinweis. Beim Serverstart schreibt Haben Befunde und Hinweise einmal ins Log. Haben repariert die Objekte nicht automatisch.
+
+Zusätzlich meldet die Prüfung `session_replication_role = replica` als dauerhafte Vorgabe für die Datenbank oder Rollen sowie als Vorgabe der prüfenden Verbindung aus der geladenen Serverkonfiguration (etwa `ALTER SYSTEM`). Damit würden normale Trigger in neuen Verbindungen nicht ausgeführt, obwohl sie im Katalog aktiv erscheinen. `origin` und `local` lassen sie normal feuern. Ein nur in der Sitzung gesetzter Replikationsmodus wird nicht als dauerhafte Vorgabe gemeldet.
+
+Die Prüfung erkennt diese anhaltenden Abweichungen. Abschalten, Daten ändern und unverändert Wiedereinschalten hinterlässt keinen Katalogbefund; dafür bleiben die Siegel und der außerhalb des Servers aufbewahrte Prüfwert nötig. Bereits gelöschte geschützte Zeilen weist der Katalogvergleich nicht nach. Eine `replica`-Vorgabe aus `ALTER SYSTEM` kann unentdeckt bleiben, wenn die prüfende Verbindung eine dauerhafte Rollenvorgabe `origin` hat; andere Anmeldungen können weiterhin mit `replica` arbeiten ([PostgreSQL: Rollenvorgaben](https://www.postgresql.org/docs/18/sql-alterrole.html)). Vorgaben für den `search_path` bewertet die Prüfung nur in der prüfenden Verbindung.
+
+Bei einem solchen Befund stoppe als Betreiber zunächst schreibende Zugriffe: Aktiviere abgeschaltete Trigger wieder, korrigiere eine gemeldete Replikationsvorgabe oder einen gemeldeten Suchpfad, setze einen gemeldeten Standardwert auf den aus den Migrationen zurück, entferne gemeldete Zeilensicherheit, Policies, Regeln, zusätzliche Trigger auf dem Änderungsprotokoll und fremde Objekte und stelle fehlende oder veränderte Trigger und Funktionen mit der Eigentümerverbindung gezielt aus einem geprüften Backup oder den Migrationsdefinitionen der passenden Haben-Version wieder her. Veränderte eingebaute Funktionen von PostgreSQL stehen nicht im Dump des Backups; das Original bringt erst die [Wiederherstellung](installation-backup.md#wiederherstellen) eines frischen Backups zurück, weil sie die Datenbank neu anlegt. Verbinde dich nach einer Korrektur der Vorgabe neu, prüfe erneut Kette und Siegel und vergleiche einen außerhalb des Servers aufbewahrten Prüfwert, um zwischenzeitliche Änderungen zu erkennen.
+
+Unter den Befunden zeigt „Kette prüfen“ die Prüfsumme der Sperren: SHA-256 über den eigenen Bestand an Triggern, Funktionen, Standardwerten der versiegelten Tabellen, des Änderungsprotokolls und der Siegel und Objekten der Erweiterungen, ohne die eingebauten Funktionen von PostgreSQL, damit sie auf jeder Unterversion von PostgreSQL 19 gleich ist. Jedes Release hängt den Sollbestand als `haben-sollbestand-<version>.json` an und nennt seine Prüfsumme in den Versionshinweisen auf GitHub. Stimmt die angezeigte mit der dort überein, gleicht der Bestand dem ausgelieferten; auch ein zusätzlicher Betreibertrigger ändert sie. Die Prüfsumme geht über den Inhalt ohne Reihenfolge und Formatierung, nicht über die Datei: `bun scripts/sollbestand/pruefsumme.ts <datei>` rechnet sie nach.
+
+Unter **Kontenkollisionen** nennt die Prüfung außerdem eigene Konten, deren Nummer Haben inzwischen selbst verwendet (außer einer, die wie das Konto der Elternkategorie zählt, siehe [Eigene Konten](#eigene-konten)), mit Kontenrahmen, Nummer und eigenem Namen. Auch archivierte Konten und frühere Kontenrahmen werden geprüft: Ihre Zuordnung wirkt für bestehende Buchungen weiter. Eine Kollision ist kein Hinweis auf eine beschädigte Kette; sie kann aber Auswertungen verfälschen. Kläre die Zuordnung mit deiner Steuerberatung. Archivieren allein löst die Kollision nicht. Die Prüfung ändert weder Konten noch Buchungen.
 
 **Was die Kette nicht kann:** Sie verhindert keine Änderung, sie macht sie sichtbar. Wer vollen Zugriff hat, kann nach einer Änderung auch die ganze Kette und alle Siegel neu berechnen; dann ist sie in sich wieder stimmig. Das fällt nur mit einem Prüfwert auf, der außerhalb des Servers liegt und zu dem der Eintrag dieser Nummer nicht mehr passt. Deshalb:
 
 - schickt Haben den Prüfwert (`Nr. <seq> · <Hash>`) einmal pro Woche per E-Mail an die Adresse für Erinnerungen, wenn sich etwas geändert hat (abschaltbar unter Einstellungen › E-Mail),
 - steht er im Jahresarchiv in `protokoll/pruefwert.txt`.
 
-Ein aufbewahrter Prüfwert lässt sich unter „Änderungsprotokoll prüfen“ einfügen und vergleichen. Haben vergleicht dann den Hash des Eintrags dieser Nummer und rechnet die Kette bis dorthin nach. Stimmt beides, sind die Einträge bis zu dieser Nummer unverändert. Ob die festgeschriebenen Daten noch zu ihren Siegeln passen, zeigt „Kette prüfen“. Fehlt der Eintrag, wurde entweder ein älteres Backup eingespielt oder es wurden Einträge gelöscht. Eine stärkere Absicherung sind schreibgeschützte Backups (z. B. Object Lock) oder später ein qualifizierter Zeitstempel (RFC 3161) auf den Prüfwert.
+Ein aufbewahrter Prüfwert lässt sich unter „Änderungsprotokoll prüfen“ einfügen und vergleichen. Haben vergleicht dann den Hash des Eintrags dieser Nummer und rechnet die Kette bis dorthin nach. Stimmt beides, sind die Einträge bis zu dieser Nummer unverändert. Bei abweichendem Sollbestand oder abgebrochenem Nachrechnen bestätigt der Vergleich das nicht. Ob die festgeschriebenen Daten noch zu ihren Siegeln passen, zeigt „Kette prüfen“. Fehlt der Eintrag, wurde entweder ein älteres Backup eingespielt oder es wurden Einträge gelöscht. Eine stärkere Absicherung sind schreibgeschützte Backups (z. B. Object Lock) oder später ein qualifizierter Zeitstempel (RFC 3161) auf den Prüfwert.
 
-Die wöchentliche Mail prüft vorher Kette und Siegel und vergleicht den Prüfwert der letzten Mail mit dem Eintrag dieser Nummer. Befunde stehen in der Mail, auch wenn ohne neuen Eintrag manipuliert wurde.
+Die wöchentliche Mail prüft vorher Kette, Siegel und Sperren und vergleicht den Prüfwert der letzten Mail mit dem Eintrag dieser Nummer. Befunde stehen in der Mail, die des Katalogvergleichs mit Tabelle und Namen, auch wenn ohne neuen Eintrag manipuliert wurde; ebenso fehlende oder veränderte Dateien aus der letzten Dateiprüfung. Scheitert die Prüfung ganz, geht die Mail trotzdem hinaus, mit dem Prüfwert und „Die Prüfung ist fehlgeschlagen: …“. Ältere Mails verlinken bei Befunden noch `?bereich=export`; im Export führt ein Link zu **Prüfung und Betrieb**.
 
-**Nicht abgedeckt** sind direkte Änderungen an Tabellen ohne Siegel: Mahnungen, Übermittlungen an ELSTER, Anlagen (die Stammdaten; ihre AfA ist versiegelt), Kontaktversionen und Angebote. Ihr Anlegen steht in der Kette, eine spätere stille Änderung der Zeile selbst findet die Prüfung aber nicht. Bankumsätze (`bank_transactions`) stehen gar nicht im Audit-Log; ihre Auszugsdatei ist über `bank_imports` mit SHA-256 erfasst.
+**Nicht abgedeckt** sind direkte Änderungen an Tabellen, die sich ändern lassen und kein Siegel haben, etwa Kontakte und Einstellungen, und an Spalten, die nach dem Festschreiben änderbar bleiben, etwa die Bezeichnung einer Anlage, ihr Abgang in einem noch nicht gebuchten Jahr oder die Antwort auf ein Angebot: Jede Änderung über Haben steht im Audit-Log, eine stille Änderung findet die Prüfung aber nicht. Ebenso Sonder-AfA, Abgang und Wechsel zur linearen AfA in Jahren, deren AfA vor `0353` gebucht wurde, bis zur nächsten AfA: Deren Siegel übernimmt die früheren Jahre so, wie sie dann stehen. Auch der JSON-Typ von `abholung` an VaSt-Abrufen von vor `0358`: Ein Objekt und ein JSON-String mit genau seinem Text haben denselben SHA-256, ebenso ein fehlender Wert (SQL `NULL`) und JSON `null`.
 
-## Abgleich von Journal, Umsatzsteuer und EÜR
+## Abgleich im Journal
 
-Rechnungen, Belege, Zuordnungen, Pauschalen und das Anlagenverzeichnis (die Nebenbücher) ergeben Voranmeldung und EÜR; das Journal bucht dieselben Vorgänge getrennt davon. Beides muss übereinstimmen. Das **Stichjahr** ist das Jahr, ab dem Haben Voranmeldung und EÜR aus dem Journal rechnet; davor rechnet es aus den Nebenbüchern. Wie es festgelegt ist und wann es sich vorziehen lässt, steht unter [Wie die Kennzahlen entstehen](umsatzsteuer.md#wie-die-kennzahlen-entstehen). Ab dem Stichjahr kommen die Kennzahlen der Voranmeldung und die EÜR aus dem Journal ([Wie die Kennzahlen entstehen](umsatzsteuer.md#wie-die-kennzahlen-entstehen), [EÜR](auswertungen.md#eür-nach-zufluss-und-abfluss)); der Abgleich vergleicht dann das Journal mit der Rechnung aus Rechnungen, Belegen und Zahlungen als Gegenprobe. Zahlungen auf aus Lexoffice übernommene Rechnungen und Belege verteilt die EÜR aus dem Journal auf die Zeilen, die Haben für sie gebucht hätte; sie werden wie alle anderen verglichen. Weicht es ab, ist eine der beiden Rechnungen falsch, oder jemand hat Daten an Haben vorbei geändert. Wo der Abgleich im Code steht: [Architektur](architektur.md#module-im-server).
+<a id="abgleich-von-journal-umsatzsteuer-und-eür"></a>
 
-| Bereich | Verglichen wird | Journal |
-| --- | --- | --- |
-| Voranmeldung, je Monat | Umsatzsteuer 19 % (Kz 81) und 7 % (Kz 86) | Saldo der Konten Umsatzsteuer 19 % und 7 %, ohne die Privatnutzung von Fahrzeugen |
-| | Umsatzsteuer nach § 13b (Kz 47, 85) | Saldo des Kontos „Umsatzsteuer nach § 13b“ |
-| | Vorsteuer (Kz 66) | Saldo der Vorsteuerkonten 19 % und 7 % |
-| | Vorsteuer nach § 13b (Kz 67) | Saldo des Kontos „Abziehbare Vorsteuer nach § 13b“ |
-| | Erwerbsteuer (Kz 89, 93) | Saldo der Konten „Umsatzsteuer aus innergemeinschaftlichem Erwerb“ |
-| | Vorsteuer aus innergemeinschaftlichem Erwerb (Kz 61) | Saldo der Konten „Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb“ |
-| | Bemessungsgrundlagen: Kz 81, 86, 21, 41, 43, 45, 48, 46, 84, 89 und 93; bei Ist-Versteuerung ohne Kz 43 und 48, Kz 81 und 86 nur, wenn jede Zahlung im Zeitraum ihre Bemessungsgrundlage trägt | Erlös- und Aufwandszeilen nach ihrem Steuerschlüssel ([Steuerschlüssel und Kennzahlen](#steuerschlüssel-und-kennzahlen)); bei Ist zählt ein Verkauf auf Ziel erst mit der Zahlung (`packages/core/src/journal-kennzahlen.ts`) |
-| EÜR, je Jahr | Pauschalen | Aufwandskonten der Pauschalen |
-| | Umsatzsteuer an das Finanzamt abzüglich Erstattungen | Konto Umsatzsteuer-Vorauszahlungen, Sondervorauszahlung und Umsatzsteuer früherer Jahre aus Zuordnungen |
-| | Zinsen und Zuschläge zu betrieblichen Steuern | abziehbare Zinsen §§ 233a bis 237 AO, abziehbare andere Nebenleistungen, abziehbare Verspätungszuschläge |
-| | Gewerbesteuer und Nebenleistungen darauf (nachrichtlich) | Gewerbesteuer, Gewerbesteuer Vorjahre und die nicht abziehbaren Zinsen und Zuschläge |
-| | AfA, GWG, Sammelposten, Restbuchwert | AfA-Konten und Restbuchwert, sobald die AfA des Jahres gebucht ist |
-| | Private Kfz-Nutzung und die Umsatzsteuer darauf | Erlöskonten der Privatnutzung und Umsatzsteuer 19 % aus den Buchungen der Anlagen, ebenfalls erst nach der AfA |
-| | Nur im Einzelunternehmen (GmbH und UG bilanzieren): Einnahmen (steuerpflichtig, steuerfrei, Kleinunternehmer), vereinnahmte Umsatzsteuer, Vorsteuer, Personal, Ausgaben je Kategorie, nicht abziehbarer Teil der Bewirtung („EÜR: …“) | Buchungen ohne Forderungen und Verbindlichkeiten (Bank, Kasse, privat bezahlt) nach ihren Konten; eine Rechnung bzw. ein Beleg auf Ziel erst mit der Zahlung: Jede Zahlung, Bareinnahme und Kursdifferenz wird anteilig auf die Zeilen der Buchung verteilt, die sie ausgleicht, gerundet wie der beim Zuordnen gespeicherte Anteil: bei einer Rechnung gegen alles bis dahin Erfasste, in der Reihenfolge, in der die Zahlungen gebucht wurden, eine Aufhebung genau umgekehrt; so ergeben alle Raten zusammen genau ihre Steuer. Eine Teilzahlung auf einen Beleg mit Privatanteil oder ohne Vorsteuerabzug rechnet mit den Beträgen des Belegs je Steuersatz bzw. je Zeile der Aufteilung, weil die Buchung den privaten Teil bzw. Netto und Steuer zusammenfasst. Eine Rechnung aus dem Vorjahr wird im Kontenrahmen ihrer Buchung verteilt, eine Gegenbuchung im Kontenrahmen der aufgehobenen Buchung, auch nach einem Wechsel. Skonto und Forderungsausfall wirken nicht. Die Zuordnung Konto → EÜR-Zeile steht in `packages/core/src/journal-euer.ts` |
-| | Nur im Einzelunternehmen: Gewinn („EÜR: Gewinn nach der DATEV-Formel“), sobald AfA und Privatnutzung gebucht sind | Gegenprobe nach der DATEV-Formel: negativer Saldo der Erfolgs- und Steuerkonten, Forderungen und Verbindlichkeiten im Jahr, dazu die nicht abziehbaren Beträge. Erlöse und Aufwand stehen dort nach Rechnungs- bzw. Belegdatum, die Veränderung von Forderungen und Verbindlichkeiten macht daraus den Gewinn nach Zahlung. Korrigiert wird der noch offene Anteil von Zeilen außerhalb dieser Konten (Privatanteil, Anlage) am Jahres- und Vorjahresende, bei einem im Voraus bezahlten Beleg der schon bezahlte Anteil. Bei aus Lexoffice übernommenen Rechnungen und Belegen steht der Saldenvortrag für Erlös bzw. Aufwand, das GWG-Konto zählt bei der Kategorie „Hardware“ (`euer-formel.ts`) |
+Voranmeldung und EÜR rechnen aus dem Journal. Statt sie ein zweites Mal aus Rechnungen, Belegen und Zahlungen zu rechnen, prüft der Abgleich gespeicherte Daten gegen das Journal und das Journal in sich. Eine Abweichung heißt: Eine Buchung passt nicht zu ihrem Beleg, zur gesendeten Anmeldung oder zum Kontoauszug, oder jemand hat Daten an Haben vorbei geändert. Wo der Abgleich im Code steht: [Architektur](architektur.md#module-im-server).
+
+| Prüfung | Verglichen wird |
+| --- | --- |
+| Umsatzsteuer-Verprobung, je Monat | Je Buchung die Steuer auf den Steuerkonten gegen Bemessungsgrundlage mal Satz aus Konto und [Steuerschlüssel](#steuerschlüssel-und-kennzahlen): Umsatzsteuer 19 % und 7 % (bei Ist erst mit der Zahlung), Erwerbsteuer 19 % und 7 %, Vorsteuer 19 %, 16 %, 7 % und 5 % (`VSt19`, `VSt16`, `VSt7`, `VSt5` an der Aufwandszeile). Weil je Beleg gerundet wird und eine Teilzahlung den Rundungsrest aller Sätze dem größten zuschlägt, ist ein Cent je Satz der Buchung erlaubt. Bei anteiligem Vorsteuerabzug ([§ 15 Abs. 4 UStG](https://www.gesetze-im-internet.de/ustg_1980/__15.html)) darf die Vorsteuer nur nicht höher sein als Bemessungsgrundlage mal Satz; als anteilig gilt eine Buchung, wenn die nicht abziehbaren Anteile (`keineVSt`) die Lücke zur vollen Vorsteuer genau füllen. Eine Position zu 0 % trägt denselben Schlüssel, füllt die Lücke aber nicht: Zu wenig Vorsteuer daneben fällt auf. Weicht die Vorsteuer eines Belegs ab, rundet meist der Lieferant je Position: Das ist ein Hinweis zum Prüfen (abziehbar ist nur die geschuldete Steuer, UStAE 15.2 Abs. 1), keine Abweichung, denn dass die Buchung dem Beleg folgt, prüft „Vorgang gegen Buchung“. |
+| Gesendete Voranmeldungen | Je Zeitraum die zuletzt gesendete Anmeldung (auch eine Berichtigung) gegen die Rechnung aus dem Journal, je Kennzahl außer Kz 50: Sie steckt schon in Kz 81 und 86, und bis Version 0.12 meldete Haben sie nicht ([Kz 50](umsatzsteuer.md#umsatzsteuer-kz-81-und-86)). Bei von Hand überschriebenen Werten die beim Speichern berechneten. So fällt auf, wenn eine Buchung oder eine neue Version von Haben einen angemeldeten Zeitraum still verändert. Bei einer bis Version 0.14.0 berechneten Anmeldung gilt Kz 48 auch ohne die Umsätze als Kleinunternehmer als gleich, so meldete Haben sie bis Version 0.12; bei später berechneten fällt jede Änderung an Kz 48 auf. |
+| Übermittelte und vermerkte Jahreserklärungen | Je Umsatzsteuererklärung und Anlage EÜR, die über Haben übermittelt wurde, jede übermittelte Zahl gegen die Rechnung aus dem Journal (ohne Vorauszahlungen und Abschlusszahlung der Umsatzsteuer, sie kommen aus den Voranmeldungen; die Minderung bei Forderungsausfall, Kz 650, nur, wenn die Erklärung sie enthält, früher übermittelte haben sie nicht); bei einer [vermerkten](jahreserklaerung.md#abgabe-außerhalb-von-haben-vermerken) der beim Vermerk gerechnete Gewinn bzw. die Steuer und, bei neuen Vermerken, jede beim Vermerk gerechnete Zahl. Bei einem älteren Vermerk ist die Steuer damals die Abschlusszahlung plus die Vorauszahlungen, die beim Vermerk gesendet waren: Eine danach gesendete Voranmeldung ist keine Abweichung, eine danach geänderte Sondervorauszahlung schon, weil Haben deren früheren Stand nicht festhält. So fällt auch eine Änderung an EÜR-Zeilen auf, die keine Voranmeldung berühren. |
+| Gesendete ZM | Je Quartal mit gesendeter [Zusammenfassender Meldung](umsatzsteuer.md#zusammenfassende-meldung) der Stand beim BZSt nach allen Meldungen gegen Kz 21 (sonstige Leistungen) und Kz 41 (Lieferungen) des Quartals aus dem Journal, in vollen Euro; bis zu einem Euro je Zeile und Voranmeldung ist Rundung. Die ZM rechnet aus den Rechnungen; eine Lieferung, die dort nicht oder falsch steht, ist steuerpflichtig ([§ 4 Nr. 1 Buchst. b UStG](https://www.gesetze-im-internet.de/ustg_1980/__4.html), Anleitung zur Voranmeldung, Zeile 19). |
+| Rechnung gegen Buchung | Je festgeschriebener Rechnung Netto und Umsatzsteuer laut Rechnung gegen die Erlös- und Steuerzeilen ihrer Buchung |
+| Vorgang gegen Buchung | Je gebuchtem Beleg die Buchung Konto für Konto gegen die Zeilen, die Haben aus Beträgen, Aufteilung und Angaben des Belegs bucht (Aufwand, Vorsteuer, § 13b, Erwerb, Einfuhrumsatzsteuer, Privatanteil, Gegenkonto); je Zuordnung im Bankabgleich ihr Betrag gegen das Bank- bzw. Verrechnungskonto; je Zeile im Kassenbuch der Betrag gegen das Kassenkonto; je Pauschale der Betrag gegen den Aufwand. Bei Ist zusätzlich: Ist eine Rechnung ganz erledigt, steht auf „Umsatzsteuer nicht fällig“ aus ihren Buchungen auf den Cent nichts mehr; so fällt auch ein Rest auf, den die Verprobung mit ihrer Toleranz nicht sieht. Ist sie ganz bezahlt, ohne Ausbuchung, melden ihre Zahlungen zusammen die Bemessungsgrundlagen der Rechnung (Kz 81, 86, 43, 48, 0 %). Zahlungen von vor Version 0.7.0 zählen dabei so, wie Haben sie heute bucht ([Update auf das Journal](einrichtung.md#update-auf-das-journal)); jede andere Zahlung ohne Bemessungsgrundlage fällt so auf, auch auf einer steuerfreien Rechnung, an der die Verprobung mangels Steuer nichts sieht. |
+| Bank | Je Bankkonto: Anfangssaldo des ersten Kontoauszugs mit Salden, die im Journal gebuchten Zahlungen und der noch offene Teil der Umsätze bis zum Ende des letzten Auszugs mit Salden gegen dessen Endsaldo |
+| EÜR, je Jahr | AfA, GWG, Sammelposten, Restbuchwert, Entnahme von Anlagen, private Kfz-Nutzung und die Umsatzsteuer darauf gegen das Anlagenverzeichnis, sobald die AfA des Jahres gebucht ist. Nur im Einzelunternehmen: der Gewinn nach der DATEV-Formel (negativer Saldo der Erfolgs- und Steuerkonten (mit dem Zwischenkonto der Vorsteuer und der geparkten Steuer nach § 13b, SKR03 1725, SKR04 3865), Forderungen und Verbindlichkeiten im Jahr, dazu die nicht abziehbaren Beträge, `euer-formel.ts`) gegen den Gewinn aus den Zeilen der EÜR |
+| Anzahlungsbestände | Forderungen und erhaltene Anzahlungen neuer Belegketten gegen die offenen Posten ([Anzahlungen vor Leistung](#anzahlungen-vor-leistung)) |
 
 Nicht verglichen werden:
 
-- **Privatnutzung von Fahrzeugen in der Voranmeldung.** Sie zählt monatlich, gebucht wird sie erst mit der AfA im Dezember. Abgeglichen wird sie deshalb mit der EÜR, sobald das Jahr gebucht ist.
-- **Bemessungsgrundlagen bei Ist-Versteuerung aus älteren Zahlungen.** Die Voranmeldung meldet Kz 81, 86, 43 und 48 mit der Zahlung; die Zahlungsbuchung trägt die Bemessungsgrundlage erst seit [#542](https://github.com/firsttris/haben/issues/542). Kz 81 und 86 vergleicht der Abgleich deshalb nur in Zeiträumen, in denen jede Umbuchung der Umsatzsteuer eine Bemessungsgrundlage trägt; Kz 43 und 48 bei Ist nicht, weil sich eine ältere Zahlung auf eine steuerfreie Rechnung nicht von einer Zahlung ohne Meldung unterscheiden lässt.
-- **Belege mit § 13b oder innergemeinschaftlichem Erwerb, deren Steuer nicht voll abziehbar ist** (Privatanteil, ohne Vorsteuerabzug), bei den Bemessungsgrundlagen Kz 46, 84, 89 und 93: Ältere Buchungen trennen den privaten Teil bzw. die Steuer nicht mit Steuerschlüssel von der Bemessungsgrundlage. Die Steuerbeträge dieser Belege werden verglichen.
-- **Ältere Korrekturen übernommener Lexoffice-Rechnungen** bei den Bemessungsgrundlagen: Sie buchen das Netto gegen den Saldenvortrag, bis [#542](https://github.com/firsttris/haben/issues/542) ohne Steuerschlüssel. Seitdem trägt die Zeile bei Soll-Versteuerung je Steuersatz den Steuerschlüssel und wird verglichen.
+- **Buchungen des Anlagenverzeichnisses in der Verprobung.** Bei Hybrid- und Elektroautos weicht die Bemessungsgrundlage der Umsatzsteuer auf die Privatnutzung von der Entnahme ab; die Erlöszeile trägt dann keinen Steuerschlüssel.
+- **§ 13b, ein [eigener Steuersatz](belege.md#eigener-steuersatz) und Einfuhrumsatzsteuer in der Verprobung.** Der Schlüssel bei § 13b und `VStAndere` nennen keinen Satz, der Bescheid des Zolls nennt die Steuer, keine Bemessungsgrundlage. Beides prüft „Vorgang gegen Buchung“ gegen die Beträge des Belegs.
+- **Das Zwischenkonto** (SKR03 1548, SKR04 1434) einer [Gutschrift „erstattet bereits Bezahltes“](belege.md#gutschrift-für-schon-bezahltes) und eines Belegs mit Leistungsdatum nach dem Belegdatum ([Vorsteuer (Kz 66)](umsatzsteuer.md#vorsteuer-kz-66)), auch mit der Vorsteuer nach § 13b ([§ 13b als Leistungsempfänger](umsatzsteuer.md#-13b-als-leistungsempfänger)), in der Verprobung der Vorsteuer: Die Verprobung lässt Buchungen mit diesem Konto aus.
+- **Abschlags- und Schlussrechnungen, Rechnungen im Bilanzverfahren, aus Lexoffice übernommene Rechnungen und Belege** bei Rechnung bzw. Vorgang gegen Buchung: Ihre Buchungen rechnen Anzahlungen gegen bzw. stehen gegen den Saldenvortrag. Bei erledigten Ist-Rechnungen außerdem Rechnungen mit Korrektur oder Verrechnung; Zuordnungen auf privaten Konten, Kassenzeilen aus dem Datenimport und Belege, die die heutige Buchungslogik nicht mehr annimmt (eine später verschärfte Regel).
+- **Private, ausgeschlossene Bankkonten und Zahlungsdienstleister** sowie Auszüge ohne Salden (manche CSV) beim Abgleich der Bank. Der automatische Abruf bringt den Kontostand mit und wird geprüft.
 - **Eröffnungen.** Was eine Eröffnung (etwa aus dem DATEV-Stapel) auf Umsatz- und Vorsteuer vorträgt, ist in den Voranmeldungen der bisherigen Buchhaltung angemeldet und gehört nicht zum Januar.
+- **Befunde, die beim [Update auf das Journal](einrichtung.md#update-auf-das-journal) übernommen wurden:** Der Abgleich meldet genau diese nicht wieder und sagt das als Hinweis; jede neue Abweichung im selben Jahr meldet er. Wiedererkannt wird ein Befund an Bereich, Posten (Buchung, Rechnung, Zeitraum und Kennzahl bzw. Erklärung und Feld) und beiden Beträgen, nicht am Text: Ändert eine spätere Version einen Anzeigetext, bleibt er ausgeblendet, und ein gleich lautender Befund an einer anderen Buchung wird gemeldet.
 
-**Wo der Abgleich erscheint:** in der [Vorprüfung](umsatzsteuer.md#vorprüfung) der Voranmeldung, unter **Einstellungen › Export › Änderungsprotokoll prüfen** und in der wöchentlichen Mail mit dem Prüfwert. Eine Abweichung ist kein Beweis für eine Manipulation, aber ein Widerspruch in den Büchern. Kläre ihn, bevor du die Voranmeldung sendest.
+**Wo der Abgleich erscheint:** unter **Einstellungen › Prüfung und Betrieb › Änderungsprotokoll prüfen** und in der wöchentlichen Mail mit dem Prüfwert; die Verprobung des Zeitraums und die gesendete ZM seines Quartals auch in der [Vorprüfung](umsatzsteuer.md#vorprüfung) der Voranmeldung. Eine Abweichung ist kein Beweis für eine Manipulation, aber ein Widerspruch in den Büchern. Kläre ihn, bevor du die Voranmeldung sendest.
 
 ## Ist- und Soll-Versteuerung
 
 Die Versteuerungsart wird unter Einstellungen festgelegt. Sie bestimmt, wann die Umsatzsteuer fällig wird:
 
-- **Soll:** mit der Rechnung. Die Rechnungsbuchung geht direkt auf das Konto „Umsatzsteuer“, die Voranmeldung zählt nach Rechnungsdatum.
-- **Ist:** mit dem Zahlungseingang. Die Rechnungsbuchung geht auf „Umsatzsteuer nicht fällig“. Beim Zahlungseingang wird der Steueranteil der Zahlung auf „Umsatzsteuer“ umgebucht, bei Teilzahlungen anteilig; die Voranmeldung zählt nach Buchungstag des Zahlungseingangs. Wie bei DATEV der Steuerschlüssel am Zahlungseingang ([DATEV-Dok. 1080673](https://help-center.apps.datev.de/documents/1080673)) trägt die Umbuchung auf „Umsatzsteuer“ die Bemessungsgrundlage des bezahlten Anteils (Spalte `basis` der Buchungszeile mit Vorzeichen, Bemessungsgrundlage im Journal-Export); den Anteil zu 0 % sowie Zahlungen auf steuerfreie Rechnungen und Ausfuhrlieferungen trägt die Forderungszeile mit Steuerschlüssel und Bemessungsgrundlage. Rundet der Steueranteil eines Satzes auf 0,00 € (kleine Raten, Restzahlungen von wenigen Cent), steht seine Bemessungsgrundlage an einer Umsatzsteuerzeile ohne Betrag; der DATEV-Export lässt solche Zeilen weg. Ältere Zahlungsbuchungen haben sie nicht. Reverse Charge, innergemeinschaftliche Lieferung und Drittland zählen mit der Rechnung, ihre Zahlung trägt nichts.
+- **Soll:** mit der Leistung. Die Rechnungsbuchung geht direkt auf das Konto „Umsatzsteuer“. Maßgeblich ist der [Leistungstag](umsatzsteuer.md#leistungstag-bei-soll-versteuerung). Die Ausnahmen stehen unter [Anzahlungen vor Leistung](#anzahlungen-vor-leistung) und [Vorauszahlung auf normale Rechnungen](rechnungen.md#vorauszahlung-auf-normale-rechnungen).
+- **Ist:** mit dem Zahlungseingang. Die Rechnungsbuchung geht auf „Umsatzsteuer nicht fällig“. Beim Zahlungseingang wird der Steueranteil der Zahlung auf „Umsatzsteuer“ umgebucht, bei Teilzahlungen anteilig; die Voranmeldung zählt nach Buchungstag des Zahlungseingangs. Wie bei DATEV der Steuerschlüssel am Zahlungseingang ([DATEV-Dok. 1080673](https://help-center.apps.datev.de/documents/1080673)) trägt die Umbuchung auf „Umsatzsteuer“ die Bemessungsgrundlage des bezahlten Anteils (Spalte `basis` der Buchungszeile mit Vorzeichen, Bemessungsgrundlage im Journal-Export); den Anteil zu 0 % sowie Zahlungen auf steuerfreie Rechnungen und Ausfuhrlieferungen trägt die Forderungszeile mit Steuerschlüssel und Bemessungsgrundlage; Kz 43 und 48 meldet die Voranmeldung trotzdem im [Zeitraum der Leistung](umsatzsteuer.md#umsätze-ohne-steuer-kz-21-41-43-45-und-48). Rundet der Steueranteil eines Satzes auf 0,00 € (kleine Raten, Restzahlungen von wenigen Cent), steht seine Bemessungsgrundlage an einer Umsatzsteuerzeile ohne Betrag; der DATEV-Export lässt solche Zeilen weg. Ältere Zahlungsbuchungen haben sie nicht. Reverse Charge, Bauleistungen nach § 13b (Kz 60), innergemeinschaftliche Lieferung und Drittland zählen mit der Rechnung, ihre Zahlung trägt nichts.
 
-Die Vorsteuer zählt in beiden Fällen nach Belegdatum. Haben liest die Einstellung bei jeder Buchung neu. Ein Wechsel während offener Rechnungen würde Zahlungs- und Rechnungsbuchung auseinanderbringen (etwa bliebe Steuer auf „Umsatzsteuer nicht fällig“ stehen) und ihre Umsatzsteuer doppelt oder gar nicht anmelden. Haben sperrt deshalb den Wechsel, solange Rechnungen offen sind oder es im laufenden Jahr schon Buchungen gibt (`apps/web/src/server/modules/stammdaten/settings-guard.ts`, siehe [Erste Schritte](einrichtung.md#wann-sich-die-einstellungen-ändern-lassen)). Die Versteuerungsart sollte vor der ersten Rechnung feststehen und nur in Absprache mit der Steuerberatung geändert werden. Die EÜR ist unabhängig davon immer eine Zufluss-Abfluss-Rechnung (siehe [Auswertungen](auswertungen.md)).
+Die Vorsteuer zählt in beiden Fällen nach Belegdatum, § 13b und innergemeinschaftlicher Erwerb im Monat der Entstehung ([§ 13b als Leistungsempfänger](umsatzsteuer.md#-13b-als-leistungsempfänger)), bei einem Leistungsdatum nach dem Belegdatum im Monat der Ausführung oder einer Zahlung davor; eine erhaltene Gutschrift mit der Angabe „erstattet bereits Bezahltes“ erst, wenn sie ausgeglichen ist, anteilig im Monat des Ausgleichs; ohne die Angabe nach Belegdatum (§ 17 Abs. 1 Satz 2 und Satz 8 UStG, siehe [Umsatzsteuer](umsatzsteuer.md#vorsteuer-kz-66)). Zahlungen auf eine Ausgangsrechnung, Rücklastschriften, Skonto und Forderungsausfälle folgen der Versteuerung des Rechnungsjahres, auch nach einem Wechsel zum Jahresanfang. Das gilt für Bank und Kasse und für die Voranmeldung. Bereits nach Soll versteuerte Umsätze werden mit einer späteren Zahlung nicht nochmals versteuert; bei zuvor nach Ist versteuerten Umsätzen bleibt die Zahlung maßgeblich ([§ 20 UStG](https://www.gesetze-im-internet.de/ustg_1980/__20.html), [UStAE 13.6 Abs. 3](https://usth.bundesfinanzministerium.de/usth/2024/A-Umsatzsteuergesetz/IV-Steuer-und-Vorsteuer/Paragraf-13/ae-13-6.html)). Haben sperrt weiterhin den Wechsel, solange Rechnungen offen sind oder es im laufenden Jahr schon Buchungen gibt (`apps/web/src/server/modules/auswertungen/settings-guard.ts`, siehe [Erste Schritte](einrichtung.md#wann-sich-die-einstellungen-ändern-lassen)). Die Versteuerungsart sollte vor der ersten Rechnung feststehen und nur in Absprache mit der Steuerberatung geändert werden. Die EÜR ist unabhängig davon immer eine Zufluss-Abfluss-Rechnung (siehe [Auswertungen](auswertungen.md)).
 
-Voranmeldungen und Umsatzsteuererklärung rechnen ein Jahr nach der Versteuerung, nach der es gebucht ist, nicht nach der aktuellen Einstellung. Maßgeblich ist, was beim Anlegen der ersten Buchung des Jahres eingestellt war; das steht im Änderungsprotokoll der Firmendaten (`versteuerungForYear` in `apps/web/src/server/modules/stammdaten/company.ts`). Ohne Buchung im Jahr gilt die aktuelle Einstellung. Stellst du zum Jahreswechsel um, rechnen die Monate des Vorjahres und die Umsatzsteuererklärung dafür, die du erst im neuen Jahr abgibst, also weiter nach dem alten Verfahren.
+Voranmeldungen und Umsatzsteuererklärung rechnen ein Jahr nach der Versteuerung, nach der es gebucht ist, nicht nach der aktuellen Einstellung. Maßgeblich ist, was beim Anlegen der ersten Buchung des Jahres eingestellt war; das steht im Änderungsprotokoll der Firmendaten (`versteuerungForYear` in `apps/web/src/server/modules/stammdaten/company.ts`). Ohne Buchung im Jahr gilt die aktuelle Einstellung. Stellst du zum Jahreswechsel um, rechnen die Monate des Vorjahres und die Umsatzsteuererklärung dafür, die du erst im neuen Jahr abgibst, also weiter nach dem alten Verfahren. Spätere Zahlungen und Ausbuchungen auf diese Rechnungen verwenden dasselbe Verfahren; ursprüngliche Buchungen und gespeicherte Erklärungen bleiben erhalten.
+
+Auch Storno und Rechnungskorrektur behalten das Verfahren der ursprünglichen Rechnung ([§ 17 UStG](https://www.gesetze-im-internet.de/ustg_1980/__17.html)). Schon vereinnahmtes Entgelt mindern sie erst mit der Erstattung, siehe [Bereits bezahlte Rechnung](rechnungen.md#bereits-bezahlte-rechnung). Wurde der Zahlungseingang bereits durch eine Rücklastschrift zurückgenommen, mindert ein anschließendes Storno die Steuer nicht nochmals. Das gilt auch für Zahlungen und Ausbuchungen auf die Korrektur und für das Storno einer Korrektur.
+
+### Anzahlungen vor Leistung
+
+Bei GmbH und UG erzeugt eine neu festgeschriebene reine Anzahlungsanforderung vor Leistung keine Journalbuchung. Mit der tatsächlichen Zahlung steht ihr Nettoanteil auf **1710 in SKR03** beziehungsweise **3250 in SKR04**, „Erhaltene Anzahlungen auf Bestellungen“, ohne Umsatzsteuerautomatik (AM). Die Umsatzsteuer wird getrennt geführt. Kontierung und Ablauf folgen der [Maintainerentscheidung zu #750](https://github.com/Speicherstadt/haben/issues/750#issuecomment-6837873675); Grundlage für die Erlösrealisierung sind [§ 252 Abs. 1 Nr. 4 und 5 HGB](https://www.gesetze-im-internet.de/hgb/__252.html), der Bilanzausweis steht in [§ 266 Abs. 3 C.3 HGB](https://www.gesetze-im-internet.de/hgb/__266.html).
+
+Die erste tatsächlich erbrachte Schlussleistung löst die Anzahlungsverbindlichkeit auf und realisiert den vollen Nettoerlös im Leistungszeitraum, bei Ist ebenso wie bei Soll und auch bei einem Schlussrest von null. Beispiel: 357 € Zahlung im Dezember für 300 € netto Anzahlung und 1.000 € netto Gesamtleistung im Januar ergeben 300 € erhaltene Anzahlungen im Dezember und 1.000 € Erlös im Januar. Ein bloßes Schlussrechnungsstorno nimmt diese Leistung nicht zurück; ein eindeutig zugeordneter, betragsgleicher Ersatz erzeugt keinen weiteren Erlös. Belegbezug, Zahlungsübernahme und Grenzen des Ersatzes stehen unter [Abschlags- und Schlussrechnung](rechnungen.md#abschlags--und-schlussrechnung).
+
+Die offenen Posten trennen im neuen Verfahren:
+
+- **Unbilanzierte Anzahlungsanforderungen:** vor Leistung angefordert, aber noch nicht bezahlt; sie zählen nicht zum bilanzierten Forderungssaldo.
+- **Bilanzierte Forderungen:** bereits realisierte, noch offene Ansprüche. Zwischen Papierstorno und Ersatz bleibt der Schlussrest als **Ersatzrechnung offen** enthalten.
+- **Erstattungen aus Anzahlungen:** Rückzahlungsansprüche aus bezahlten Anforderungen vor Leistung, getrennt von den Forderungen.
+
+Die Journalgegenprobe vergleicht Forderungen und erhaltene Nettoanzahlungen derselben neuen Belegketten mit den datierten Nebenbüchern: zu historischen Monatsenden und im laufenden Monat zum heutigen Tag. Die Restlaufzeiten zum 31. Dezember verwenden denselben Stichtagsstand; unbilanzierte Anforderungen bleiben draußen, ein fortbestehender Schlussrest und seine damalige Fälligkeit bleiben enthalten. Erst später datierte Zahlungen oder Ersatzbelege ändern den früheren Stand nicht.
+
+Das neue Bilanzverfahren gilt bei GmbH und UG für neue Anforderungen, ihre Folgebelege und [geeignete normale Rechnungen](rechnungen.md#vorauszahlung-auf-normale-rechnungen). Bestehende festgeschriebene Belege, Buchungen, Siegel und abgeschlossene Jahre werden nicht umgerechnet; ihre Korrekturen behalten das bisherige Verfahren. Die EÜR des Einzelunternehmens bleibt zahlungsbezogen. Für Fremdwährung gelten die [Grenzen bei Rechnungen](rechnungen.md#rechnungen-in-fremdwährung).
+
+Eine noch unbilanzierte Anzahlungsanforderung lässt sich vor der Schlussleistung nicht als Forderungsausfall ausbuchen. Storniere dafür die Anforderung; ein Preisnachlass gehört in die Schlussrechnung. Skonto zusammen mit einer tatsächlichen Zahlung bleibt möglich ([bestätigte Grenze in #750](https://github.com/Speicherstadt/haben/issues/750#issuecomment-6850907108)).
+
+Steuerzeitpunkt und Leistungsjahr nach einem Verfahrenswechsel folgen weiterhin [§ 13 Abs. 1 Nr. 1 UStG](https://www.gesetze-im-internet.de/ustg_1980/__13.html) und dem unter [Rechnungen](rechnungen.md#abschlags--und-schlussrechnung) beschriebenen Ablauf. Haben verwendet die vorhandenen Konten für nicht fällige und fällige Umsatzsteuer; die Umbuchungen tragen ihre Bemessungsgrundlage. Wird eine frühere Zahlung erst später zugeordnet oder eine Zuordnung aufgehoben, entstehen ergänzende Differenzbuchungen zu den betroffenen Tagen; bestehende Buchungen bleiben erhalten. Kassenbuch und Zahlungsnebenbücher erhalten keine zweite Geldbewegung für die Erlösrealisierung. Der DATEV-Export übernimmt die Kontenbewegungen und hebt die Steuerautomatik auf, damit die separat gebuchte Steuer nicht nochmals berechnet wird ([DATEV-Export](auswertungen.md#datev-export-für-die-steuerberatung)).
 
 ## Kontenrahmen
 
-Haben bucht nach SKR03 oder SKR04. Die Zuordnung steht in `packages/core/src/posting.ts` (`ACCOUNTS`, `ACCOUNT_NAMES`, `EXPENSE_CATEGORIES`).
+Haben bucht nach SKR03 oder SKR04. Die Zuordnung steht in `packages/core/src/kontenplan.ts` (`ACCOUNTS`, `ACCOUNT_NAMES`, `EXPENSE_CATEGORIES`).
+
+Ein Wechsel zum Jahreswechsel gilt nur für künftige Buchungen. Ein noch offenes Zwischenkonto (SKR03 1548, SKR04 1434) einer [Gutschrift „erstattet bereits Bezahltes“](belege.md#gutschrift-für-schon-bezahltes) oder einer Vorsteuer, deren Umbuchung auf ihren Tag im neuen Jahr wartet ([Vorsteuer (Kz 66)](umsatzsteuer.md#vorsteuer-kz-66)), bei § 13b auch SKR03 1725 / SKR04 3865, zieht nicht mit: Der Altsaldo bleibt im alten Rahmen stehen, die Umbuchung bucht im neuen Rahmen (bei der Vorsteuer etwa 1406 an 1434, bei der Gutschrift 1434 an 1406) und findet den geparkten Betrag trotzdem, ohne ihn ein zweites Mal umzubuchen.
 
 > [!IMPORTANT]
 > Die Konten sind sorgfältig gewählt, aber nicht von einer Steuerberatung abgenommen. Sie sollten vor dem Echtbetrieb mit der Steuerberatung abgeglichen werden, besonders wenn diese mit den Daten weiterarbeitet.
+
+### Neue Ausgabe des Kontenrahmens
+
+DATEV gibt SKR03 und SKR04 jedes Jahr neu heraus; Konten kommen dazu, andere fallen weg. Haben richtet sich nach dem Buchungsjahr:
+
+- **Neue Buchungen** stehen auf dem Konto, das im Jahr des Buchungsdatums galt, auch ein Nachtrag für ein früheres Jahr. So passt der [DATEV-Export](auswertungen.md#datev-export-für-die-steuerberatung) des Jahres zum Kontenrahmen der Steuerberatung. Konten, die du selbst angibst (manuelle und freie Buchung, Datenimport, Eröffnung), übernimmt Haben unverändert.
+- **Bestehende Buchungen** bucht Haben nie um. Sie zählen in EÜR, BWA und E-Bilanz wie auf dem heutigen Konto. Ein Storno im selben Jahr bucht auf dasselbe Konto zurück; ein Storno in einem späteren Jahr und eine Stornorechnung nehmen das Konto ihres eigenen Jahres. Die früheren Nummern bleiben für [eigene Konten](#eigene-konten) gesperrt.
+
+| Zweck | SKR03 | SKR04 | Buchungsjahre |
+| --- | --- | --- | --- |
+| [Homeoffice-Tagespauschale](pauschalen.md#homeoffice-tagespauschale) | 4288 | 6348 | bis 2024 |
+| | 4287 | 6347 | ab 2025 |
+| Erlöse als Kleinunternehmer § 19 UStG | 8195 | 4185 | bis 2024 |
+| | 8192 | 4184 | ab 2025 |
+| Vorsteuer 16 % und 5 % (2. Halbjahr 2020, [Eigener Steuersatz](belege.md#eigener-steuersatz)) | 1575 / 1568 | 1405 / 1403 | bis 2023 |
+| | 1570 | 1400 | ab 2024 |
+
+Quellen: DATEV, [Programmänderungen zum Kontenrahmen 2025](https://apps.datev.de/myupdates/product-change/details/rel.1037625.productversion_i20241002140543480010133), [Kontenerläuterung zu 8195 bzw. 4185](https://wissensplattform.apps.datev.de/research/document/5360713), [Dok.-Nr. 1029365](https://apps.datev.de/knowledge/help/documents/1029365) (Kap. 4.1, Konten für 16 % und 5 %).
+
+Mit der Steuerberatung abzustimmen ist, was im DATEV-Stapel nicht zum Kontenrahmen des Jahres passt:
+
+- **Homeoffice-Pauschalen auf 4288 bzw. 6348:** alle für 2024 und, gebucht bis einschließlich Version 0.15.1, auch die für 2025 und 2026. DATEV führt das Konto seit 2024 als häusliches Arbeitszimmer und ein Konto der Tagespauschale erst ab 2025. Haben zählt dort nur die Pauschalen als Tagespauschale.
+- **Kleinunternehmererlöse für 2025 und 2026 auf 8195 bzw. 4185**, gebucht vor Version 0.9.0. DATEV führt das Konto 2025 nur noch für den Vorjahresvergleich und hat es 2026 gelöscht: Im Kontenrahmen 2026 sind die Nummern reserviert (Kennzeichen R, [SKR03, Seite 26](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11174%20SKR03%20BilrUg.pdf#page=26), [SKR04, Seite 15](https://www.datev.de/content/dam/markenassets/themen-und-produktgruppen/zielgruppen/mandant/unternehmer/branche/bau/11175%20SKR04%20BilrUg.pdf#page=15)) und erst mit einer eigenen Kontenfunktion bebuchbar.
+- **Kleinunternehmererlöse für 2024 und früher auf 8192 bzw. 4184**, gebucht mit Version 0.9.0 bis 0.15.1: Der Kontenrahmen dieser Jahre führt das Konto noch nicht.
+- **Sachentnahmen 7 % im SKR04 auf 4630**, wohin Haben sie eine Zeit lang statt auf 4610 buchte; bei DATEV ist 4630 die Verwendung von Gegenständen zu 7 %.
+
+Hintergrund: [Entscheidung zum Kontenrahmen je Jahr](adr/kontenrahmen-ausgaben.md).
 
 ### Bestands- und Steuerkonten
 
@@ -124,38 +200,45 @@ Haben bucht nach SKR03 oder SKR04. Die Zuordnung steht in `packages/core/src/pos
 | Erlöse 7 % USt | 8300 | 4300 |
 | Erlöse (ohne USt) | 8200 | 4200 |
 | Erlöse aus im anderen EU-Land steuerpflichtigen sonstigen Leistungen (Reverse Charge) | 8336 | 4336 |
+| Erlöse aus Leistungen, für die der Leistungsempfänger die Steuer nach § 13b UStG schuldet (Bauleistung im Inland) | 8337 | 4337 |
 | Erlöse aus im Drittland steuerbaren Leistungen | 8338 | 4338 |
 | Steuerfreie innergemeinschaftliche Lieferungen § 4 Nr. 1b UStG | 8125 | 4125 |
 | Steuerfreie Umsätze § 4 Nr. 1a UStG (Ausfuhr) | 8120 | 4120 |
 | Steuerfreie Umsätze § 4 Nr. 8 ff. UStG | 8100 | 4100 |
-| Erlöse als Kleinunternehmer § 19 UStG | 8195 | 4185 |
+| Erlöse als Kleinunternehmer § 19 UStG | 8192 | 4184 |
+| Erlöse aus Verkäufen Sachanlagevermögen (bei Buchgewinn): 19 %, Ausfuhr, innergemeinschaftliche Lieferung, Kleinunternehmer ([Verkauf einer Anlage](anlagen.md#verkauf)) | 8820, 8827, 8828, 8829 | 4845, 4844, 4848, 4849 |
 | Umsatzsteuer 19 % | 1776 | 3806 |
 | Umsatzsteuer 7 % | 1771 | 3801 |
 | Umsatzsteuer nicht fällig 19 % | 1766 | 3816 |
 | Umsatzsteuer nicht fällig 7 % | 1761 | 3811 |
 | Vorsteuer 19 % | 1576 | 1406 |
 | Vorsteuer 7 % | 1571 | 1401 |
+| Abziehbare Vorsteuer: [eigener Steuersatz](belege.md#eigener-steuersatz), ab Buchungsjahr 2024 auch 16 % und 5 % | 1570 | 1400 |
+| Vorsteuer 16 % / 5 % (2. Halbjahr 2020), bis Buchungsjahr 2023 | 1575 / 1568 | 1405 / 1403 |
 | Umsatzsteuer nach § 13b UStG bzw. Vorsteuer daraus (Leistungsempfänger) | 1787 bzw. 1577 | 3837 bzw. 1407 |
 | Umsatzsteuer aus innergemeinschaftlichem Erwerb 19 % / 7 % | 1774 / 1772 | 3804 / 3802 |
 | Abziehbare Vorsteuer aus innergemeinschaftlichem Erwerb 19 % / 7 % | 1574 / 1572 | 1404 / 1402 |
 | Umsatzsteuer-Vorauszahlungen | 1780 | 3820 |
 | Sondervorauszahlung bei [Dauerfristverlängerung](umsatzsteuer.md#dauerfristverlängerung) (Umsatzsteuer-Vorauszahlung 1/11) | 1781 | 3830 |
-| Umsatzsteuerverbindlichkeiten Vorjahr bzw. frühere Jahre ([Steuerzahlungen](bank.md#steuerzahlungen)) | 1790 bzw. 1791 | 3841 bzw. 3845 |
+| Umsatzsteuerverbindlichkeiten Vorjahr bzw. frühere Jahre ([Steuerzahlungen](bank-steuern-darlehen.md#steuerzahlungen)) | 1790 bzw. 1791 | 3841 bzw. 3845 |
 | Privatentnahmen | 1800 | 2100 |
 | Privatsteuern (Einkommen-, Kirchensteuer, Soli des Inhabers vom Geschäftskonto) | 1810 | 2150 |
 | Privateinlagen | 1890 | 2180 |
 | Gesellschafter-Verrechnungskonto (nur GmbH, UG): Verbindlichkeiten gegenüber Gesellschaftern | 0730 | 3510 |
-| Einbehaltene Kapitalertragsteuer, Soli und Kirchensteuer auf [Ausschüttungen](#gewinnausschüttung-gmbh-und-ug) (nur GmbH, UG) | 1746 | 3760 |
+| Einbehaltene Kapitalertragsteuer, Soli und Kirchensteuer auf [Ausschüttungen](gmbh-abschluss.md#gewinnausschüttung-gmbh-und-ug) (nur GmbH, UG) | 1746 | 3760 |
 | Geldtransit | 1360 | 1460 |
 | Verrechnungskonten der Zahlungsdienstleister (PayPal, Stripe, eBay …) | 1361–1369 | 1461–1469 |
 | Nebenkosten des Geldverkehrs | 4970 | 6855 |
+| Versicherungsentschädigungen und Schadenersatzleistungen ([nicht steuerbare Einnahme](bank.md#auf-eine-kategorie-buchen)) | 2742 | 4970 |
 | Gewährte Skonti | 8730 | 4730 |
 | Erhaltene Skonti | 3730 | 5730 |
 | Forderungsverluste | 2400 | 6930 |
-| Erträge bzw. Aufwendungen aus Kursdifferenzen (Fremdwährung) | 2660 bzw. 2150 | 4840 bzw. 6880 |
+| Erträge bzw. Aufwendungen aus der Währungsumrechnung (Kursdifferenzen bei Fremdwährung) | 2660 bzw. 2150 | 4840 bzw. 6880 |
 | Saldenvorträge Sachkonten | 9000 | 9000 |
 
-Achtung bei der Nummer 1200: In SKR03 ist das die Bank, in SKR04 die Forderungen; in SKR03 ist 1800 die Privatentnahme, in SKR04 die Bank.
+Achtung bei der Nummer 1200: In SKR03 ist das die Bank, in SKR04 die Forderungen; in SKR03 ist 1800 die Privatentnahme, in SKR04 die Bank; 4970 sind in SKR03 die Nebenkosten des Geldverkehrs, in SKR04 die Schadenersatzleistungen.
+
+Kleinunternehmererlöse bis zum Buchungsjahr 2024: 8195 bzw. 4185 ([Neue Ausgabe des Kontenrahmens](#neue-ausgabe-des-kontenrahmens)).
 
 In einer GmbH oder UG (siehe [Rechtsform](einrichtung.md#rechtsform-einzelunternehmen-gmbh-oder-ug)) bucht Haben überall, wo im Einzelunternehmen Privateinlage oder Privatentnahme stünde, auf das Gesellschafter-Verrechnungskonto: beim vom Gesellschafter ausgelegten Beleg, bei Bankumsätzen „Gesellschafter (Verrechnungskonto)“ und bei Kassenbuchungen vom und an den Gesellschafter. Privatanteile, Kfz-Privatnutzung und Pauschalen gibt es dort nicht.
 
@@ -193,6 +276,8 @@ Jeder Beleg bekommt eine Kategorie. Sie bestimmt das Aufwandskonto und die Zeile
 | Beiträge | 4380 | 6420 |
 | Sonstiger Aufwand | 4900 | 6300 |
 | Miete für Geschäftsräume | 4210 Miete (unbewegliche Wirtschaftsgüter) | 6310 |
+| Miete für Geräte und Ausstattung (ohne Kfz) | 4960 Mieten für Einrichtungen (bewegliche Wirtschaftsgüter) | 6835 |
+| Leasing für Geräte und Ausstattung (ohne Kfz) | 4965 Mietleasing bewegliche Wirtschaftsgüter für Betriebs- und Geschäftsausstattung | 6840 |
 | Sonstiger Betriebsbedarf | 4980 | 6850 |
 | Reparatur und Instandhaltung (Ausstattung, ohne EDV und Kfz) | 4805 Reparaturen und Instandhaltung von anderen Anlagen und Betriebs- und Geschäftsausstattung | 6470 |
 | Kfz: sonstige Kosten | 4580 Sonstige Fahrzeugkosten | 6570 |
@@ -201,197 +286,29 @@ Jeder Beleg bekommt eine Kategorie. Sie bestimmt das Aufwandskonto und die Zeile
 | Anlagegut (wird abgeschrieben), kein Aufwand: Anlagekonto der [Anlage](anlagen.md#art-und-abschreibung) | 0490 (je nach Art) | 0690 (je nach Art) |
 | Einfuhrumsatzsteuer (Bescheid des Zolls), kein Aufwand: Vorsteuer Kz 62 | 1588 Entstandene Einfuhrumsatzsteuer | 1433 |
 
-Die Konten der Kategorien Miete, Betriebsbedarf, Reparatur, sonstige Kfz-Kosten, Berufsgenossenschaft und Versorgungskassen sind dem DATEV-Kontenrahmen 2026 entnommen (SKR03 Art.-Nr. 11174, SKR04 Art.-Nr. 11175). Berufsgenossenschaft und Versorgungskassen stehen in der GuV und der E-Bilanz bei den sozialen Abgaben bzw. der Altersversorgung (§ 275 Abs. 2 Nr. 6 Buchst. b HGB), Miete bei Miete und Pacht für unbewegliche Wirtschaftsgüter, Reparatur bei den Instandhaltungen, sonstige Kfz-Kosten bei den Fahrzeugkosten. Miete auf 4210 bzw. 6310 rechnet die Gewerbesteuer einer GmbH zur Hälfte hinzu (§ 8 Nr. 1 Buchst. e GewStG, siehe [Körperschaft- und Gewerbesteuer](#körperschaft--und-gewerbesteuer-gmbh-und-ug)).
+Die Konten der Kategorien Miete, Miete und Leasing für Geräte, Betriebsbedarf, Reparatur, sonstige Kfz-Kosten, Berufsgenossenschaft und Versorgungskassen sind dem DATEV-Kontenrahmen 2026 entnommen (SKR03 Art.-Nr. 11174, SKR04 Art.-Nr. 11175). Berufsgenossenschaft und Versorgungskassen stehen in der GuV und der E-Bilanz bei den sozialen Abgaben bzw. der Altersversorgung (§ 275 Abs. 2 Nr. 6 Buchst. b HGB), Miete bei Miete und Pacht für unbewegliche Wirtschaftsgüter, Reparatur bei den Instandhaltungen, sonstige Kfz-Kosten bei den Fahrzeugkosten. „Kfz: Leasing“ und „Leasing für Geräte“ stehen in der E-Bilanz beim Leasing für bewegliche Wirtschaftsgüter, nicht beim Fuhrpark; die Taxonomie nimmt das Leasing beim Fuhrpark ausdrücklich aus. „Miete für Geräte“ steht bei Miete und Pacht für bewegliche Wirtschaftsgüter. Miete auf 4210 bzw. 6310 rechnet die Gewerbesteuer einer GmbH zur Hälfte hinzu (§ 8 Nr. 1 Buchst. e GewStG), Miete und Leasing für Geräte zu einem Fünftel (Buchst. d, siehe [Körperschaft- und Gewerbesteuer](gmbh-abschluss.md#körperschaft--und-gewerbesteuer-gmbh-und-ug)).
 
 Hardware wird als geringwertiges Wirtschaftsgut voll im Jahr der Zahlung abgezogen. Anlagevermögen mit Abschreibung bucht Haben über die Kategorie „Anlagegut“ und das [Anlagenverzeichnis](anlagen.md).
 
+### Eigene Konten
+
+Die Konten der Kategorien reichen nicht immer: Wer Software, Fahrzeuge oder Projekte in der Buchführung getrennt sehen will, legt unter **Einstellungen › Eigene Konten** ein eigenes Aufwandskonto an, etwa „4999 Software: Entwicklung“.
+
+| Angabe | Bedeutung |
+| --- | --- |
+| Elternkategorie | Eine Ausgabekategorie. Das eigene Konto zählt für Umsatzsteuer, EÜR und Bilanz wie sie. Nicht zur Wahl stehen Anlagen, Hardware, Einfuhrumsatzsteuer, Wareneinkauf, Fremdleistung, Kontoführung und Kfz-Steuer. |
+| Kontonummer | Genau vier Ziffern in der Aufwandsklasse des Kontenrahmens (SKR03 4000 bis 4999, SKR04 6000 bis 6999), **im selben Bereich wie das Konto der Elternkategorie**: Die Steuerberatung bekommt im DATEV-Export die eigene Nummer und legt sie nach dem Kontenrahmen aus; läge sie in einem anderen Bereich, zählte das Konto dort als andere Art Aufwand. Ein Konto mit der Elternkategorie Software im Bereich Personalaufwand lehnt Haben ab. |
+| Name | Bis 80 Zeichen; er lässt sich später ändern. |
+
+Haben lehnt eine Nummer ab, die es selbst belegt (Konten der Kategorien, Bank, Erlöse, Steuer, Lohn, Privat, Anlagen), und eine, auf die im Journal schon gebucht ist. Eine Nummer, die Haben nur für die Hinzurechnung der Gewerbesteuer und die E-Bilanz kennt, geht unter einer Elternkategorie, wenn sie in Hinzurechnung, E-Bilanz und BWA genauso zählt wie deren Konto: etwa SKR03 4810 bzw. SKR04 6498 „Mietleasing bewegliche Wirtschaftsgüter für technische Anlagen und Maschinen“ unter „Leasing für Geräte“, nicht aber unter „Kfz: Leasing“, das in der BWA bei den Fahrzeugkosten steht. **Konto anlegen** prüft die Angaben und nennt einen Fehler am Feld; der Server prüft noch einmal. Nummer und Elternkategorie lassen sich nach dem Anlegen nicht mehr ändern; bei einem Tippfehler das Konto löschen und neu anlegen. **Archivieren** nimmt das Konto aus der Auswahl; Belege darauf behalten es. **Löschen** geht nur, solange kein Beleg, keine Bankzuordnung und keine Buchung darauf zeigt.
+
+Im [Bankabgleich](bank.md#auf-eine-kategorie-buchen) steht dieselbe Auswahl, wenn du eine Ausgabe ohne Beleg direkt auf eine Kategorie buchst. Am Beleg erscheint unter der Kategorie **Eigenes Konto**, wenn es zur gewählten Kategorie eines gibt; leer gilt das Konto der Kategorie. Bei einem [aufgeteilten Beleg](belege.md#auf-mehrere-kategorien-aufteilen) steht die Auswahl je Zeile. Gebucht wird dann auf die Nummer des eigenen Kontos, Betrag, Vorsteuer und Gegenbuchung bleiben wie bei der Kategorie. In der Belegliste steht das Konto unter der Kategorie, in `belege.csv` des Jahresarchivs in der Spalte **Eigenes Konto** (bei mehreren Kategorien oder einem Privatanteil je Position, mit „–“ ohne eigenes Konto).
+
+Ein Storno bucht das eigene Konto zurück, **Neu erfassen** übernimmt es. Ein eigenes Konto gilt nur im Kontenrahmen, in dem es angelegt ist; nach einem Wechsel des Kontenrahmens lässt sich ein Beleg ohnehin nicht mehr stornieren, und Haben schlägt das Konto auch nicht mehr vor. Noch nicht möglich sind eigene Konten für Erlöse und bei Dauerbelegen.
+
 ## Buchungssätze
 
-Die Tabellen zeigen je Vorgang die Zeilen einer Buchung. Bei mehreren Steuersätzen entstehen Erlös-, Aufwands- und Steuerzeilen je Satz; Zeilen mit 0 € entfallen. Negative Beträge (Storno, Korrektur, Gutschrift, Rückzahlung) drehen Soll und Haben.
-
-### Rechnung festschreiben
-
-Beim Festschreiben einer Ausgangsrechnung, gebucht auf das Rechnungsdatum. Beschreibung: `Rechnung <Nummer> · <Kunde>`.
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1400 Forderungen | 1200 Forderungen | brutto | |
-| 8400 / 8300 / 8200 Erlöse | 4400 / 4300 / 4200 Erlöse | | netto je Satz |
-| Soll: 1776 / 1771 Umsatzsteuer | Soll: 3806 / 3801 Umsatzsteuer | | Steuer je Satz |
-| Ist: 1766 / 1761 USt nicht fällig | Ist: 3816 / 3811 USt nicht fällig | | Steuer je Satz |
-
-Rechnungen ohne Steuerausweis (siehe [Rechnungen](rechnungen.md#umsatzsteuer-auf-der-rechnung)) haben keine Steuerzeile und gehen auf ein eigenes Erlöskonto, bei Ist- wie bei Soll-Versteuerung. Beispiel Reverse Charge über 1.000,00 €:
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1400 Forderungen | 1200 Forderungen | 1.000,00 | |
-| 8336 Erlöse Reverse Charge | 4336 Erlöse Reverse Charge | | 1.000,00 |
-
-Leistungen ins Drittland gehen auf 8338 bzw. 4338, steuerfreie Umsätze nach § 4 UStG auf 8100 bzw. 4100, Kleinunternehmer-Rechnungen auf 8195 bzw. 4185.
-
-### Stornorechnung und Rechnungskorrektur
-
-Eine Stornorechnung ist eine neue Rechnung mit allen Positionen der ursprünglichen, negativ, und wird sofort festgeschrieben. Eine Rechnungskorrektur entsteht als Entwurf mit negativen Positionen, die angepasst werden; sie muss den Betrag mindern. Beide bekommen eine eigene Nummer, verweisen auf die ursprüngliche Rechnung, übernehmen deren Umsatzsteuer-Behandlung und werden wie oben gebucht, mit gedrehten Seiten:
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 8400 / 8300 / 8200 Erlöse | 4400 / 4300 / 4200 Erlöse | netto je Satz | |
-| 1776 / 1771 bzw. 1766 / 1761 | 3806 / 3801 bzw. 3816 / 3811 | Steuer je Satz | |
-| 1400 Forderungen | 1200 Forderungen | | brutto |
-
-Buchungsdatum ist das Datum der Storno- bzw. Korrekturrechnung.
-
-War die ursprüngliche Rechnung schon bezahlt, bleibt die Stornorechnung mit dem gezahlten Betrag offen. Die Rückzahlung wird ihr im Bankabgleich zugeordnet und wie ein Zahlungseingang mit negativem Betrag gebucht (Forderungen an Bank, bei Ist-Versteuerung zusätzlich Umsatzsteuer an „Umsatzsteuer nicht fällig“). Bei aus Lexoffice übernommenen Rechnungen gehen Storno und Korrektur gegen den Saldenvortrag statt gegen die Erlöse, auch das Storno einer Korrektur dazu, siehe [Eröffnungsbuchungen](#eröffnungsbuchungen-für-offene-posten-aus-lexoffice). Bei Soll-Versteuerung meldet die Voranmeldung die Korrektur im Monat der Korrektur mit Bemessungsgrundlage und Steuer (§ 17 UStG); die Zeile gegen den Saldenvortrag trägt dafür je Steuersatz den Steuerschlüssel.
-
-### Zahlungseingang auf eine Rechnung
-
-Beim Zuordnen eines Bankumsatzes zu einer Rechnung im [Bankabgleich](bank.md), gebucht auf den Buchungstag des Umsatzes. Beschreibung: `Zahlung <Nummer> · <Gegenpartei>`.
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1200 Bank | 1800 Bank | Zahlbetrag | |
-| 1400 Forderungen | 1200 Forderungen | | Zahlbetrag |
-
-Bei Ist-Versteuerung kommt die Umbuchung des Steueranteils dazu:
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1766 / 1761 USt nicht fällig | 3816 / 3811 USt nicht fällig | Steueranteil je Satz | |
-| 1776 / 1771 Umsatzsteuer | 3806 / 3801 Umsatzsteuer | | Steueranteil je Satz |
-
-Der Steueranteil ist Zahlbetrag mal Steuer durch Bruttobetrag der Rechnung, je Satz gerundet; ein Rundungsrest geht auf den Satz mit der größten Bemessungsgrundlage. Bezahlt ein Kunde in Raten, wird jede Rate so gebucht.
-
-### Beleg buchen
-
-Beim Buchen eines Eingangsbelegs, gebucht auf das Belegdatum. Beschreibung: `Beleg <Rechnungsnummer> · <Lieferant>`. Die Beträge je Satz kommen vom Beleg, Haben rechnet die Steuer nicht nach.
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| Aufwandskonto der Kategorie | Aufwandskonto der Kategorie | netto je Satz | |
-| 1576 / 1571 Vorsteuer | 1406 / 1401 Vorsteuer | Steuer je Satz | |
-| Zahlung „Bank“: 1600 Verbindlichkeiten | Zahlung „Bank“: 3300 Verbindlichkeiten | | brutto |
-| Zahlung „privat“: 1890 Privateinlagen | Zahlung „privat“: 2180 Privateinlagen | | brutto |
-| Zahlung „Kasse“: 1000 Kasse | Zahlung „Kasse“: 1600 Kasse | | brutto |
-
-Ein privat oder bar aus der [Kasse](kasse.md) bezahlter Beleg ist damit erledigt. Ein über die Bank zu zahlender bleibt als Verbindlichkeit offen, bis die Zahlung im Bankabgleich zugeordnet ist. Gutschriften (negative Beträge) drehen die Seiten.
-
-Bist du als Kleinunternehmer eingetragen, entfällt die Vorsteuerzeile: Der Bruttobetrag je Satz geht mit dem Steuerschlüssel `keineVSt` auf das Aufwandskonto. Ob mit oder ohne Vorsteuerabzug gebucht wurde, speichert Haben am Beleg (`documents.vorsteuer_abzug`), damit Voranmeldung und EÜR auch nach einem späteren Wechsel stimmen.
-
-### Zahlung eines Belegs
-
-Beim Zuordnen eines Bankumsatzes zu einem gebuchten Beleg, gebucht auf den Buchungstag. Beschreibung: `Zahlung Beleg <Nummer> · <Lieferant>`.
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1600 Verbindlichkeiten | 3300 Verbindlichkeiten | Zahlbetrag | |
-| 1200 Bank | 1800 Bank | | Zahlbetrag |
-
-### Bankumsätze ohne Rechnung oder Beleg
-
-Im Bankabgleich lassen sich Umsätze ohne Rechnung oder Beleg einer dieser Arten zuordnen; die drei Lohnzahlungen nur über das, was eine festgeschriebene [Lohnabrechnung](#lohnabrechnung) als Verbindlichkeit gebucht hat und noch offen ist (ein Eingang nur, soweit überzahlt). Gebucht wird Bank gegen ein Gegenkonto, auf den Buchungstag. Bei einem Ausgang (negativer Betrag) steht die Bank im Haben, bei einem Eingang im Soll.
-
-| Art | Gegenkonto SKR03 | Gegenkonto SKR04 | Ausgang | Eingang |
-| --- | --- | --- | --- | --- |
-| Privat | 1800 Privatentnahmen bzw. 1890 Privateinlagen | 2100 Privatentnahmen bzw. 2180 Privateinlagen | Entnahme an Bank | Bank an Einlage |
-| Geldtransit (eigenes Konto) | 1360 | 1460 | Geldtransit an Bank | Bank an Geldtransit |
-| Umsatzsteuer an das Finanzamt | 1780 | 3820 | Vorauszahlung an Bank | Bank an Vorauszahlung (Erstattung) |
-| Sondervorauszahlung (Dauerfristverlängerung) | 1781 | 3830 | Sondervorauszahlung an Bank | Bank an Sondervorauszahlung (Erstattung) |
-| Kapitalertragsteuer an das Finanzamt (Ausschüttung, nur GmbH und UG) | 1746 | 3760 | Verbindlichkeit an Bank | Bank an Verbindlichkeit |
-| Kontoführung und Bankgebühren | 4970 | 6855 | Gebühren an Bank | Bank an Gebühren |
-| Mahngebühren und Verzugszinsen | 2650 Sonstige Zinsen und ähnliche Erträge | 7100 | – | Bank an Zinserträge, ohne Umsatzsteuer |
-| Zinserträge (Guthabenzinsen auf ein betriebliches Konto) | 2650 Sonstige Zinsen und ähnliche Erträge | 7100 | – | Bank an Zinserträge, ohne Umsatzsteuer |
-| Steuerzahlung oder Erstattung | nach Steuerart, Bezugsjahr und Teil, siehe [Steuerzahlungen](bank.md#steuerzahlungen) | ebenso | Steuerkonto an Bank | Bank an Steuerkonto |
-| Einnahme oder Ausgabe (Kategorie, Steuersatz) | Erlöse 8400/8300 mit Umsatzsteuer 1776/1771, Kleinunternehmer 8195, Ausgaben auf das Konto der Kategorie, siehe [Auf eine Kategorie buchen](bank.md#auf-eine-kategorie-buchen) | 4400/4300 mit 3806/3801, 4185, Konto der Kategorie | Aufwand an Bank (ohne Vorsteuer), Erlösminderung | Bank an Erlöse und Umsatzsteuer |
-| Darlehen: Auszahlung, Tilgung, Zinsen, Gebühren | Darlehenskonto (0630–0650, 1705–1708), Zinsen 2110/2120/2126, Gebühren 2141, siehe [Darlehen](bank.md#darlehen) | 3150–3170, 3560–3567, 7310/7320/7326, 7355 | Tilgung, Zinsen, Gebühren an Bank | Bank an Darlehen (Auszahlung) |
-| Lohn/Gehalt an Mitarbeiter | 1740 Verbindlichkeiten aus Lohn und Gehalt | 3720 | Verbindlichkeit an Bank | Bank an Verbindlichkeit (Rückzahlung) |
-| Lohnsteuer an das Finanzamt | 1741 Verbindlichkeiten aus Lohn- und Kirchensteuer | 3730 | Verbindlichkeit an Bank | Bank an Verbindlichkeit (Erstattung) |
-| SV-Beiträge an Krankenkasse oder Minijob-Zentrale | 1742 Verbindlichkeiten im Rahmen der sozialen Sicherheit | 3740 | Verbindlichkeit an Bank | Bank an Verbindlichkeit (Erstattung) |
-
-Eine Steuerzahlung trägt Steuerart (`allocations.tax_type`), Bezugsjahr (`tax_year`) und Teil (`tax_item`: Steuer, Zinsen nach § 233a AO, §§ 234, 237 AO oder § 235 AO, Säumnis- oder Verspätungszuschlag); die drei Angaben sind mit der Zuordnung gesperrt und versiegelt, eine Aufhebung übernimmt sie in die Gegenzeile. Kontierung und EÜR folgen daraus (`packages/core/src/steuerzahlung.ts`), Buchungszeilen ohne Steuerschlüssel: Eine Steuerzahlung erzeugt weder Umsatz noch Vorsteuer. In der EÜR (Einzelunternehmen, nach Zahlung) zählt die Umsatzsteuer früherer Jahre als gezahlte bzw. erstattete Umsatzsteuer, Zinsen und Zuschläge zur Umsatzsteuer als übrige Betriebsausgaben, Erstattungszinsen zur Umsatz- und Gewerbesteuer als Einnahme (BFH, Urteil vom 26.09.2025, IV R 16/23); Gewerbesteuer samt Nachzahlungszinsen und Zuschlägen mindert den Gewinn nicht (§ 4 Abs. 5b EStG) und steht wie Hinterziehungszinsen (§ 4 Abs. 5 Satz 1 Nr. 8a EStG) nur nachrichtlich da; private Steuern sind Entnahmen. Der [Abgleich](#abgleich-von-journal-umsatzsteuer-und-eür) vergleicht die Steuerkonten im Journal mit diesen Posten.
-
-Beispiel Bankgebühr von 9,90 € in SKR03:
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 4970 Nebenkosten des Geldverkehrs | 6855 Nebenkosten des Geldverkehrs | 9,90 | |
-| 1200 Bank | 1800 Bank | | 9,90 |
-
-### Zuordnung aufheben
-
-Eine Zuordnung wird nicht gelöscht. Haben legt eine Gegenzeile mit negativem Betrag an (`allocations.reverses_id`) und bucht eine Gegenbuchung mit allen Zeilen der ursprünglichen Buchung, Soll und Haben vertauscht. Sie verweist über `reverses_id` auf die ursprüngliche Buchung, trägt die Beschreibung `Storno: …` und das Datum des Bankumsatzes. Danach ist der Umsatz wieder offen und kann neu zugeordnet werden.
-
-### Eröffnungsbuchungen für offene Posten aus Lexoffice
-
-Beim [Umzug aus Lexoffice](lexoffice.md) lassen sich unbezahlte Rechnungen und Eingangsbelege übernehmen. Erlös bzw. Aufwand stehen schon in den alten Büchern, deshalb bucht Haben gegen den Saldenvortrag, auf den Tag nach dem [Stichtag](lexoffice.md#stichtag), den ersten Tag in Haben (meist den 1. Januar). Übernommen wird, was am Stichtag offen war, auch wenn es danach bezahlt wurde.
-
-Offene Rechnung bei Ist-Versteuerung (die Steuer ist noch nicht angemeldet und wird mit dem Zahlungseingang fällig):
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1400 Forderungen | 1200 Forderungen | brutto | |
-| 1766 / 1761 USt nicht fällig | 3816 / 3811 USt nicht fällig | | Steuer je Satz |
-| 9000 Saldenvorträge | 9000 Saldenvorträge | | netto |
-
-Offene Rechnung bei Soll-Versteuerung (die Steuer ist schon angemeldet):
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 1400 Forderungen | 1200 Forderungen | brutto | |
-| 9000 Saldenvorträge | 9000 Saldenvorträge | | brutto |
-
-Offener Eingangsbeleg (die Vorsteuer ist schon angemeldet):
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 9000 Saldenvorträge | 9000 Saldenvorträge | brutto | |
-| 1600 Verbindlichkeiten | 3300 Verbindlichkeiten | | brutto |
-
-Die spätere Zahlung wird wie jede andere gebucht. Für die Voranmeldung zählt bei Soll-Versteuerung eine übernommene Rechnung nicht noch einmal, ebenso wenig die Vorsteuer eines übernommenen Belegs. Steht schon eine [Eröffnung aus dem DATEV-Stapel](lexoffice.md#eröffnung-aus-dem-datev-stapel-gmbh-und-ug) nach dem Belegdatum, entfällt die Buchung: Der Posten steckt im Saldo der Forderungen bzw. Verbindlichkeiten der Eröffnung. Umgekehrt rechnet der Vorschlag der Eröffnung vorher übernommene Posten heraus.
-
-### Anlagen und AfA
-
-Ein Beleg mit der Kategorie „Anlagegut“ bucht den Nettobetrag auf das Anlagekonto statt in den Aufwand (ohne Vorsteuerabzug den Bruttobetrag). Zum Jahresende bucht **AfA … buchen** je Anlage AfA-Konto an Anlagekonto, beim Abgang zusätzlich den Restbuchwert (2310 bzw. 6895) an Anlagekonto. Übernommene Anlagen bekommen mit der ersten AfA ihre Eröffnung Anlagekonto an 9000. Konten und Beispiele stehen unter [Anlagen und AfA](anlagen.md).
-
-### Pauschalen ohne Beleg
-
-Homeoffice-Tage, Fahrten mit dem Privatfahrzeug und Verpflegungsmehraufwand bucht Haben beim Eintragen als Aufwand an Privateinlage (1890 bzw. 2180):
-
-| Pauschale | SKR03 | SKR04 |
-| --- | --- | --- |
-| Homeoffice-Tagespauschale | 4288 | 6348 |
-| Fahrten mit dem Privatfahrzeug | 4673 | 6673 |
-| Verpflegungsmehraufwand | 4674 | 6674 |
-
-Ein Storno ist eine Gegenbuchung am selben Tag. Sätze und Grenzen stehen unter [Pauschalen](pauschalen.md).
-
-### Lohnabrechnung
-
-Beim Festschreiben einer [Lohnabrechnung](lohn.md#buchung), gebucht auf den letzten Tag des abgerechneten Monats, ohne Steuerschlüssel. Beschreibung: `Lohn <Monat> · <Name>`. Die Konten stehen so im DATEV-Kontenrahmen 2026 (SKR03 Art.-Nr. 11174, SKR04 Art.-Nr. 11175; `LOHN_KONTEN` in `packages/core/src/lohn-buchung.ts`):
-
-| Konto SKR03 | Konto SKR04 | Soll | Haben |
-| --- | --- | --- | --- |
-| 4120 Gehälter, 4124 Geschäftsführergehälter der GmbH-Gesellschafter bzw. 4195 Löhne für Minijobs | 6020, 6024 bzw. 6035 | Brutto | |
-| 4130 Gesetzliche soziale Aufwendungen bzw. im Minijob 4144 Soziale Abgaben für Minijobber | 6110 bzw. 6171 | Anteile des Arbeitgebers, Umlagen U1, U2, Insolvenzgeld | |
-| 4194 Pauschale Steuer für Minijobber | 6036 | Pauschsteuer 2 % | |
-| 1740 Verbindlichkeiten aus Lohn und Gehalt | 3720 | | Auszahlung |
-| 1741 Verbindlichkeiten aus Lohn- und Kirchensteuer | 3730 | | Lohnsteuer, Soli, Kirchensteuer |
-| 1742 Verbindlichkeiten im Rahmen der sozialen Sicherheit | 3740 | | Anteile beider Seiten, Umlagen, im Minijob die Pauschsteuer |
-
-Beispiel Beschäftigter mit 4.000,00 € im Oktober 2026 (Steuerklasse I ohne Kinderfreibetrag, vier Kinder unter 25 in der Pflegeversicherung, Zusatzbeitrag 3,1 %, Umlagen 1,6 % und 0,44 %), SKR04:
-
-| Konto | Soll | Haben |
-| --- | --- | --- |
-| 6020 Gehälter | 4.000,00 | |
-| 6110 Gesetzliche soziale Aufwendungen | 937,60 | |
-| 3720 Verbindlichkeiten aus Lohn und Gehalt | | 2.640,17 |
-| 3730 Verbindlichkeiten aus Lohn- und Kirchensteuer | | 539,83 |
-| 3740 Verbindlichkeiten im Rahmen der sozialen Sicherheit | | 1.757,60 |
-
-Achtung bei 3730: Im SKR04 ist das die Lohnsteuer, im SKR03 „Erhaltene Skonti“. Ein Storno der Abrechnung ist eine Gegenbuchung am selben Tag. Bezahlt werden die Verbindlichkeiten im Bankabgleich ([Bankumsätze ohne Rechnung oder Beleg](#bankumsätze-ohne-rechnung-oder-beleg)).
-
-Für Minijobs nennt der DATEV-Kontenrahmen 2026 eigene Konten (4195, 4194, 4144 bzw. 6035, 6036, 6171), nicht die allgemeinen Aushilfslöhne (4190 bzw. 6030); die E-Bilanz fragt Löhne für Minijobs getrennt ab. Beiträge zur Berufsgenossenschaft (4138 bzw. 6120) bucht die Lohnabrechnung nicht; sie kommen jährlich mit dem Bescheid.
-
-In der EÜR eines Einzelunternehmens zählt nicht diese Buchung, sondern die Zahlung: Lohn, Lohnsteuer und Beiträge sind am Tag der Zuordnung im Bankabgleich „Ausgaben für eigenes Personal“ (Anlage EÜR, Kennzahl E6001801).
+<a id="rechnung-festschreiben"></a><a id="stornorechnung-und-rechnungskorrektur"></a><a id="zahlungseingang-auf-eine-rechnung"></a><a id="beleg-buchen"></a><a id="zahlung-eines-belegs"></a><a id="bankumsätze-ohne-rechnung-oder-beleg"></a><a id="zuordnung-aufheben"></a><a id="eröffnungsbuchungen-für-offene-posten-aus-lexoffice"></a><a id="anlagen-und-afa"></a><a id="pauschalen-ohne-beleg"></a><a id="lohnabrechnung"></a>Was Haben bei jedem Vorgang bucht, von der Rechnung bis zur Lohnabrechnung, steht unter [Buchungssätze](buchhaltung-buchungssaetze.md).
 
 ## Steuerschlüssel und Kennzahlen
 
@@ -403,14 +320,17 @@ Erlös-, Aufwands- und Steuerzeilen tragen einen Steuerschlüssel. Forderungen, 
 | `USt7` | 7 % | 86 | Umsatzsteuer 7 % |
 | `frei` | 0 % | – | Ohne Umsatzsteuer (regulär besteuert) |
 | `RC` | 0 % | 21 | Reverse Charge, Leistung im EU-Ausland |
+| `RC13bBau` | 0 % | 60 | Bauleistung im Inland als Leistender, Kunde schuldet die Steuer (§ 13b Abs. 2 Nr. 4 UStG) |
 | `Drittland` | 0 % | 45 | Nicht steuerbar, Leistungsort im Drittland |
-| `Steuerfrei` | 0 % | 48 | Steuerfrei ohne Vorsteuerabzug |
-| `KU` | 0 % | – | Kleinunternehmer § 19 UStG |
+| `Steuerfrei` | 0 % | 48 (auch bei Ist nach dem Leistungstag, ohne Anzahlungen, siehe [Umsätze ohne Steuer](umsatzsteuer.md#umsätze-ohne-steuer-kz-21-41-43-45-und-48)) | Steuerfrei ohne Vorsteuerabzug |
+| `KU` | 0 % | – (Kz 48 siehe [Umsätze ohne Steuer](umsatzsteuer.md#umsätze-ohne-steuer-kz-21-41-43-45-und-48)) | Kleinunternehmer § 19 UStG |
 | `VSt19` | 19 % | 66 | Vorsteuer 19 % |
 | `VSt7` | 7 % | 66 | Vorsteuer 7 % |
-| `keineVSt` | 0 % | – | Ohne Vorsteuer, auch für Belege von Kleinunternehmern |
+| `VSt16` / `VSt5` | 16 % / 5 % | 66 | Vorsteuer 16 % und 5 % im 2. Halbjahr 2020 (§ 28 UStG) |
+| `VStAndere` | 0,01 bis 25 % | 66 | Vorsteuer zu einem [eigenen Steuersatz](belege.md#eigener-steuersatz), etwa dem Durchschnittssatz nach § 24 UStG |
+| `keineVSt` | 0 % | – | Ohne Vorsteuer, auch für Belege ohne Vorsteuerabzug |
 | `IGL` | 0 % | 41 | Steuerfreie innergemeinschaftliche Lieferung |
-| `Ausfuhr` | 0 % | 43 | Steuerfreie Ausfuhrlieferung |
+| `Ausfuhr` | 0 % | 43 (wie Kz 48) | Steuerfreie Ausfuhrlieferung |
 | `RC13bEU` | 19 % / 7 % | 46 / 47 | Steuerschuld als Leistungsempfänger, Leistung eines Unternehmers aus dem EU-Ausland (§ 13b Abs. 1 UStG) |
 | `RC13bDrittland` | 19 % / 7 % | 84 / 85 | Steuerschuld als Leistungsempfänger, Leistung eines Unternehmers aus dem Drittland (§ 13b Abs. 2 Nr. 1 UStG) |
 | `VSt13b` | 19 % / 7 % | 67 | Vorsteuer aus § 13b |
@@ -418,27 +338,30 @@ Erlös-, Aufwands- und Steuerzeilen tragen einen Steuerschlüssel. Forderungen, 
 | `VStIGE` | 19 % / 7 % | 61 | Vorsteuer aus innergemeinschaftlichem Erwerb |
 | `EUSt` | – | 62 | Entstandene Einfuhrumsatzsteuer (Bescheid des Zolls) |
 
-Ab dem Stichjahr ergibt diese Zuordnung die Kennzahlen der Voranmeldung. Woher die Werte davor kommen, wie die Gegenprobe rechnet und wie Kz 83 entsteht, steht unter [Wie die Kennzahlen entstehen](umsatzsteuer.md#wie-die-kennzahlen-entstehen) und [Rundung und Kz 83](umsatzsteuer.md#rundung-und-kz-83).
+Diese Zuordnung ergibt die Kennzahlen der Voranmeldung. Was die einzelnen Vorgänge beitragen und wie Kz 83 entsteht, steht unter [Wie die Kennzahlen entstehen](umsatzsteuer.md#wie-die-kennzahlen-entstehen) und [Rundung und Kz 83](umsatzsteuer.md#rundung-und-kz-83).
 
 Regulär besteuerte Umsätze zu 0 % (Schlüssel `frei`) meldet Haben nicht; die Vorprüfung weist darauf hin, damit sie an der Rechnung als Reverse Charge, Drittland oder steuerfrei eingestellt werden können, falls das zutrifft.
 
 ## Die Seite „Buchungen“
 
-Unter **Buchungen** steht das Journal je Monat, neueste zuerst, mit Pfeilen zum Vor- und Folgemonat. Jede Buchung ist eine Zeile:
-- Datum und Herkunft („Rechnung“, „Beleg“, „Bank“, „Anlage“, „Pauschale“, „Kasse“, „Ausbuchung“, „Lohn“, „Manuell“ (in GmbH und UG immer, im Einzelunternehmen ab dem Stichjahr), „Import“ (aus dem [Datenimport](belegimport.md)), in GmbH und UG „Eröffnung“ und „Ausschüttung“, oder „Gegenbuchung“). Ein Klick auf die Herkunft öffnet den Vorgang.
+Unter **Buchungen** steht das Journal je Monat, neueste zuerst. Monat und Jahr wählst du rechts im Kopf, die Pfeile daneben blättern zum Vor- und Folgemonat; die Filter bleiben dabei stehen. Jede Buchung ist eine Zeile:
+
+- Datum und Herkunft („Rechnung“, „Beleg“, „Verrechnung“, „Bank“, „Anlage“, „Pauschale“, „Kasse“, „Ausbuchung“, „Vorsteuerfreigabe“ (Vorsteuer eines Belegs mit Leistungsdatum nach dem Belegdatum, [Vorsteuer (Kz 66)](umsatzsteuer.md#vorsteuer-kz-66), und Steuer nach § 13b mit Leistung nach dem Belegmonat, [§ 13b als Leistungsempfänger](umsatzsteuer.md#-13b-als-leistungsempfänger)), „Zahlung zum Beleg“ ([bar oder privat bezahlt, früher gebucht](buchhaltung-buchungssaetze.md#zahlung-zum-beleg)), „Lohn“, „Manuell“, „Import“ (aus dem [Datenimport](belegimport.md)), in GmbH und UG „Eröffnung“ und „Ausschüttung“, oder „Gegenbuchung“). Ein Klick auf die Herkunft öffnet den Vorgang, bei „Bank“ den Umsatz im [Bankabgleich](bank.md). Bei der Steuerberatung stehen „Bank“ und „Anlage“ nur als Text, weil sie diese Seiten nicht öffnen kann.
 - Buchungstext.
 - Soll- und Habenkonto, jeweils das größte. Weitere Konten stehen als „+n“ daneben.
 - Betrag und Steuerschlüssel.
 
 Der Pfeil links klappt alle Buchungszeilen mit Soll, Haben und Steuerschlüssel auf.
 
-Darüber lässt sich nach Herkunft, Kontonummer und Text filtern. Unten stehen die Zahl der Buchungen und ihre Summe.
+Darüber lässt sich nach Text, Herkunft und dem Anfang der Kontonummer filtern; zur Wahl stehen nur Herkünfte, die im Monat vorkommen. Rechts daneben steht, wie viele Buchungen passen, unten ihre Summe. Die Filter stehen in der Adresse und bleiben beim Blättern zum Vor- oder Folgemonat stehen.
 
-Gebucht wird über Rechnungen, Belege, Bank, Kasse, Anlagen, Pauschalen, Ausbuchungen und Lohnabrechnungen; mit [manuellen Buchungen](#manuelle-und-freie-buchungen) in GmbH und UG immer, im Einzelunternehmen ab dem Stichjahr; in einer GmbH oder UG zusätzlich mit der [Eröffnung](#saldenvortrag-und-eröffnung-gmbh-und-ug) und [Ausschüttungen](#gewinnausschüttung-gmbh-und-ug). Ein Klick auf eine Kontonummer öffnet das Kontenblatt des Monats.
+Der Weg zurück geht auch: Eine festgeschriebene Rechnung nennt unter **Angaben** bei **Im Journal** ihre Buchungen, ein gebuchter Beleg hinter „Im Journal:“ seine Buchung und die der [Vorsteuerfreigabe](umsatzsteuer.md#vorsteuer-kz-66) bzw. der [Zahlung zum Beleg](buchhaltung-buchungssaetze.md#zahlung-zum-beleg), eine Zuordnung im Bankabgleich ihre Buchung unter **Zugeordnet**. Ein Klick auf „Buchung vom …“ öffnet das Journal des Monats, hebt die Zeile hervor und rollt zu ihr. Gegenbuchungen, etwa nach der Aufhebung einer Zuordnung oder dem Storno eines Belegs, stehen daneben als „Gegenbuchung vom …“. Eine Bankzahlung führt von der Rechnung und vom gebuchten Beleg unter **Zahlungen** auf ihren Umsatz, dort steht ihre Buchung.
+
+Gebucht wird über Rechnungen, Belege, Bank, Kasse, Anlagen, Pauschalen, Ausbuchungen und Lohnabrechnungen; mit [manuellen Buchungen](#manuelle-und-freie-buchungen); in einer GmbH oder UG zusätzlich mit der [Eröffnung](gmbh-abschluss.md#saldenvortrag-und-eröffnung-gmbh-und-ug) und [Ausschüttungen](gmbh-abschluss.md#gewinnausschüttung-gmbh-und-ug). Ein Klick auf eine Kontonummer öffnet das Kontenblatt des Monats.
 
 ## Manuelle und freie Buchungen
 
-Auf der Seite **Buchungen** steht der Knopf **Buchung erfassen**. Damit buchst du Soll an Haben auf frei gewählten Konten. In GmbH und UG geht das immer, im Einzelunternehmen ab dem Stichjahr, wenn Voranmeldung und EÜR aus dem Journal rechnen ([Abgleich](#abgleich-von-journal-umsatzsteuer-und-eür)). Davor rechnet die Anlage EÜR aus Rechnungen, Belegen und Zahlungen, eine Buchung nur im Journal käme dort nicht an. Beispiele in GmbH und UG:
+Auf der Seite **Buchungen** steht der Knopf **Buchung erfassen**. Damit buchst du Soll an Haben auf frei gewählten Konten. Voranmeldung und EÜR rechnen aus dem Journal und zählen die Buchung deshalb mit. Beispiele in GmbH und UG:
 
 | Vorgang | SKR03 | SKR04 |
 | --- | --- | --- |
@@ -446,11 +369,13 @@ Auf der Seite **Buchungen** steht der Knopf **Buchung erfassen**. Damit buchst d
 | Auslagen des Gesellschafters in ein längerfristiges Darlehen umwandeln | 0730 an 0740 Verbindlichkeiten gegenüber Gesellschaftern, Restlaufzeit 1 bis 5 Jahre | 3510 an 3514 |
 | Falsche Kontierung umbuchen | neues an altes Aufwandskonto | ebenso |
 
-Eine Zeile hat ein Konto mit vier Ziffern und einen Betrag im Soll oder im Haben, bis zu 20 Zeilen je Buchung; Soll und Haben müssen gleich sein. Die Kontobezeichnung erscheint, wenn Haben das Konto kennt.
+Im Einzelunternehmen braucht der Bank-Anfangsbestand keine Buchung für die EÜR ([§ 4 Abs. 3 EStG](https://www.gesetze-im-internet.de/estg/__4.html), [§ 11 EStG](https://www.gesetze-im-internet.de/estg/__11.html)). Wenn der letzte Import oder Abruf einen Endsaldo liefert, zeigt Haben ihn unter [Bank](bank.md) auf der Karte des Kontos.
+
+Eine Zeile hat ein Konto mit vier Ziffern und einen Betrag im Soll oder im Haben, bis zu 20 Zeilen je Buchung; Soll und Haben müssen gleich sein. Ins Kontofeld tippst du die Nummer oder einen Teil der Bezeichnung, etwa „kapital“; die Liste zeigt die passenden Konten mit Nummer, Pfeiltasten und Enter oder ein Klick übernehmen die Nummer. Die Kontobezeichnung erscheint, wenn Haben das Konto kennt.
 
 Im Einzelunternehmen steht neben einem Erfolgskonto nur ein Privatkonto, etwa eine Ausgabe ohne Beleg, privat bezahlt (Aufwand an Privateinlagen). Jedes Erfolgskonto braucht eine Zeile der Anlage EÜR; Zahlungen gehen über Bank oder Kasse.
 
-**Mit Steuerschlüssel (freie Buchung).** Ab dem Stichjahr kann eine Zeile einen Steuerschlüssel tragen, wie bei DATEV ([Entwurfsentscheidungen](architektur.md#entwurfsentscheidungen)):
+**Mit Steuerschlüssel (freie Buchung).** Eine Zeile kann einen Steuerschlüssel tragen, wie bei DATEV ([Entwurfsentscheidungen](architektur.md#entwurfsentscheidungen)):
 
 | Steuerschlüssel | Erlöskonto SKR03 | SKR04 | Voranmeldung |
 | --- | --- | --- | --- |
@@ -463,10 +388,10 @@ Im Einzelunternehmen steht neben einem Erfolgskonto nur ein Privatkonto, etwa ei
 - **Keine Vorsteuer:** Eine freie Buchung ist ein Eigenbeleg, der Vorsteuerabzug braucht eine Rechnung (§ 15 Abs. 1 Nr. 1 Satz 2 UStG). Dafür gibt es [Belege](belege.md), auch privat bezahlt.
 - **Als Kleinunternehmer** gibt es keinen Steuerschlüssel (§ 19 Abs. 1 UStG).
 - **Datum:** nicht in einem gemeldeten Zeitraum, also nicht nach einer gesendeten Voranmeldung des Monats oder Quartals, einer gesendeten Jahreserklärung oder einem abgeschlossenen Jahr; das gilt auch für jede manuelle Buchung im Einzelunternehmen.
-- Voranmeldung und EÜR zählen die Buchung aus dem Journal; im [Abgleich](#abgleich-von-journal-umsatzsteuer-und-eür) zählt die Gegenprobe sie aus der festgeschriebenen Buchung selbst, denn ein Nebenbuch hat sie nicht.
-- **Sachentnahme:** Entnehmt ihr Waren oder Gegenstände des Betriebs für private Zwecke (unentgeltliche Wertabgabe, § 3 Abs. 1b UStG), bucht ihr Privat an das Konto der Sachentnahme mit Steuerschlüssel: SKR03 8910 (19 %) bzw. 8915 (7 %), SKR04 4620 bzw. 4610 (eine Zeit lang buchte Haben die 7 % in SKR04 auf 4630; was dort steht, zählt weiter als Sachentnahme, neu bebuchen lässt sich 4630 nicht). Als Betrag den Wert der Entnahme brutto: den Einkaufspreis zum Zeitpunkt der Entnahme bzw. die Selbstkosten zuzüglich Umsatzsteuer (§ 10 Abs. 4 Nr. 1 UStG). In der Voranmeldung zählt das Netto in Kz 81 bzw. 86, in der Anlage EÜR in der Zeile „Sonstige Sach-, Nutzungs- und Leistungsentnahmen“ (§ 6 Abs. 1 Nr. 4 Satz 1 EStG), die Umsatzsteuer darauf bei der vereinnahmten Umsatzsteuer. Ohne Steuerschlüssel lassen sich diese Konten nicht bebuchen; als Kleinunternehmer gibt es die Buchung deshalb nicht.
+- Voranmeldung und EÜR zählen die Buchung aus dem Journal; die [Verprobung](#abgleich-im-journal) prüft ihre Steuer wie jede andere.
+- **Sachentnahme:** Entnehmt ihr Waren oder Gegenstände des Betriebs für private Zwecke (unentgeltliche Wertabgabe, § 3 Abs. 1b UStG), bucht ihr Privat an das Konto der Sachentnahme mit Steuerschlüssel: SKR03 8910 (19 %) bzw. 8915 (7 %), SKR04 4620 bzw. 4610 (zum früheren Konto 4630 im SKR04 siehe [Neue Ausgabe des Kontenrahmens](#neue-ausgabe-des-kontenrahmens)). Als Betrag den Wert der Entnahme brutto: den Einkaufspreis zum Zeitpunkt der Entnahme bzw. die Selbstkosten zuzüglich Umsatzsteuer (§ 10 Abs. 4 Nr. 1 UStG). In der Voranmeldung zählt das Netto in Kz 81 bzw. 86, in der Anlage EÜR in der Zeile „Sonstige Sach-, Nutzungs- und Leistungsentnahmen“ (§ 6 Abs. 1 Nr. 4 Satz 1 EStG), die Umsatzsteuer darauf bei der vereinnahmten Umsatzsteuer. Ohne Steuerschlüssel lassen sich diese Konten nicht bebuchen; als Kleinunternehmer gibt es die Buchung deshalb nicht.
 
-Nicht bebuchbar sind die Konten, die ein Nebenbuch führt, weil eine Buchung daran vorbei den Abgleich zwischen Nebenbuch und Journal bräche:
+Nicht bebuchbar sind die Konten, die ein Nebenbuch führt, weil eine Buchung daran vorbei Nebenbuch und Journal auseinanderbrächte:
 
 | Konten | Nebenbuch |
 | --- | --- |
@@ -480,218 +405,25 @@ Nicht bebuchbar sind die Konten, die ein Nebenbuch führt, weil eine Buchung dar
 | Klasse 9 (Saldenvorträge, statistische Konten) | – |
 | Privatkonten (SKR03 1800–1899, SKR04 2100–2199) | gibt es in GmbH und UG nicht |
 
-Das Formular zeigt beim Tippen, was fehlt; der Server prüft beim Buchen dasselbe noch einmal. Das Datum darf nicht in der Zukunft liegen. Die Buchung ist sofort festgeschrieben und versiegelt wie jede andere (Herkunft „Manuell“); sie steht im Journal, in der Saldenliste, im Jahresexport und im DATEV-Export. Korrigiert wird mit **Stornieren** in den aufgeklappten Buchungszeilen: Die Gegenbuchung steht am selben Tag, damit sich beide im selben Zeitraum aufheben. Steuerschlüssel und Bemessungsgrundlagen dreht sie mit. Ist der Zeitraum einer freien Buchung schon gemeldet oder der Kontenrahmen inzwischen ein anderer, steht der Storno am Tag des Stornos, mit den Konten derselben Rolle im neuen Kontenrahmen.
+Das Formular zeigt beim Tippen, was fehlt. Nach **Buchen** steht ein Fehler unter seiner Zeile, etwa zum Konto oder zum Betrag, und das Feld ist markiert; was die ganze Buchung betrifft, steht unter der Tabelle, was nur aus den Fehlern der Zeilen folgt, etwa Soll und Haben ungleich, aber erst, wenn die Zeilen stimmen. Der Server prüft beim Buchen dasselbe noch einmal. Das Datum darf nicht in der Zukunft liegen. Die Buchung ist sofort festgeschrieben und versiegelt wie jede andere (Herkunft „Manuell“); sie steht im Journal, in der Saldenliste, im Jahresexport und im DATEV-Export. Korrigiert wird mit **Stornieren** in den aufgeklappten Buchungszeilen: Die Gegenbuchung steht am selben Tag, damit sich beide im selben Zeitraum aufheben. Steuerschlüssel und Bemessungsgrundlagen dreht sie mit. Ist der Zeitraum einer freien Buchung schon gemeldet oder der Kontenrahmen inzwischen ein anderer, steht der Storno am Tag des Stornos, mit den Konten derselben Rolle im neuen Kontenrahmen.
 
-## Saldenvortrag und Eröffnung (GmbH und UG)
+## GmbH und UG
 
-Eine GmbH oder UG bilanziert: Ihre Bestandskonten laufen über den Jahreswechsel weiter. Haben trägt deshalb in der Saldenliste, im Kontenblatt und in den Kacheln der Seite **Konten** zum 1. Januar vor:
-
-- **Bestandskonten** (Anlagen, Bank, Kasse, Forderungen, Verbindlichkeiten, Steuern, Eigenkapital, Gesellschafter) mit ihrem Saldo aus allen Vorjahren.
-- **Erfolgskonten** (Erlöse und Aufwand) beginnen bei null. Ihr Ergebnis aus den Vorjahren steht als Gewinnvortrag (Saldo im Haben) bzw. Verlustvortrag vor Verwendung (im Soll) im Eigenkapital, bis eine Buchung es verwendet, etwa für eine Ausschüttung.
-
-| Konto | SKR03 | SKR04 |
-| --- | --- | --- |
-| Gewinnvortrag vor Verwendung | 0860 | 2970 |
-| Verlustvortrag vor Verwendung | 0868 | 2978 |
-
-Die Summe aller Vorträge ist null wie im Journal. Bestandskonten sind nach DATEV im SKR04 die Klassen 0 bis 3, im SKR03 die Klassen 0, 1 und 7 sowie 3970 bis 3989 (Bestände; 3990 „Verrechnete Stoffkosten“ ist wieder Aufwand); die Klasse 9 trägt ebenfalls vor. Diese Einteilung ist gegen den DATEV-Kontenrahmen 2026 geprüft: Ein Konto hat dort genau dann einen Bilanzposten, wenn es ein Bestandskonto ist, ausgenommen die Konten der Ergebnisverwendung (SKR03 2795 bis 2868, SKR04 7700 bis 7751).
-
-Alle vier Konten stehen so im DATEV-Kontenrahmen 2026.
-
-Der Vortrag ist berechnet, nicht gebucht: Bucht jemand nachträglich ins Vorjahr (eine Rechnung vom 31.12., eine Abschlussbuchung), stimmt der Vortrag sofort wieder. Vorgetragen wird im Kontenrahmen der Firmendaten; bei GmbH und UG ist er deshalb ab der ersten Buchung fest (`0101_kontenrahmen_kapg.sql`). Im Einzelunternehmen mit EÜR beginnt jedes Jahr bei null wie bisher. Den DATEV-Export betrifft der Vortrag nicht; den Saldenvortrag in DATEV übernimmt die Steuerberatung aus dem Vorjahr.
-
-**Eröffnungsbuchung:** Beginnt die Buchhaltung der GmbH nicht in Haben, übernimmst du die Bestände der bisherigen Buchhaltung mit **Buchung erfassen › Eröffnungsbuchung**. Sie steht am 1. Januar des ersten Jahres in Haben und bucht nur Bestandskonten, dazu den Kontostand der Bank und 9000 Saldenvorträge, zum Beispiel:
-
-| | SKR03 | SKR04 |
-| --- | --- | --- |
-| Bank an Saldenvorträge | 1200 an 9000 | 1800 an 9000 |
-| Saldenvorträge an Gezeichnetes Kapital, Gewinnvortrag, Gesellschafter | 9000 an 0800, 0860, 0730 | 9000 an 2900, 2970, 3510 |
-
-Offene Rechnungen und Belege übernimmst du einzeln über den [Umzug](lexoffice.md) (Forderung bzw. Verbindlichkeit an 9000), Anlagen über das [Anlagenverzeichnis](anlagen.md), die Kasse über das Kassenbuch. Sind alle Bestände übernommen, ist 9000 ausgeglichen.
-
-**Eröffnung aus dem DATEV-Stapel:** Liegt der Buchungsstapel der bisherigen Buchhaltung im Archiv, schlägt Haben auf derselben Seite die ganze Eröffnung aus der Schlussbilanz des letzten Stapeljahres vor, mit allen Bestandskonten einschließlich Bank, Kasse, Forderungen, Verbindlichkeiten, Umsatzsteuer und Anlagen; gebucht wird sie erst nach deiner Bestätigung. Die Lockerung gilt nur für diesen Vorschlag, den Haben beim Buchen selbst neu rechnet; die Eröffnung von Hand bleibt auf Bestandskonten ohne Nebenbuch, Bank und 9000 beschränkt. Wie offene Posten, Umsatzsteuer und Kasse dabei behandelt werden, steht unter [Eröffnung aus dem DATEV-Stapel](lexoffice.md#eröffnung-aus-dem-datev-stapel-gmbh-und-ug). Ist sie gebucht, lehnt Haben eine weitere Eröffnung von Hand ab. In der Saldenliste stehen Eröffnungsbuchungen in der Spalte Eröffnung, im Journal mit der Herkunft „Eröffnung“.
-
-Gibt es vor dem 1. Januar schon Buchungen in Haben, lehnt Haben eine Eröffnung ab; die Salden trägt es dann selbst vor. Umgekehrt lässt sich nach einer Eröffnung nichts mehr davor buchen, auch kein rückdatierter Beleg, sonst zählten die übernommenen Salden doppelt.
-
-## Jahresabschluss (GmbH und UG)
-
-Unter **Buchhaltung › Jahresabschluss** zeigt Haben für eine GmbH oder UG Bilanz und Gewinn- und Verlustrechnung eines Jahres in der Form einer Kleinstkapitalgesellschaft (§ 267a HGB):
-
-- **Bilanz** nur mit den Posten, die in § 266 Abs. 2 und 3 HGB Buchstaben tragen (§ 266 Abs. 1 Satz 4): Anlagevermögen, Umlaufvermögen, Rechnungsabgrenzung; Eigenkapital, Rückstellungen, Verbindlichkeiten, Rechnungsabgrenzung. Jeder Posten klappt die Konten auf, die in ihm stehen.
-- **GuV** nach § 275 Abs. 5 HGB: Umsatzerlöse, sonstige Erträge, Materialaufwand, Personalaufwand, Abschreibungen, sonstige Aufwendungen, Steuern und als Ergebnis Jahresüberschuss oder Jahresfehlbetrag. Zinserträge zählen zu den sonstigen Erträgen, Zinsaufwand zu den sonstigen Aufwendungen.
-
-Die Salden sind die der [Saldenliste](#die-seite-konten) zum 31.12., mit Vortrag. Das Jahresergebnis steht im Eigenkapital. Ein Konto des Umlaufvermögens mit Haben-Saldo (überzogene Bank, Umsatzsteuer-Zahllast) steht unter den Verbindlichkeiten, eine Verbindlichkeit mit Soll-Saldo (der Gesellschafter schuldet der GmbH) im Umlaufvermögen.
-
-**Zuordnung der Konten:** Jedes Konto gehört nach seinem Kontenbereich zu einem Posten (`packages/core/src/hgb.ts`). Die Bereiche sind aus dem DATEV-Kontenrahmen 2026 erzeugt (SKR03 Art.-Nr. 11174, SKR04 Art.-Nr. 11175): je Konto der Bilanz- bzw. GuV-Posten, den DATEV in der linken Spalte nennt, verdichtet auf die Ebene der Kleinstkapitalgesellschaft. Nennt DATEV zwei Posten („Sonstige Verbindlichkeiten oder Sonstige Vermögensgegenstände“), gilt der zweite bei umgekehrtem Saldo: Die überzogene Bank steht unter den Verbindlichkeiten, „Umsatzsteuer nicht fällig“ mit Haben-Saldo unter den Steuerrückstellungen, mit Soll-Saldo unter den sonstigen Vermögensgegenständen, das Gesellschafter-Verrechnungskonto je nach Saldo unter den Verbindlichkeiten oder Forderungen. Anlagevermögen gibt es nur in Klasse 0; gleichnamige Posten in Klasse 1 sind Umlaufvermögen. Erhaltene Anzahlungen, die DATEV offen von den Vorräten absetzt (SKR03 1722, SKR04 1190), stehen mit negativem Betrag im Umlaufvermögen; abgeführte Gewinne (Gewinngemeinschaft, Gewinnabführungsvertrag, stille Beteiligung) sind sonstige Aufwendungen. Jedes Konto, das Haben selbst bebucht, hat einen Posten. Keinen Posten haben Sonderposten und die Konten der Ergebnisverwendung (Einstellungen in Rücklagen, Ertrag aus Kapitalherabsetzung, Ausschüttung), die nach dem Jahresergebnis stehen; solche Konten und nicht ausgeglichene Vortragskonten (9000) nennt die Seite unter **Offene Punkte**, statt sie still wegzulassen.
-
-### Vermerke unter der Bilanz
-
-Unter den Posten stehen Vermerke, die das Gesetz auch der Kleinstkapitalgesellschaft nicht erlässt; ohne Anhang gehören sie in die Bilanz (`packages/core/src/bilanzvermerke.ts`):
-
-- **Restlaufzeiten** ([§ 268 HGB](https://www.gesetze-im-internet.de/hgb/__268.html)): beim Umlaufvermögen die Forderungen mit einer Restlaufzeit von mehr als einem Jahr (Abs. 4 Satz 1), bei den Verbindlichkeiten die Beträge mit einer Restlaufzeit bis zu einem Jahr und von mehr als einem Jahr (Abs. 5 Satz 1). [§ 274a HGB](https://www.gesetze-im-internet.de/hgb/__274a.html) befreit kleine und Kleinstkapitalgesellschaften nur von Satz 2 bzw. Satz 3, den Erläuterungen im Anhang.
-- **Gegenüber Gesellschaftern** ([§ 42 Abs. 3 GmbHG](https://www.gesetze-im-internet.de/gmbhg/__42.html)): Ausleihungen, Forderungen und Verbindlichkeiten gegenüber Gesellschaftern sind gesondert auszuweisen oder im Anhang anzugeben; stehen sie unter anderen Posten, ist das zu vermerken. Die Kleinst-Bilanz fasst sie mit den übrigen zusammen, also stehen darunter „davon Ausleihungen an Gesellschafter“, „davon Forderungen gegen Gesellschafter“ und „davon gegenüber Gesellschaftern“. Dazu zählen das Gesellschafter-Verrechnungskonto und die Gesellschafterkonten des DATEV-Kontenrahmens (SKR03 0580–0582, 0730–0755, 1381–1383, 1490–1495, 1507–1508, 1650–1658, 1665–1668; SKR04 0960–0961, 1250–1255, 1307–1309, 1330–1335, 3340–3348, 3510–3519, 3640–3643), nicht stille Gesellschafter. Diese Vermerke rechnet Haben aus den Salden.
-
-**Restlaufzeiten bestätigen:** Die Restlaufzeit steht nicht in jeder Buchung. Die Seite **Jahresabschluss** zeigt deshalb den Abschnitt **Restlaufzeiten** mit jedem Konto, das eine Forderung (Position unter den Forderungen der E-Bilanz) oder eine Verbindlichkeit ist, mit Betrag und dem Teil, der mehr als ein Jahr läuft:
-
-- **Fest** ist der Teil bei Konten, deren Name im DATEV-Kontenrahmen die Restlaufzeit nennt (etwa SKR03 0631/SKR04 3151 „Verbindlichkeiten gegenüber Kreditinstituten – Restlaufzeit bis 1 Jahr“, 0640/3160 „1 bis 5 Jahre“), und bei Konten, deren Saldo auf der Gegenseite den Posten mindert.
-- **Vorgeschlagen** wird für Forderungen und Verbindlichkeiten aus Lieferungen und Leistungen, was an offenen Rechnungen bzw. gebuchten Belegen erst mehr als ein Jahr nach dem Stichtag fällig ist (ausgestellt bis zum Stichtag, nicht bis dahin storniert, abzüglich der bis dahin zugeordneten Zahlungen und Ausbuchungen wie Skonto oder Forderungsausfall; eine Korrekturrechnung mindert den Betrag wie in den offenen Posten). Für alle anderen Konten, auch das Gesellschafter-Verrechnungskonto, kennt Haben keine Laufzeit und schlägt 0 vor: Ohne vereinbarte Zeit ist eine Leistung sofort fällig ([§ 271 Abs. 1 BGB](https://www.gesetze-im-internet.de/bgb/__271.html)). Für ein Darlehen oder eine Stundung trägst du den Teil ein, der erst nach dem 31.12. des Folgejahres fällig ist.
-
-Hat die Bilanz eine Vorjahresspalte, steht der Vorjahresstichtag darunter; was du für das Vorjahr bestätigt hast, gilt dort schon. **Restlaufzeiten bestätigen** speichert beides für das Jahr (Tabelle `residual_terms`, mit Änderungsprotokoll). Bestätige nach den Abschlussbuchungen; ändert sich danach ein Betrag, etwa durch eine Buchung ins Jahr, sagt die Seite, dass neu zu bestätigen ist. Ohne bestätigte Restlaufzeiten fehlen sie unter der Bilanz und in der E-Bilanz, und die Bilanz zur Hinterlegung lässt sich nicht herunterladen.
-
-> [!WARNING]
-> Bilanz und GuV sind ein **Entwurf für die Steuerberatung**. Die Rückstellungen für Körperschaft- und Gewerbesteuer rechnet und bucht Haben ([unten](#körperschaft--und-gewerbesteuer-gmbh-und-ug)); andere Abschlussbuchungen wie Abschlusskosten, Rechnungsabgrenzung und Wertberichtigungen erfasst ihr vorher als [manuelle Buchung](#manuelle-und-freie-buchungen). Die Bilanz zur Hinterlegung beim Unternehmensregister erstellt Haben aus denselben Zahlen ([unten](#hinterlegung-beim-unternehmensregister-gmbh-und-ug)).
-
-**Jahr abschließen:** Wenn die Steuerberatung den Abschluss freigegeben hat, schließt der Knopf **‹Jahr› abschließen** (etwa „2025 abschließen“) im Abschnitt **Jahr abschließen** das Jahr ab, nach einer Rückfrage mit Häkchen. Vorher muss das Jahr vorbei sein, die AfA aller Anlagen gebucht und jeder Beleg mit Datum im Jahr gebucht. Danach:
-
-- nimmt das Jahr keine Buchung mehr an, auch keine Gegenbuchung. Das prüft das Hauptbuch und, auch für Schreiber an Haben vorbei, ein Trigger der Datenbank (`0098_jahresabschluss_trigger.sql`). Rückgängig machen lässt sich der Abschluss nicht; `year_closings` ist nur anhängbar.
-- hält Haben Zahl und Prüfwert der Buchungen des Jahres fest: SHA-256 über ID und Inhalt jeder Buchung samt Zeilen, gerechnet wie ihr Siegel. Die Seite rechnet ihn bei jedem Aufruf aus den aktuellen Daten nach und zeigt, ob die Buchungen seitdem unverändert sind. Der Abschluss selbst steht mit Prüfwert im Änderungsprotokoll und damit in der Hash-Kette.
-
-Fehler im abgeschlossenen Jahr korrigiert ihr im laufenden Jahr, wie es das Handelsrecht vorsieht.
-
-Im Einzelunternehmen gehen [manuelle Buchungen](#manuelle-und-freie-buchungen) erst ab dem Stichjahr, wenn die Anlage EÜR aus dem Journal rechnet; davor käme eine Umbuchung im Journal in ihr nicht an.
-
-## Hinterlegung beim Unternehmensregister (GmbH und UG)
-
-Eine Kleinstkapitalgesellschaft (§ 267a HGB) muss ihren Jahresabschluss nicht offenlegen, sondern kann nur die Bilanz beim Unternehmensregister hinterlegen (§ 326 Abs. 2 HGB). Dritte sehen sie dann nur auf Antrag und gegen Gebühr. Die Frist endet ein Jahr nach dem Bilanzstichtag, für 2025 also am 31.12.2026 (§ 325 Abs. 1a HGB); wer sie versäumt, riskiert ein Ordnungsgeld (§ 335 HGB).
-
-Auf der Seite **Jahresabschluss** eines vergangenen Jahres erstellt Haben dafür unter **Hinterlegung beim Unternehmensregister** die Bilanz als PDF. Die Seite nennt die Frist und weist darauf hin, solange das Jahr nicht abgeschlossen ist: Hinterlegt wird erst, wenn die Steuerberatung den Abschluss freigegeben hat, die Gesellschafter ihn festgestellt haben und das Jahr in Haben abgeschlossen ist. Danach ändert keine Buchung mehr die Zahlen.
-
-**Was auf dem Blatt steht** (`packages/core/src/hinterlegung.ts`):
-
-- **Firma, Sitz, Registergericht und Registernummer** (§ 264 Abs. 1a HGB) aus den [Firmendaten](einrichtung.md#firmendaten). Fehlen Registergericht oder Registernummer, ist der Download gesperrt und die Seite sagt, was fehlt.
-- **Die Bilanz** in der verkürzten Form wie oben, mit der **Spalte des Vorjahres** (§ 265 Abs. 2 HGB). Die Vorjahreszahlen sind die Salden zum 1. Januar, also die Schlussbilanz des Vorjahres, ob in Haben vorgetragen oder per Eröffnungsbuchung übernommen; was im Jahr gegen 9000 Saldenvorträge übernommen ist (offene Posten aus dem Umzug, Anlagen), zählt dazu. Gibt es zum 1. Januar keine Salden (erstes Geschäftsjahr), fehlt die Spalte, und die Seite sagt das. Posten ohne Betrag in beiden Jahren entfallen (§ 265 Abs. 8 HGB), das Eigenkapital steht immer da.
-- **Vermerke** unter Umlaufvermögen, Anlagevermögen und Verbindlichkeiten zu Restlaufzeiten und gegenüber Gesellschaftern, in beiden Spalten ([oben](#vermerke-unter-der-bilanz)). Solange die Restlaufzeiten nicht bestätigt sind, ist der Download gesperrt und die Seite sagt, für welchen Stichtag sie fehlen.
-- Ist das Eigenkapital durch Verluste aufgebraucht, steht das Eigenkapital mit 0,00 und der Rest als **Nicht durch Eigenkapital gedeckter Fehlbetrag** am Schluss der Aktivseite (§ 268 Abs. 3 HGB).
-- **Angaben unter der Bilanz**, die den Anhang ersetzen (§ 264 Abs. 1 Satz 5 HGB): Haftungsverhältnisse (§ 268 Abs. 7, § 251 HGB), etwa Bürgschaften für Dritte, und Vorschüsse und Kredite an Geschäftsführer (§ 285 Nr. 9 Buchst. c HGB). Vorgewählt ist jeweils „Keine“; gibt es welche, wählst du „Ja, folgende“ und schreibst sie so, wie sie unter der Bilanz stehen sollen. Haben übernimmt den Text unverändert und erfindet nichts. Die dritte Angabe des Gesetzes, eigene Aktien, betrifft nur die Aktiengesellschaft.
-- **Tag der Feststellung** durch die Gesellschafter (§ 46 Nr. 1 GmbHG), Pflicht nach § 328 Abs. 1a und 5 HGB; er muss nach dem Stichtag liegen und darf nicht in der Zukunft liegen.
-- Den Hinweis, dass die Gesellschaft eine Kleinstkapitalgesellschaft ist und keinen Anhang aufstellt.
-
-Die GuV gehört nicht zur Hinterlegung. Die Angaben unter der Bilanz und der Tag der Feststellung werden nicht gespeichert; das PDF entsteht beim Herunterladen (`/api/hinterlegung/<jahr>`).
-
-**Einreichen:** Das PDF lädst du auf der [Publikations-Plattform](https://www.publikations-plattform.de) als Hinterlegungsauftrag an das Unternehmensregister hoch. Für Geschäftsjahre ab 2022 gelten dafür die [Allgemeinen Nutzungsbedingungen für das Unternehmensregister](https://www.publikations-plattform.de/order/D088.pdf), nicht mehr die AGB des Bundesanzeigers für die Hinterlegung (D089), die nur noch frühere Geschäftsjahre betreffen.
-
-- **Formate:** Direkt angenommen wird XML/XBRL nach dem Schema oder dem Webformular des Bundesanzeiger Verlags. Word, RTF, Excel und PDF wandelt das Register gegen ein Entgelt um (§ 9 der Nutzungsbedingungen). Ein PDF muss les-, kopier- und druckbar sein, den ganzen Text enthalten, darf weder verschlüsselt sein noch JavaScript oder Formulare enthalten und muss auf A4 passen, höchstens 25 MB.
-- **Warum Haben ein PDF erzeugt:** Das Schema des Betreibers ist nicht öffentlich ([XML oder XBRL statt PDF](#xml-oder-xbrl-statt-pdf)). Ein PDF/A mit echtem Text, wie bei der Rechnung mit Typst gesetzt, erfüllt die Anforderungen, ist archivierbar und kommt beim Register so an, wie du es siehst. Wer die Umwandlung sparen will, tippt die Bilanz in das Webformular ab.
-- **Mitteilung:** Hinterlegen darf die Gesellschaft nur, wenn sie dem Register mitteilt, dass sie zwei der drei Merkmale einer Kleinstkapitalgesellschaft (§ 267a Abs. 1 HGB) an den maßgeblichen Stichtagen nicht überschreitet (§ 326 Abs. 2 Satz 2 HGB). Das bestätigst du beim Hinterlegungsauftrag auf der Plattform.
-- **Kosten:** 18,50 € Gebühr (Nr. 1420 des [Kostenverzeichnisses zum JVKostG](https://www.gesetze-im-internet.de/jvkostg/anlage.html)), für ein PDF dazu 1,75 Cent je sichtbarem Zeichen zuzüglich Umsatzsteuer ([Gebühren und Entgelte](https://www.publikations-plattform.de/order/D051Preisliste.pdf), Stand November 2026). Ein gescanntes Dokument kostet 2,50 Cent je Zeichen.
-
-> [!WARNING]
-> Prüfe das PDF vor dem Hochladen mit der Steuerberatung. Nicht abgebildet sind eine Gesellschaft in Liquidation (§ 264 Abs. 1a Satz 2 HGB) und Geschäftsjahre, die nicht am 31.12. enden.
->
-> Das Eigenkapital steht als ein Posten ohne gezeichnetes Kapital: Das genügt bei der Kleinstkapitalgesellschaft (§ 266 Abs. 1 Satz 4 HGB, nur die Posten mit Buchstaben).
-
-Gesetzestexte: [§ 264](https://www.gesetze-im-internet.de/hgb/__264.html), [§ 265](https://www.gesetze-im-internet.de/hgb/__265.html), [§ 266](https://www.gesetze-im-internet.de/hgb/__266.html), [§ 267a](https://www.gesetze-im-internet.de/hgb/__267a.html), [§ 268](https://www.gesetze-im-internet.de/hgb/__268.html), [§ 274a](https://www.gesetze-im-internet.de/hgb/__274a.html), [§ 285](https://www.gesetze-im-internet.de/hgb/__285.html), [§ 325](https://www.gesetze-im-internet.de/hgb/__325.html), [§ 326](https://www.gesetze-im-internet.de/hgb/__326.html), [§ 328 HGB](https://www.gesetze-im-internet.de/hgb/__328.html), [§ 42 GmbHG](https://www.gesetze-im-internet.de/gmbhg/__42.html).
-
-### XML oder XBRL statt PDF
-
-Ein PDF nimmt das Unternehmensregister nur gegen ein Entgelt für die Umwandlung an: 1,75 Cent je sichtbarem Zeichen ohne Leerzeichen zuzüglich Umsatzsteuer, zusätzlich zur Gebühr ([Gebühren und Entgelte](https://www.publikations-plattform.de/order/D051Preisliste.pdf), Abschnitt 2). Ohne dieses Entgelt angenommen werden XML oder XBRL nach den Vorgaben des Bundesanzeiger Verlags und das Webformular der Plattform ([Allgemeine Nutzungsbedingungen für das Unternehmensregister](https://www.publikations-plattform.de/order/D088.pdf), §§ 8 und 9). Wer die Umwandlung sparen will, tippt die Bilanz aus dem PDF in das Webformular ab. Haben erzeugt kein XML und kein XBRL zur Hinterlegung; geprüft im November 2026 unter **Arbeitshilfen & Standards › Technische Standards** der Publikations-Plattform:
-
-- **XML nach dem Schema des Verlags.** Die Schemata „Bundesanzeiger“ und „Unternehmensregister“ (Stand September 2007) beschreiben ein Layout aus Überschriften, Absätzen und Tabellen. Der Download setzt eine gesonderte Freischaltung voraus, und die [Nutzungsbedingungen für die Strukturdefinitionen](https://www.publikations-plattform.de/order/de/arbeitshilfenstandards/standards/xml_schemata) (Stand 02.07.2016) erlauben sie nur, um eigene Daten oder die eigener Kunden an den Verlag zu übermitteln, und untersagen „jegliche Vervielfältigung und/oder Weitergabe“. Das Schema kann also nicht in dieses Repository, und ohne Schema lässt sich keine Datei prüfen.
-- **XBRL nach der HGB-Taxonomie.** Das Register nimmt Jahresabschlüsse als XBRL 2.1 mit Dimensions 1.0 nach der HGB-Taxonomie von XBRL Deutschland an, auch in der Sicht „Einzelabschluss MicroBilG“ (`de-gaap-ci-2025-04-01-microbilg` mit `de-gcd-2025-04-01` für Version 6.9; [Arbeitshilfe für die Einreichung im XBRL-Format](https://www.publikations-plattform.de/order/D008.pdf), Stand September 2025). Das ist dieselbe Taxonomie, Version 6.9, die Haben für die [E-Bilanz](#e-bilanz-gmbh-und-ug) nutzt. Für eine Einreichung fehlt aber die Dokumentation des Verlags für Softwareanbieter, die es nur nach der Freischaltung gibt, und der Zugang zur Testplattform, den der Verlag auf Anfrage vergibt ([XBRL-Programm](https://www.publikations-plattform.de/order/de/arbeitshilfenstandards/arbeitshilfen/xbrlprogramm)). Sollen Texte wie die Angaben unter der Bilanz mit Absätzen oder Listen erscheinen, braucht es zudem das Zusatzschema „BA-Jahresabschluss-XHTML“, ebenfalls hinter der Freischaltung; XBRL-Dateien, deren gestaltete Fußnoten nicht dagegen gültig sind, nimmt der Verlag nicht an. Ohne das Zusatzschema erscheinen Texte als einfache Fußnoten (Arbeitshilfe, S. 2). Haben kennt von der Taxonomie außerdem nur einen Auszug für die Übermittlung an ELSTER, nicht ihre Dateien und Bezeichnungen. Ohne die Vorgaben und ohne Prüfung gegen die Testplattform wäre eine solche Datei geraten.
-
-Was dafür fehlt, steht in der [Roadmap](roadmap.md#nicht-machbar-ohne-zertifizierung-oder-lizenz).
-
-## Körperschaft- und Gewerbesteuer (GmbH und UG)
-
-Auf der Seite **Jahresabschluss** rechnet Haben Körperschaftsteuer, Solidaritätszuschlag und Gewerbesteuer des Jahres aus dem Jahresergebnis (`packages/core/src/koerperschaft.ts`) und bucht die Rückstellungen dafür. Dazu braucht es je Jahr drei Angaben: den **Hebesatz** der Gemeinde und die **Verlustvorträge** zum 31.12. des Vorjahres für Körperschaftsteuer und Gewerbesteuer, wie sie im Bescheid stehen. Ohne gespeicherte Angaben schlägt Haben die des Vorjahres vor, mit den Vorträgen nach seiner eigenen Rechnung; speichert sie erst, wenn sie zum Bescheid passen.
-
-| Schritt | Was Haben rechnet |
-| --- | --- |
-| Jahresergebnis | aus der GuV, wie im Jahresabschluss |
-| + nicht abziehbare Aufwendungen | gebuchte Körperschaftsteuer und Soli (§ 10 Nr. 2 KStG), Gewerbesteuer (§ 4 Abs. 5b EStG), Steuern für Vorjahre und Erstattungen, Kapitalertragsteuer, die Konten für nicht abziehbare Geschenke, Bewirtung und Betriebsausgaben, dazu 30 % der Bewirtungskosten (§ 4 Abs. 5 Nr. 2 EStG; Haben bucht die Bewirtung voll) |
-| = Einkommen | zugleich Gewinn aus Gewerbebetrieb (§ 7 GewStG) |
-| − Verlustabzug | bis 1 Mio. € voll, darüber 70 % (2024 bis 2027, § 10d Abs. 2 EStG), sonst 60 % |
-| Körperschaftsteuer | 15 % des zu versteuernden Einkommens in vollen Euro; Soli 5,5 % davon, Bruchteile eines Cents fallen weg |
-| + Hinzurechnung § 8 Nr. 1 GewStG | ein Viertel der Summe aus Zinsen (voll, auch die zur Finanzierung des Anlagevermögens aus den [Darlehen](bank.md#darlehen)), Miete und Leasing beweglicher Wirtschaftsgüter (20 %), unbeweglicher (50 %) und Aufwand für Rechte (25 %), soweit sie 200.000 € übersteigt; gelesen aus den DATEV-Konten mit Kennzeichen G |
-| − Gewerbeverlust | bis 1 Mio. € voll, darüber 60 % (§ 10a GewStG) |
-| Gewerbesteuer | Gewerbeertrag auf volle 100 € abgerundet, ohne Freibetrag (Kapitalgesellschaft), Messzahl 3,5 %, mal Hebesatz |
-
-Weil die gebuchten Steuern wieder hinzugerechnet werden, ändert eine gebuchte Rückstellung das Ergebnis nicht. **Rückstellungen zum 31.12.‹Jahr› buchen** nennt in einer Rückfrage Stichtag und Beträge und bucht dann als Umbuchung zum 31.12., was zur Steuer noch fehlt: Körperschaftsteuer und Soli an Körperschaftsteuerrückstellung (SKR03 0963, SKR04 3040), Gewerbesteuer an Gewerbesteuerrückstellung (0956 bzw. 3035). Vorauszahlungen, auf die Steueraufwandskonten gebucht (SKR03 2200, 2208, 4320; SKR04 7600, 7608, 7610), sind abgezogen; im Bankabgleich ordnest du sie als [Steuerzahlung](bank.md#steuerzahlungen) des laufenden Jahres zu. Übersteigen sie die Steuer, bucht Haben keine Erstattung; die Forderung gegen das Finanzamt bucht ihr mit der Steuerberatung. Eine Nachzahlung für ein Vorjahr verbraucht im Bankabgleich zuerst die Rückstellung dieses Jahres, der Rest geht auf die Konten für Vorjahre. Zinsen und Zuschläge zu Körperschaft- und Gewerbesteuer (SKR03 2102, 2104, 2105, 2108, 4397; SKR04 7302, 7304, 7308, 7306, 6437) rechnet die Steuerberechnung als nicht abziehbar hinzu (§ 10 Nr. 2 KStG, § 4 Abs. 5b EStG), in der Anlage GK unter den übrigen nicht abziehbaren Aufwendungen.
-
-Im Verlustjahr lässt sich ein **Verlustrücktrag** in die zwei Vorjahre eintragen (höchstens 1 Mio. €, § 10d Abs. 1 EStG); leer bedeutet Verzicht, der ganze Verlust geht in den Vortrag. Die Gewerbesteuer kennt keinen Rücktrag.
-
-Nicht gerechnet werden steuerfreie Erträge (§ 8b KStG), der Spendenabzug (§ 9 KStG), verdeckte Gewinnausschüttungen und Einlagen, Kürzungen nach § 9 GewStG und die Zerlegung auf mehrere Gemeinden. Hat die GmbH davon etwas, rechnet die Steuerberatung. Aus der Rechnung macht Haben auch die [Körperschaft- und Gewerbesteuererklärung](jahreserklaerung.md#körperschaft--und-gewerbesteuererklärung-gmbh-und-ug).
-
-## Gewinnausschüttung (GmbH und UG)
-
-Unter **Steuern › Ausschüttungen** bucht Haben den Gewinnverwendungsbeschluss einer GmbH oder UG und meldet die Kapitalertragsteuer an. Du gibst Datum des Beschlusses, das Geschäftsjahr, dessen Gewinn ausgeschüttet wird (vorbelegt mit dem Vorjahr; es steht in der Steuerbescheinigung), den Betrag und, wenn der Beschluss einen bestimmt, den Tag der Auszahlung ein. Ohne Auszahlungstag fließt die Ausschüttung am Tag nach dem Beschluss zu (§ 44 Abs. 2 Satz 2 EStG).
-
-**Steuerabzug je Gesellschafter** (`packages/core/src/ausschuettung.ts`). Gesellschafter, Anteile und Kirchensteuerabzugsmerkmal kommen aus den [Angaben zur Körperschaftsteuererklärung](jahreserklaerung.md#körperschaft--und-gewerbesteuererklärung-gmbh-und-ug) des Jahres.
-- **Ohne Kirchensteuer:** 25 % Kapitalertragsteuer.
-- **Mit Kirchensteuer:** Die Kapitalertragsteuer ist ermäßigt auf Ertrag / (4 + Kirchensteuersatz), bei 9 % also 24,45 % (§ 43a Abs. 1 Satz 2, § 32d Abs. 1 Satz 4 EStG). Die Kirchensteuer selbst beträgt 8 oder 9 % der Kapitalertragsteuer.
-- **Solidaritätszuschlag:** 5,5 % der Kapitalertragsteuer.
-- **Rundung:** Bruchteile eines Cents fallen weg.
-- **Einlagekonto:** Was über den ausschüttbaren Gewinn hinausgeht, kommt ohne Steuerabzug aus dem steuerlichen Einlagekonto, höchstens bis zu dessen Bestand (§ 27 Abs. 1 KStG). Der ausschüttbare Gewinn ist das Eigenkapital zum Schluss des Vorjahres, abzüglich Stammkapital und Einlagekonto und abzüglich der Ausschüttungen des Jahres davor.
-
-**Buchung** zum Datum des Beschlusses: Gewinnvortrag (SKR03 0860, SKR04 2970) an Gesellschafter-Verrechnungskonto (0730 bzw. 3510) mit der Nettodividende und an Verbindlichkeiten aus Einbehaltungen (1746 bzw. 3760) mit Kapitalertragsteuer, Soli und Kirchensteuer.
-- **Grenze:** Mehr als den Gewinnvortrag zum Beschluss schüttet Haben nicht aus.
-- **Auszahlung:** Die Auszahlung an die Gesellschafter ordnest du im Bankabgleich wie jede Zahlung an sie dem Gesellschafter-Verrechnungskonto zu.
-- **Steuern an das Finanzamt:** Die Überweisung der einbehaltenen Steuern ordnest du als **Kapitalertragsteuer an das Finanzamt** zu.
-
-**Kapitalertragsteuer-Anmeldung** (KapEStA, `packages/elster/src/kapesta.ts`). Sie geht über ERiC wie die Voranmeldung. Die Frist ist der 10. des Monats nach dem Zufluss, an einem Wochenende oder Feiertag der nächste Werktag; sie steht in der [Fristenliste](fristen.md). Gemeldet werden:
-- Kapitalerträge, Kapitalertragsteuer und Soli;
-- der Gewinnverteilungsbeschluss mit Datum, Betrag und Zufluss;
-- die Kirchensteuer je Religionsschlüssel aus dem Kirchensteuerabzugsmerkmal.
-
-In der **Körperschaftsteuererklärung** des Jahres stehen die Ausschüttungen in der Anlage KSt 1 F (`packages/elster/src/kst1f.ts`). Dort stehen auch der ausschüttbare Gewinn und der Abzug vom Einlagekonto. Das Einlagekonto mindert sich nur um den Betrag, den die Steuerbescheinigung an die Gesellschafter als Leistung aus dem Einlagekonto ausweist (§ 27 Abs. 3 und 5 KStG). Haben setzt den berechneten Teil als bescheinigt an.
-
-Ein **Storno** ist eine Gegenbuchung und geht nur, solange die Anmeldung nicht echt übermittelt ist. Danach korrigiert eine berichtigte Anmeldung über das ELSTER-Portal.
-
-**Steuerbescheinigung** (§ 45a Abs. 2 EStG). Die GmbH bescheinigt jedem Gesellschafter als Schuldner der Kapitalerträge, was sie ausgeschüttet und einbehalten hat; er braucht die Bescheinigung für seine Einkommensteuererklärung. Unter jeder gebuchten Ausschüttung steht je Gesellschafter ein Link **Steuerbescheinigung … (PDF)**.
-- **Muster:** Haben folgt dem amtlichen Muster II („Steuerbescheinigung einer leistenden Körperschaft, Personenvereinigung oder Vermögensmasse oder eines Personenunternehmens oder eines Spezial-Investmentfonds oder eines inländischen Betreibers/einer inländischen Zweigniederlassung eines ausländischen Betreibers einer Internet-Dienstleistungsplattform“) aus dem [BMF-Schreiben vom 16. Mai 2025](https://www.bundesfinanzministerium.de/Content/DE/Downloads/BMF_Schreiben/Steuerarten/Abgeltungsteuer/2025-05-16-kapitalertragSt-steuerbescheinigung.pdf) (BStBl I 2025 S. 1388; das Muster allein als PDF beim [Bayerischen Landesamt für Steuern](https://www.lfst.bayern.de/fileadmin/RESSOURCEN/Formulare/Weitere_Themen_A_bis_Z/Kapitalertragsteuer/Steuerbescheinigung_Muster_II.pdf)), als Einzelsteuerbescheinigung für den Zahlungstag. Nach Rz. 1 des Schreibens darf nach Inhalt, Aufbau und Reihenfolge nicht vom Muster abgewichen werden; frei sind nur die Felder für Schuldner und Gläubiger. Inhalt in `packages/core/src/steuerbescheinigung.ts`, PDF mit derselben Vorlage wie die Mahnung in `packages/einvoice`.
-- **Inhalt:** Schuldner (die Gesellschaft mit Anschrift und Steuernummer), Titel, Art der Bescheinigung, dann der Satz des Musters „An … wurden lt. Beschluss vom … am … für das Geschäftsjahr … folgende Kapitalerträge gezahlt“ mit Name, Anschrift und Identifikationsnummer des Gesellschafters. Darunter die Zeilen im Wortlaut des Musters: Kapitalerträge im Sinne des § 43 Abs. 1 Satz 1 Nr. 1 EStG, Summe Kapitalertragsteuer, Summe Solidaritätszuschlag, Summe Kirchensteuer zur Kapitalertragsteuer, bei Kirchensteuer die kirchensteuererhebende Religionsgemeinschaft mit Namen, und Leistungen aus dem steuerlichen Einlagekonto; dazu die Fußnoten des Musters zur Anlage KAP. Was aus dem Einlagekonto kommt, ist kein Kapitalertrag und steht nur in der letzten Zeile. Zeilen für andere Kapitalerträge (Zinsen, Investmenterträge, Lebensversicherungen, ausländische Steuer) lässt Haben weg, weil sie bei einer Gewinnausschüttung nicht vorkommen.
-- **Woher die Angaben kommen:** Beträge, Beschluss und Geschäftsjahr aus der gebuchten Ausschüttung; Anschrift, Identifikationsnummer und Religionsgemeinschaft aus den Angaben zur Körperschaftsteuererklärung des Beschlussjahres; der Schuldner aus den Firmendaten. Ausschüttungen, die gebucht wurden, bevor Haben das Geschäftsjahr erfragt hat, bekommen keine Bescheinigung: Der Zeitraum gehört zum Inhalt von Muster II, und Rz. 1 des BMF-Schreibens erlaubt keine Abweichung. Für eine Bescheinigung die Ausschüttung stornieren und mit Geschäftsjahr neu buchen.
-- **Was fehlt, steht dort:** Fehlt die Anschrift, die Identifikationsnummer (eine Steuernummer genügt nicht) oder bei Kirchensteuer der Name der Religionsgemeinschaft, zeigt Haben das statt des Links und erzeugt keine unvollständige Bescheinigung. Den Religionsschlüssel aus dem Kirchensteuerabzugsmerkmal braucht nur die Kapitalertragsteuer-Anmeldung; die Bescheinigung verlangt den Namen.
-- **Ab dem Zahlungstag:** Weil der Zahlungstag zu bescheinigen ist, gibt es die Bescheinigung erst ab dem Zufluss; zu einer stornierten Ausschüttung gibt es keine.
-- **Unterschrift:** Die Bescheinigung ist maschinell erstellt und nennt den Aussteller; eine Unterschrift braucht sie dann nicht (§ 45a Abs. 2 Satz 3 EStG).
-- **Übergabe und Aufbewahrung:** Gib jedem Gesellschafter seine Bescheinigung und leg eine Kopie zu den Unterlagen der Ausschüttung. Haben speichert die Bescheinigung nicht, sondern erzeugt sie bei jedem Abruf neu, mit dem Tag des Abrufs als Ausstellungsdatum. Ist eine ausgegebene Bescheinigung falsch, ersetzt die GmbH sie unverzüglich durch eine berichtigte, die als solche gekennzeichnet ist, und meldet die Berichtigung ihrem Betriebsstättenfinanzamt nach § 93c AO ([§ 45a Abs. 5 EStG](https://www.gesetze-im-internet.de/estg/__45a.html)); für eine falsche Bescheinigung haftet sie (Abs. 6). Eine berichtigte Bescheinigung erzeugt Haben nicht.
-
-> [!WARNING]
-> Haben fragt die Kirchensteuerabzugsmerkmale nicht selbst beim Bundeszentralamt für Steuern ab (KiStAM-Abfrage, jährlich zwischen 1. September und 31. Oktober); trag sie aus der Antwort ein. Nicht abgedeckt sind Ausschüttungen aus der Kapitalrücklage, verdeckte Gewinnausschüttungen, Gesellschafter im Ausland, Freistellungsaufträge und Nichtveranlagungsbescheinigungen. Die Steuerbescheinigung deckt nur Gesellschafter mit steuerlicher Identifikationsnummer ab, also natürliche Personen; für eine Gesellschaft als Gesellschafterin stellt sie die Steuerberatung aus.
-
-## E-Bilanz (GmbH und UG)
-
-Eine Kapitalgesellschaft übermittelt Bilanz und GuV elektronisch an das Finanzamt (§ 5b EStG), mit derselben Frist wie die Steuererklärungen. Auf der Seite **Jahresabschluss** steht dafür unten der Abschnitt **E-Bilanz**: Haben baut sie aus den Buchungen des Jahres, lässt sie von ERiC prüfen und sendet sie wie die [Jahreserklärungen](jahreserklaerung.md) mit Zertifikat und PIN.
-
-**Taxonomie:** Für Wirtschaftsjahre bis 2026 sendet Haben in der HGB-Taxonomie 6.9, ab 2027 in der Taxonomie 6.10. Das folgt den BMF-Schreiben vom 10. Juni 2025 und 8. Juni 2026: Eine neue Taxonomie gilt grundsätzlich für Wirtschaftsjahre, die nach dem 31. Dezember des Vorjahres beginnen; für das Jahr davor ist sie nur „nicht beanstandet“. Für 2026 bleibt es deshalb bei 6.9, die jedes ERiC ab 43 prüft. Die Taxonomie 6.10 kann erst ERiC 45 prüfen, als Test; Echtfälle nimmt die Finanzverwaltung voraussichtlich ab dem ERiC-Release im Mai 2027 an. Ist ein älteres ERiC installiert (etwa 44, der Standard), nennt der Abschnitt für 2027 das als offenen Punkt und sendet nicht, bis unter **Einstellungen › ELSTER › ERiC** eine Version ab 45 installiert ist.
-
-**Was gesendet wird:** ein Jahresabschluss (Einzelabschluss) nach deutschem Steuerrecht in der HGB-Taxonomie 6.9 oder 6.10, Kerntaxonomie, GuV nach dem Gesamtkostenverfahren, mit
-
-- **Bilanz und GuV** in der Gliederung der Taxonomie. Die ist feiner als der Kleinst-Abschluss: Umsatzerlöse nach Umsatzsteuer (Regelsatz, ermäßigt, nicht steuerbar, steuerfrei), sonstige Aufwendungen nach Art (Kommunikation, Beratung, Fuhrpark, Werbung …), Anlagen nach Bilanzposition.
-- **Anlagenspiegel** je Bilanzposition des Anlagevermögens aus dem [Anlagenverzeichnis](anlagen.md): Anschaffungskosten am Jahresanfang, Zugänge, Abgänge, kumulierte AfA und AfA des Jahres. Eine übernommene Anlage bringt ihre Anschaffungskosten mit, die AfA davor ist der Unterschied zum übernommenen Buchwert. GWG und Sammelposten gehen ab, sobald sie abgeschrieben sind. In 6.10 muss der Buchwert des Anlagevermögens im Anlagenspiegel dem Wert der Bilanz gleichen, auch wenn er 0 ist: Ohne Anlagen im Jahr bleibt der Anlagenspiegel dort weg, sind alle Anlagen abgeschrieben, steht das Anlagevermögen mit 0 in der Bilanz.
-- **Kontennachweis:** jedes Konto mit Saldo am Jahresende einzeln, mit Nummer, Bezeichnung und Saldo auf seiner Position (§ 5b Abs. 1 EStG, für Wirtschaftsjahre ab 2025). Der Saldo steht im Vorzeichen der Position, sodass die Konten einer Position ihren Wert ergeben. Den Jahresüberschuss schließt Haben nicht auf ein Konto ab; er steht in 6.10 als Eintrag „Konto nicht vorhanden oder nicht übermittelbar“. Die Davon-Positionen zu Restlaufzeiten bekommen keinen Nachweis, weil sie in keiner Rechenregel stehen.
-- **Betriebsvermögensvergleich:** Eigenkapital am Ende des Vorjahres (der EB-Wert der Eigenkapitalkonten aus Vortrag und Eröffnungsbuchung), Einlagen (Buchungen im Haben der Eigenkapitalkonten im Jahr) und Ausschüttungen (Buchungen im Soll). Er muss den Jahresüberschuss der GuV ergeben. Zahlt ihr das Stammkapital im Gründungsjahr ein, bucht das deshalb als normale Buchung, nicht als Eröffnung: Dann ist es eine Einlage und das Eigenkapital des Vorjahres null.
-
-- **Davon-Positionen zu Restlaufzeiten**, sobald sie [bestätigt](#vermerke-unter-der-bilanz) sind: je Gruppe der Forderungen und Verbindlichkeiten (aus Lieferungen und Leistungen, gegenüber Kreditinstituten, gegenüber Gesellschaftern, sonstige) „Restlaufzeit bis 1 Jahr“ und „größer 1 Jahr“ (`upTo1year`, `above1year`) und die Summen über alle Forderungen und Verbindlichkeiten. Die Taxonomie verlangt sie nicht; ohne Bestätigung fehlen sie, und der Abschnitt weist darauf hin.
-
-Den Kontennachweis verlangt die Taxonomie 6.10 zu jeder Position von Bilanz und GuV mit Wert, die keine Unterposition mit Wert hat (Technischer Leitfaden 6.10, Tz. B.12.1). In 6.9 sendet Haben ihn ebenso mit; dort reicht der Taxonomie ein Kontensaldo in Bilanz und GuV, und ohne Konto in der GuV, etwa in einem Jahr ohne Buchung, steht wie bisher der Vermerk, dass die Kontennachweise noch nicht übermittelt werden können. In 6.9 erlaubt das BMF-Schreiben vom 10. Juni 2025 das nur, wenn die Kontennachweise auf anderem Weg beim Finanzamt eingehen.
-
-**Gesellschafter:** Die Stammdaten führen den Gesellschafter als Mussfeld, für eine GmbH ohne Angaben. Die neuen Prüfregeln der Taxonomie 6.10 zu Steuernummer, Identifikationsnummer und Wirtschafts-Identifikationsnummer der Gesellschafter gelten nur für Personengesellschaften (Technischer Leitfaden 6.10, Tz. B.14.3.1.19); die neue Angabe „noch nicht vergeben“ lässt Haben deshalb weg.
-
-**Zuordnung der Konten** (`packages/core/src/ebilanz.ts`): Jedes Konto, das Haben selbst bucht, hat eine feste Position, abhängig vom Saldo wie im Kleinst-Abschluss (die überzogene Bank unter den Verbindlichkeiten gegenüber Kreditinstituten, das Gesellschafter-Verrechnungskonto im Soll unter den sonstigen Vermögensgegenständen gegen Gesellschafter). Die übrigen Gesellschafterkonten des DATEV-Kontenrahmens stehen auf den Positionen für Gesellschafter (Forderungen und Verbindlichkeiten aus Lieferungen und Leistungen gegenüber Gesellschaftern, Forderungen gegen und Verbindlichkeiten gegenüber GmbH-Gesellschaftern), weil § 42 Abs. 3 GmbHG den gesonderten Ausweis verlangt; Ausleihungen an Gesellschafter sind Anlagevermögen und brauchen den Anlagenspiegel, den Haben dafür nicht führt. Andere Konten, etwa aus einer manuellen Buchung, kommen auf die Auffangposition ihres Postens im DATEV-Kontenrahmen („nicht zuordenbar“ bzw. „übrige“). Keine Auffangposition haben Anlagevermögen, Eigenkapital und Steuern: Ein solches Konto ohne feste Position nennt der Abschnitt als offenen Punkt, und die E-Bilanz geht nicht raus, bis es umgebucht ist. Ein Test prüft jede Position gegen die Taxonomie, ein zweiter alle Konten zusammen mit dem echten ERiC.
-
-**Ablauf:**
-
-1. **Nur prüfen** lässt ERiC die E-Bilanz gegen Taxonomie und Plausibilitätsregeln prüfen, ohne zu senden. Das geht schon vor dem Abschluss.
-2. **Prüfen und testweise senden** (mit Haken bei **Nur Testübermittlung**, vorgewählt) sendet mit Testmerker; das Finanzamt verarbeitet sie nicht.
-3. **Prüfen und senden** (ohne den Haken) sendet echt; das geht erst, wenn das Jahr [abgeschlossen](#jahresabschluss-gmbh-und-ug) ist, und nur einmal. Eine berichtigte E-Bilanz geht über die Steuerberatung oder das ELSTER-Portal.
-
-Jeder Versuch steht mit Werten und XML im Verlauf (Tabelle `annual_submissions`, Formular `ebilanz`), das Übertragungsprotokoll als PDF daneben.
-
-> [!WARNING]
-> Gesendet wird, was gebucht ist. Eine Überleitung von der Handels- zur Steuerbilanz rechnet Haben nicht. Bucht vorher die Rückstellungen für [Körperschaft- und Gewerbesteuer](#körperschaft--und-gewerbesteuer-gmbh-und-ug) und eure übrigen Abschlussbuchungen. Lasst die E-Bilanz von der Steuerberatung ansehen, bevor ihr echt sendet.
+<a id="saldenvortrag-und-eröffnung-gmbh-und-ug"></a><a id="jahresabschluss-gmbh-und-ug"></a><a id="vermerke-unter-der-bilanz"></a><a id="hinterlegung-beim-unternehmensregister-gmbh-und-ug"></a><a id="xml-oder-xbrl-statt-pdf"></a><a id="körperschaft--und-gewerbesteuer-gmbh-und-ug"></a><a id="gewinnausschüttung-gmbh-und-ug"></a><a id="e-bilanz-gmbh-und-ug"></a>Eröffnung, Jahresabschluss, Hinterlegung, Körperschaft- und Gewerbesteuer, Gewinnausschüttung und E-Bilanz stehen unter [Abschluss für GmbH und UG](gmbh-abschluss.md).
 
 ## Die Seite „Konten“
 
 Unter **Konten** stehen oben Kacheln:
+
 - Bankstand laut Buchungen.
-- Offene Forderungen und offene Verbindlichkeiten.
+- Forderungen und Verbindlichkeiten.
 - Fällige Umsatzsteuer nach Vorsteuer und Vorauszahlungen.
 - Erlöse minus Aufwand im Zeitraum.
 
-Im Einzelunternehmen rechnen Bank und Umsatzsteuer ab Jahresbeginn, ein Vortrag aus dem Vorjahr fehlt. In einer GmbH oder UG enthalten sie den [Saldenvortrag](#saldenvortrag-und-eröffnung-gmbh-und-ug).
+Im Einzelunternehmen rechnen Bank, Forderungen, Verbindlichkeiten und Umsatzsteuer ab Jahresbeginn, ein Vortrag aus dem Vorjahr fehlt. Was aus dem Vorjahr noch offen ist, fehlt deshalb auf den Konten: Forderungen und Verbindlichkeiten heißen nach ihrem Konto, etwa „Forderungen (1400)“ im SKR03 oder „Verbindlichkeiten (3300)“ im SKR04. Ist das laufende Jahr gewählt und weicht der Saldo von den [offenen Posten](auswertungen.md#offene-posten) ab, nennt die Kachel deren Betrag von heute, mit Link dorthin. In einer GmbH oder UG enthalten Bank, Forderungen, Verbindlichkeiten und Umsatzsteuer den [Saldenvortrag](gmbh-abschluss.md#saldenvortrag-und-eröffnung-gmbh-und-ug); Forderungen und Verbindlichkeiten heißen dort „Offene Forderungen“ und „Offene Verbindlichkeiten“, wie die offenen Posten.
 
-Darunter steht die **Saldenliste**: jedes bebuchte Konto des Jahres, Quartals oder Monats mit Soll, Haben und Saldo.
+Darunter steht die **Saldenliste**: jedes bebuchte Konto des Jahres, Quartals oder Monats mit Soll, Haben und Saldo. Zeitraum und Jahr wählst du rechts im Kopf; ‹ und › daneben blättern um den gewählten Zeitraum, auch über den Jahreswechsel, ebenso im Kontenblatt.
+
 - **Gruppierung:** Die Konten stehen nach Kontenklasse, also nach der ersten Ziffer der Kontonummer. Im SKR03 sind das etwa 1 Finanz- und Privatkonten, 4 Betriebliche Aufwendungen und 8 Erlöskonten. Jede Klasse hat eine Zwischensumme und lässt sich einklappen.
 - **Eröffnung:** Sie ist der Saldo ab Jahresbeginn bis zum Beginn des gewählten Zeitraums, in einer GmbH oder UG dazu der Saldenvortrag aus den Vorjahren und die Eröffnungsbuchungen. Die Spalte erscheint nur, wenn es einen solchen Betrag gibt.
 - **Salden in Alltagssprache:** Erlöse und Aufwand stehen als positiver Betrag. Bei Bestandskonten wie Bank, Forderungen oder Steuern steht dazu „Guthaben“ oder „Schuld“. Die Buchhaltungsseite, S für Soll und H für Haben, steht klein daneben.
@@ -699,11 +431,12 @@ Darunter steht die **Saldenliste**: jedes bebuchte Konto des Jahres, Quartals od
 - **Suche:** „Konto suchen“ filtert nach Nummer oder Name.
 
 Ein Klick auf ein Konto öffnet das **Kontenblatt**. Es zeigt:
+
 - Eröffnung, Bewegungen und Endsaldo als Kacheln.
 - Den Saldoverlauf als Diagramm. Beim Darüberfahren erscheinen Datum, Saldo und Buchung.
 - Jede Buchung mit Datum, Text, Gegenkonten, Herkunft, Soll, Haben und laufendem Saldo.
 
-Über ein Quartal oder Jahr kommt eine Zwischensumme je Monat dazu. Gegenkonten und Herkunft sind verlinkt.
+Über ein Quartal oder Jahr kommt eine Zwischensumme je Monat dazu. Gegenkonten und Herkunft sind verlinkt, die Herkunft wie im Journal. Aus der [BWA](bwa.md#bwa-für-gmbh-und-ug) öffnet das Kontenblatt einen Zeitraum von–bis innerhalb eines Jahres; die Eröffnung reicht dann bis zum Tag vor „von“, und blättern geht erst nach der Wahl eines anderen Zeitraums.
 
 Am Handy werden die Tabellen zu Karten. Das Diagramm lässt sich dort waagrecht verschieben.
 
@@ -715,11 +448,11 @@ Dasselbe Journal steht im [Jahresexport](auswertungen.md#jahresexport) als `buch
 
 ## Was Haben nicht bucht
 
-- Gebäude, Sonderabschreibungen nach § 7g EStG und Investitionsabzugsbetrag
-- Fahrtenbuch und Fahrten zwischen Wohnung und Betriebsstätte; Sachentnahmen nur als [freie Buchung](#manuelle-und-freie-buchungen) ab dem Stichjahr, nicht als Kleinunternehmer
-- Dreiecksgeschäfte, Konsignationslager und innergemeinschaftliches Verbringen; Einfuhrumsatzsteuer nur aus dem Bescheid des Zolls als Beleg ([Belege](belege.md#einfuhrumsatzsteuer)); innergemeinschaftliche Lieferungen und Erwerbe nur mit den Grenzen unter [Rechnungen](rechnungen.md#grenzen) und [Belege](belege.md#grenzen); § 13b als Leistungsempfänger nur für sonstige Leistungen ausländischer Unternehmer
-- Lohn nur aus der [Lohnabrechnung](lohn.md#buchung), mit deren Grenzen (keine Sachbezüge, kein Zuschuss zur privaten Krankenversicherung, keine Beiträge zur Berufsgenossenschaft); Fremdwährung nur für Belege und Rechnungen (siehe [Belege](belege.md#fremdwährung) und [Rechnungen](rechnungen.md#rechnungen-in-fremdwährung)), nicht für Bank- und Verrechnungskonten
-- Im Einzelunternehmen Abschlussbuchungen und Saldenvorträge zum Jahreswechsel (außer für übernommene offene Posten); in GmbH und UG trägt Haben die Salden [vor](#saldenvortrag-und-eröffnung-gmbh-und-ug), einzelne Abschlussbuchungen lassen sich [manuell](#manuelle-und-freie-buchungen) erfassen
+- Gebäude
+- Fahrtenbuch und Wege zwischen Wohnung und Betriebsstätte mit einem Fahrzeug im Betriebsvermögen (mit dem Privatfahrzeug gibt es die [Entfernungspauschale](pauschalen.md#wege-zwischen-wohnung-und-betriebsstätte)); Sachentnahmen nur als [freie Buchung](#manuelle-und-freie-buchungen), nicht als Kleinunternehmer
+- Dreiecksgeschäfte, Konsignationslager und innergemeinschaftliches Verbringen; Einfuhrumsatzsteuer nur aus dem Bescheid des Zolls als Beleg ([Belege](belege-ausland.md#einfuhrumsatzsteuer)); innergemeinschaftliche Lieferungen und Erwerbe nur mit den Grenzen unter [Rechnungen](rechnungen.md#grenzen) und [Belege](belege.md#grenzen); § 13b als Leistungsempfänger nur für sonstige Leistungen ausländischer Unternehmer
+- Lohn nur aus der [Lohnabrechnung](lohn.md#buchung), mit deren Grenzen (keine Sachbezüge, kein Zuschuss zur privaten Krankenversicherung, keine Beiträge zur Berufsgenossenschaft); Fremdwährung nur für Belege und Rechnungen (siehe [Belege](belege-ausland.md#fremdwährung) und [Rechnungen](rechnungen.md#rechnungen-in-fremdwährung)), nicht für Bank- und Verrechnungskonten
+- Im Einzelunternehmen Abschlussbuchungen und Saldenvorträge zum Jahreswechsel (außer für übernommene offene Posten); in GmbH und UG trägt Haben die Salden [vor](gmbh-abschluss.md#saldenvortrag-und-eröffnung-gmbh-und-ug), einzelne Abschlussbuchungen lassen sich [manuell](#manuelle-und-freie-buchungen) erfassen
 
 > [!NOTE]
 > Haben ersetzt keine Steuerberatung. Arbeitet die Steuerberatung mit den Daten weiter, bekommt sie das Journal aus dem Jahresexport; die Kontenzuordnung sollte einmal mit ihr abgestimmt werden.

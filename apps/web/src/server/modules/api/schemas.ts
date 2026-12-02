@@ -1,6 +1,5 @@
-import { PRICE_MODES, TAX_TREATMENT_KEYS } from "@haben/core";
+import { INVOICE_PAYMENT_METHODS, PRICE_MODES, TAX_TREATMENT_KEYS, inBasisPoints, inCents, inMillis } from "@haben/core";
 import { z } from "zod";
-import { documentReferenceSchema, MAX_DOCUMENT_SIZE, suppliedExtractionSchema } from "../belege/index.ts";
 import { draftSchema, externalReferenceSchema } from "../rechnungen/index.ts";
 import { contactSchema as contactInputSchema } from "../stammdaten/index.ts";
 
@@ -17,9 +16,9 @@ import { contactSchema as contactInputSchema } from "../stammdaten/index.ts";
 export const requestSchemas = z.registry<{ id: string }>();
 export const responseSchemas = z.registry<{ id: string }>();
 
-const CENTS = "Betrag in ganzen Cent (Euro), z. B. 5712 = 57,12 €";
-const isoDate = z.iso.date();
-const timestamp = z.iso.datetime({ offset: true }).describe("Zeitpunkt nach ISO 8601");
+export const CENTS = "Betrag in ganzen Cent (Euro), z. B. 5712 = 57,12 €";
+export const isoDate = z.iso.date();
+export const timestamp = z.iso.datetime({ offset: true }).describe("Zeitpunkt nach ISO 8601");
 
 // ── Fehler ────────────────────────────────────────────────────────────────────
 
@@ -56,12 +55,12 @@ export const errorSchema = z
 
 // ── Listen ────────────────────────────────────────────────────────────────────
 
-const pageQuery = {
+export const pageQuery = {
   limit: z.coerce.number().int().min(1).max(500).default(100).describe("Höchstens so viele Einträge, 1 bis 500"),
   offset: z.coerce.number().int().min(0).default(0).describe("So viele Einträge überspringen"),
 };
 
-const page = <T extends z.ZodType>(item: T) =>
+export const page = <T extends z.ZodType>(item: T) =>
   z.object({
     data: z.array(item),
     total: z.number().int().describe("Anzahl aller Treffer, unabhängig von limit und offset"),
@@ -90,6 +89,7 @@ export const contactPatchSchema = contactInputSchema.partial().strict().register
 
 export const CONTACT_DEFAULTS = {
   kundennummer: "",
+  adresszusatz: "",
   strasse: "",
   plz: "",
   ort: "",
@@ -108,6 +108,7 @@ export const contactSchema = z
     id: z.uuid(),
     kundennummer: z.string().nullable(),
     name: z.string(),
+    adresszusatz: z.string().describe("Abteilung, c/o, Gebäude; in der E-Rechnung BT-51, leer: keiner"),
     strasse: z.string(),
     plz: z.string(),
     ort: z.string(),
@@ -117,6 +118,8 @@ export const contactSchema = z
     ustId: z.string(),
     iban: z.string(),
     leitwegId: z.string(),
+    unsereLieferantennummer: z.string().describe("Unsere Lieferantennummer bei diesem Kunden, auf der Rechnung und im XML als BT-29; leer: keine"),
+    hourlyRateCents: inCents(z.number().int()).nullable().describe("Stundensatz für Leistungseinträge in Cent; null: keiner hinterlegt"),
     defaultFormat: z.enum(["zugferd", "xrechnung-cii", "xrechnung-ubl"]).nullable(),
     language: z.enum(["de", "en"]),
     version: z.number().int().describe("Steigt mit jeder Änderung; alte Stände bleiben in Haben erhalten"),
@@ -143,15 +146,26 @@ const draftFields = draftSchema.shape;
 // Rabatte bleiben der Oberfläche vorbehalten, wie Abschlags- und Schlussrechnung
 const { discount: _discount, ...lineFields } = draftFields.lines.element.shape;
 
-const lineInputSchema = z
+export const lineInputSchema = z
   .object({
     ...lineFields,
     // Die Felder kommen aus @haben/core (zod/mini) und kennen kein .describe; z.describe als Prüfung gibt es für beide
     quantity: lineFields.quantity.check(z.describe("Menge in Tausendsteln: 1 Stück = 1000, 1,5 Stunden = 1500")),
+    unit: lineFields.unit.check(
+      z.describe("Einheit: Std., Tag, Monat, Stk., Psch., km oder die Bezeichnung einer eigenen Einheit (Einstellungen › Rechnungen › Einheiten)"),
+    ),
     unitPrice: lineFields.unitPrice.check(z.describe("Einzelpreis in Cent, netto oder brutto je nach priceMode")),
     taxRate: lineFields.taxRate.check(z.describe("Steuersatz in Basispunkten: 1900 = 19 %, 700 = 7 %, 0")),
     detail: lineFields.detail.describe("Mehrzeiliger Text unter der Bezeichnung (BT-154)"),
     itemNumber: lineFields.itemNumber.describe("Artikelnummer des Verkäufers (BT-155); leer = keine"),
+    arbeitskosten: lineFields.arbeitskosten.describe(
+      "Arbeits-, Maschinen- und Fahrtkosten (§ 35a EStG); ihr Anteil steht dann unter den Summen und im XML. Fehlt = nein",
+    ),
+    heading: lineFields.heading.describe("Überschrift als eigene Zeile über der Position im PDF; leer = keine"),
+    subtotalAfter: lineFields.subtotalAfter.describe("Zwischensumme nach der Position im PDF: Beträge seit der vorigen. Fehlt = nein"),
+    hidePrice: lineFields.hidePrice.describe(
+      "Einzelpreis, Betrag und Rabatt im PDF leer; die E-Rechnung (XML) nennt nur die Pauschale der Positionen ohne Preis bis zur nächsten Überschrift oder Zwischensumme, je Steuersatz. Fehlt = nein",
+    ),
   })
   .strict()
   .register(requestSchemas, { id: "InvoiceLineInput" });
@@ -165,18 +179,29 @@ const draftApiFields = {
   issueDate: draftFields.issueDate.describe("Rechnungsdatum JJJJ-MM-TT, Vorgabe heute"),
   serviceFrom: draftFields.serviceFrom,
   serviceTo: draftFields.serviceTo,
+  replacesInvoiceId: draftFields.replacesInvoiceId.describe("Rechnungsaustausch: UUID der bereits stornierten Rechnung; null entfernt den Bezug"),
   paymentTermDays: draftFields.paymentTermDays.describe("Zahlungsziel in Tagen, Vorgabe aus den Firmendaten"),
+  paymentMethod: z
+    .enum(INVOICE_PAYMENT_METHODS)
+    .describe("Zahlungsart; bereits_bezahlt erfordert paidVia und paidOn, lastschrift ein Mandat des Kunden und kein Skonto"),
+  sepaMandateId: draftFields.sepaMandateId.describe(
+    "Bei lastschrift: Mandat des Kunden; ohne Angabe das einzige am Fälligkeitstag gültige Mandat des Kunden, bei keinem oder mehreren 422",
+  ),
+  paidVia: draftFields.paidVia.describe("Bei bereits_bezahlt: Zahlungsdienstleister (z. B. eBay) oder bar"),
+  paidOn: draftFields.paidOn.describe("Bei bereits_bezahlt: Zahlungsdatum JJJJ-MM-TT, auch vor dem Rechnungsdatum"),
   skonto: draftFields.skonto.describe(
     "Skontostufen: Frist in Tagen ab Rechnungsdatum (höchstens das Zahlungsziel) und Satz in Basispunkten (200 = 2 %); [] = ohne Skonto. Vorgabe vom Kontakt, sonst aus den Firmendaten; nur in Euro",
   ),
   format: draftFields.format.describe("Vorgabe: Standardformat des Kontakts, mit Leitweg-ID XRechnung, sonst aus den Firmendaten"),
-  intro: draftFields.intro.describe("Kopftext über den Positionen, Vorgabe aus den Firmendaten"),
-  note: draftFields.note.describe("Fußtext unter den Summen"),
+  intro: draftFields.intro.describe("Kopftext über den Positionen, Vorgabe: Standard-Kopftext für Rechnungen aus den Textbausteinen"),
+  note: draftFields.note.describe("Fußtext unter den Summen, Vorgabe: Standard-Fußtext für Rechnungen aus den Textbausteinen"),
+  propertyRetention: draftFields.propertyRetention.describe("Aufbewahrungshinweis für Grundstücksleistungen im PDF und in der E-Rechnung; Vorgabe false"),
   buyerOrderReference: draftFields.buyerOrderReference.describe("Bestellnummer des Kunden, in der E-Rechnung BT-13; leer = keine"),
   sellerOrderReference: draftFields.sellerOrderReference.describe("Eigene Auftragsnummer, in der E-Rechnung BT-14; leer = keine"),
   despatchAdviceReference: draftFields.despatchAdviceReference.describe("Lieferscheinnummer, in der E-Rechnung BT-16; leer = keine"),
   taxTreatment: draftFields.taxTreatment,
   exemptionReason: draftFields.exemptionReason,
+  taxDetails: draftFields.taxDetails,
   priceMode: draftFields.priceMode.describe("Einzelpreise netto oder brutto inkl. USt"),
   language: draftFields.language.describe("Sprache des PDFs, Vorgabe die des Kontakts"),
   currency: draftFields.currency.describe("Währung als dreistelliger Code, Vorgabe EUR"),
@@ -190,7 +215,8 @@ const referenceFields = {
   externalId: externalReferenceSchema.shape.externalId.describe("Bestellnummer auf der Plattform; mit externalSource eindeutig"),
 };
 
-const optional = <T extends Record<string, z.ZodType>>(shape: T) =>
+/** Jedes Feld optional: Anlegen nimmt Vorgaben, Ändern lässt Ungenanntes stehen */
+export const optional = <T extends Record<string, z.ZodType>>(shape: T) =>
   Object.fromEntries(Object.entries(shape).map(([key, value]) => [key, value.optional()])) as { [K in keyof T]: z.ZodOptional<T[K]> };
 
 export const draftCreateSchema = z
@@ -210,11 +236,15 @@ const lineSchema = z.object({
   description: z.string(),
   detail: z.string(),
   itemNumber: z.string().describe("Artikelnummer des Verkäufers (BT-155); leer = keine"),
-  quantity: z.number().int().describe("Tausendstel"),
+  quantity: inMillis(z.number().int()).describe("Tausendstel"),
   unit: z.string(),
-  unitPrice: z.number().int().describe("Cent, wie eingegeben (netto oder brutto)"),
-  taxRate: z.number().int().describe("Basispunkte"),
-  net: z.number().int().describe("Zeilennetto in Cent"),
+  unitPrice: inCents(z.number().int()).describe("Cent, wie eingegeben (netto oder brutto)"),
+  taxRate: inBasisPoints(z.number().int()).describe("Basispunkte"),
+  net: inCents(z.number().int()).describe("Zeilennetto in Cent"),
+  arbeitskosten: z.boolean().describe("Arbeits-, Maschinen- und Fahrtkosten (§ 35a EStG)"),
+  heading: z.string().describe("Überschrift über der Position im PDF; leer = keine"),
+  subtotalAfter: z.boolean().describe("Zwischensumme nach der Position im PDF"),
+  hidePrice: z.boolean().describe("Preis ausgeblendet; im XML in einer Pauschale mit den Positionen ohne Preis bis zur Überschrift oder Zwischensumme"),
 });
 
 const LIST_STATUS = ["entwurf", "offen", "teilbezahlt", "bezahlt", "ausgebucht", "ueberfaellig", "storniert", "storno", "korrektur"] as const;
@@ -229,10 +259,10 @@ const invoiceSummaryShape = {
   customer: z.string().describe("Name des Kunden"),
   issueDate: isoDate,
   dueDate: isoDate,
-  net: z.number().int().describe(CENTS),
-  gross: z.number().int().describe(CENTS),
-  paid: z.number().int().describe(`Bezahlt laut Bankabgleich; ${CENTS}`),
-  open: z.number().int().describe(`Noch offen; ${CENTS}`),
+  net: inCents(z.number().int()).describe(CENTS),
+  gross: inCents(z.number().int()).describe(CENTS),
+  paid: inCents(z.number().int()).describe(`Bezahlt laut Bankabgleich; ${CENTS}`),
+  open: inCents(z.number().int()).describe(`Noch offen; ${CENTS}`),
   externalSource: z.string().nullable(),
   externalId: z.string().nullable(),
   url: z.url().describe("Seite der Rechnung in Haben, dort wird festgeschrieben und versendet"),
@@ -245,23 +275,32 @@ export const invoiceSchema = z
   .object({
     ...invoiceSummaryShape,
     correctsId: z.uuid().nullable().describe("Storno und Korrektur: die ursprüngliche Rechnung"),
+    replacesInvoiceId: z.uuid().nullable().describe("Rechnungsaustausch: die ersetzte Rechnung"),
     serviceFrom: isoDate.nullable(),
     serviceTo: isoDate.nullable(),
     paymentTermDays: z.number().int(),
-    skonto: z.array(z.object({ days: z.number().int(), percent: z.number().int() })).describe("Skontostufen: Frist in Tagen, Satz in Basispunkten"),
+    paymentMethod: z.enum(INVOICE_PAYMENT_METHODS),
+    sepaMandateId: z.uuid().nullable().describe("Bei lastschrift: das Mandat, sonst null"),
+    paidVia: z.string().nullable(),
+    paidOn: isoDate.nullable(),
+    skonto: z
+      .array(z.object({ days: z.number().int(), percent: inBasisPoints(z.number().int()) }))
+      .describe("Skontostufen: Frist in Tagen, Satz in Basispunkten"),
     format: z.enum(["zugferd", "xrechnung-cii", "xrechnung-ubl"]),
     intro: z.string(),
     note: z.string(),
+    propertyRetention: z.boolean(),
     buyerOrderReference: z.string().describe("Bestellnummer des Kunden (BT-13); leer = keine"),
     sellerOrderReference: z.string().describe("Eigene Auftragsnummer (BT-14); leer = keine"),
     despatchAdviceReference: z.string().describe("Lieferscheinnummer (BT-16); leer = keine"),
     language: z.enum(["de", "en"]),
     taxTreatment: z.enum(TAX_TREATMENT_KEYS),
     exemptionReason: z.string(),
+    taxDetails: draftFields.taxDetails,
     priceMode: z.enum(PRICE_MODES),
     currency: z.string(),
     exchangeRate: z.string().nullable().describe("1 EUR = Kurs; Beträge in Cent sind bei Fremdwährung in Euro umgerechnet"),
-    tax: z.number().int().describe(CENTS),
+    tax: inCents(z.number().int()).describe(CENTS),
     lines: z.array(lineSchema),
     createdAt: timestamp,
     updatedAt: timestamp,
@@ -276,116 +315,6 @@ export const invoiceQuerySchema = z
     contactId: z.uuid().optional(),
     externalSource: z.string().trim().min(1).max(40).optional().describe("Nur Rechnungen dieser Plattform"),
     externalId: z.string().trim().min(1).max(100).optional().describe("Mit externalSource: die Rechnung zu dieser Bestellung"),
-    ...pageQuery,
-  })
-  .strict();
-
-// ── Belege ────────────────────────────────────────────────────────────────────
-
-const MB = MAX_DOCUMENT_SIZE / 1024 / 1024;
-
-/** Formate wie beim Upload unter Belege; Haben erkennt sie am Inhalt, nicht am Namen oder am angegebenen Typ */
-export const DOCUMENT_MEDIA_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic", "application/xml", "text/xml"] as const;
-
-/**
- * Neuer Beleg als multipart/form-data. Lieferant, Nummer, Datum und Beträge nimmt die API bewusst nicht an: Sie kommen
- * wie beim Upload in Haben aus der E-Rechnung oder der KI-Auslesung, die sie sonst überschriebe, und geprüft wird in Haben.
- */
-export const documentUploadSchema = z
-  .object({
-    datei: z
-      .file()
-      .optional()
-      .describe(`Der Beleg: PDF, JPEG, PNG, WebP, HEIC oder E-Rechnungs-XML (XRechnung, ZUGFeRD), höchstens ${MB} MB; statt dessen auch im Feld file`),
-    // Paperless-ngx hängt die Datei in seiner Webhook-Aktion fest unter „file“ an (#104); eine Datei je Anfrage
-    file: z.file().optional().describe("Wie datei, für Werkzeuge mit festem Feldnamen wie die Webhook-Aktion von Paperless-ngx; nur eines von beiden"),
-    note: z.string().max(2000).optional().describe("Notiz am Beleg, z. B. woher er kommt"),
-    externalSource: documentReferenceSchema.shape.externalSource
-      .optional()
-      .describe("Quelle des Belegs, z. B. archiv, scanner oder mail; nur zusammen mit externalId"),
-    externalId: documentReferenceSchema.shape.externalId.optional().describe("Kennung des Dokuments in der Quelle; mit externalSource eindeutig"),
-  })
-  .strict()
-  .refine((d) => d.datei !== undefined || d.file !== undefined, { message: "Die Datei fehlt: bitte im Feld datei (oder file) mitschicken.", path: ["datei"] })
-  .refine((d) => d.datei === undefined || d.file === undefined, {
-    message: "Eine Datei je Anfrage: bitte im Feld datei oder file, nicht beide.",
-    path: ["file"],
-  })
-  .refine((d) => (d.externalSource === undefined) === (d.externalId === undefined), {
-    message: "externalSource und externalId nur zusammen angeben",
-    path: ["externalId"],
-  })
-  .register(requestSchemas, { id: "DocumentUpload" });
-
-/**
- * Werte, die ein Werkzeug oder KI-Assistent selbst aus dem Beleg gelesen hat; dasselbe Schema wie die Antwort der
- * KI-Auslesung, mit denselben Prüfungen danach.
- */
-export const documentExtractionSchema = suppliedExtractionSchema.register(requestSchemas, { id: "DocumentExtraction" });
-
-const documentSummaryShape = {
-  id: z.uuid(),
-  filename: z.string().describe("Dateiname beim Hochladen"),
-  mimeType: z.string().describe("Erkannter Dateityp"),
-  status: z.enum(["neu", "gebucht"]).describe("neu = „Zu prüfen“ in Haben; gebucht = geprüft, gebucht und unveränderlich"),
-  booked: z.boolean().describe("Ob der Beleg gebucht ist"),
-  extractionStatus: z
-    .enum(["keine", "laeuft", "fertig", "fehler"])
-    .describe("Auslesung der Felder: keine, läuft (KI im Hintergrund), fertig oder fehler (dann in Haben von Hand)"),
-  supplierName: z.string().describe("Lieferant, leer bis ausgelesen oder eingetragen"),
-  invoiceNumber: z.string(),
-  documentDate: isoDate.nullable().describe("Belegdatum"),
-  category: z.string().nullable().describe("Kategorie der Ausgabe, z. B. software"),
-  currency: z.string(),
-  gross: z.number().int().describe(`Brutto in Euro; ${CENTS}`),
-  externalSource: z.string().nullable(),
-  externalId: z.string().nullable(),
-  uploadedAt: timestamp,
-  bookedAt: timestamp.nullable().describe("Zeitpunkt des Buchens"),
-  cancelledOn: isoDate
-    .nullable()
-    .describe(
-      "Storniert: Datum der Gegenbuchung, die die Buchung aufhebt (im noch nicht gemeldeten Zeitraum der Belegbuchung deren Datum, sonst der Tag des Stornos); der Beleg bleibt gebucht und unveränderlich",
-    ),
-  url: z.url().describe("Seite des Belegs in Haben, dort wird geprüft und gebucht"),
-};
-
-export const documentSummarySchema = z.object(documentSummaryShape).register(responseSchemas, { id: "DocumentSummary" });
-export const documentListSchema = page(documentSummarySchema).register(responseSchemas, { id: "DocumentList" });
-
-export const documentSchema = z
-  .object({
-    ...documentSummaryShape,
-    size: z.number().int().describe("Größe in Bytes"),
-    extractedBy: z.enum(["zugferd", "xrechnung", "ki", "manuell"]).nullable().describe("Woher die Felder stammen"),
-    extractionError: z.string().nullable().describe("Hinweis oder Fehler der Auslesung"),
-    supplierUstId: z.string(),
-    dueDate: isoDate.nullable(),
-    payment: z.enum(["bank", "privat", "kasse"]),
-    note: z.string(),
-    privateShare: z.number().int().describe("Privatanteil in Prozent"),
-    reverseCharge: z
-      .enum(["eu", "drittland", "ig_erwerb"])
-      .nullable()
-      .describe("Steuer schuldest du selbst (§ 13b, innergemeinschaftlicher Erwerb); null = normale Rechnung"),
-    exchangeRate: z.string().nullable().describe("Bei Fremdwährung: 1 EUR = Kurs Fremdwährung"),
-    net: z.number().int().describe(`Netto in Euro; ${CENTS}`),
-    tax: z.number().int().describe(`Steuer in Euro; ${CENTS}`),
-    amounts: z
-      .array(z.object({ taxRate: z.number().int().describe("Basispunkte"), net: z.number().int(), tax: z.number().int() }))
-      .describe("Beträge je Steuersatz in Euro-Cent"),
-    issues: z.array(z.string()).describe("Was vor dem Buchen noch fehlt; leer, wenn bereit oder gebucht"),
-    replacedById: z.uuid().nullable().describe("Bei einem stornierten Beleg: der neu erfasste Beleg mit derselben Datei"),
-    replacesId: z.uuid().nullable().describe("Bei einer Neuerfassung: der stornierte Beleg, den dieser ersetzt"),
-    updatedAt: timestamp,
-  })
-  .register(responseSchemas, { id: "Document" });
-
-export const documentQuerySchema = z
-  .object({
-    status: z.enum(["neu", "gebucht"]).optional().describe("neu = „Zu prüfen“, gebucht"),
-    externalSource: z.string().trim().min(1).max(40).optional().describe("Nur Belege aus dieser Quelle"),
-    externalId: z.string().trim().min(1).max(100).optional().describe("Mit externalSource: der Beleg zu diesem Dokument"),
     ...pageQuery,
   })
   .strict();

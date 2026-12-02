@@ -1,10 +1,13 @@
 import { discountFromColumns, formatExchangeRate, type UnitLabel } from "@haben/core";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, isNotNull } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
 import { isUniqueViolation } from "../../errors.ts";
-import { insertDraft, type DraftInput, type Invoice, type InvoiceLine } from "./invoices.ts";
+import { lineLayout } from "./draft-line.ts";
+import type { DraftInput } from "./draft-schema.ts";
+import { assertCustomer, insertDraft } from "./invoice-drafts.ts";
+import type { Invoice, InvoiceLine } from "./invoices.ts";
 
 /*
  * Externe Referenz eines Rechnungsentwurfs (#199): Plattform und Bestellnummer eines Vorgangs außerhalb von Haben, etwa
@@ -40,15 +43,35 @@ export async function findInvoiceByReference(reference: ExternalReference): Prom
   return invoice ?? null;
 }
 
+/** Alle Quellen, aus denen schon Rechnungen kommen, für die Wahl beim Recht rechnungen:festschreiben (#1918) */
+export async function externalInvoiceSources(): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ source: schema.invoices.externalSource })
+    .from(schema.invoices)
+    .where(isNotNull(schema.invoices.externalSource))
+    .orderBy(asc(schema.invoices.externalSource));
+  return rows.flatMap((row) => (row.source ? [row.source] : []));
+}
+
 /**
  * Legt einen Entwurf mit externer Referenz an, oder liefert die Rechnung, die schon diese Referenz trägt (Entwurf oder
  * festgeschrieben, unverändert). `created` sagt, welcher Fall eingetreten ist.
  */
-export async function createDraftForReference(actor: string, input: DraftInput, reference: ExternalReference): Promise<{ invoice: Invoice; created: boolean }> {
+export async function createDraftForReference(
+  actor: string,
+  input: DraftInput,
+  reference: ExternalReference,
+  /** false = der Kontakt kommt aus den Einstellungen (Store-Gesellschaft), nicht aus einer Eingabe; dort gilt, was gespeichert ist */
+  { checkContact = true }: { checkContact?: boolean } = {},
+): Promise<{ invoice: Invoice; created: boolean }> {
   const existing = await findInvoiceByReference(reference);
   if (existing) return { invoice: existing, created: false };
   try {
-    return { invoice: await withActor(actor, (tx) => insertDraft(tx, input, reference)), created: true };
+    const invoice = await withActor(actor, async (tx) => {
+      if (checkContact) await assertCustomer(tx, input.contactId);
+      return insertDraft(tx, input, reference);
+    });
+    return { invoice, created: true };
   } catch (error) {
     // Gleichzeitig angelegt: die andere Anfrage hat gewonnen, ihr Entwurf gilt
     if (!isUniqueViolation(error, "invoices_external_ref")) throw error;
@@ -65,22 +88,33 @@ export async function createDraftForReference(actor: string, input: DraftInput, 
 export function draftInputOf(invoice: Invoice, lines: InvoiceLine[]): DraftInput {
   return {
     contactId: invoice.contactId,
+    contactPersonId: invoice.contactPersonId,
+    bankverbindungId: invoice.bankverbindungId,
     issueDate: invoice.issueDate,
     serviceFrom: invoice.serviceFrom,
     serviceTo: invoice.serviceTo,
     paymentTermDays: invoice.paymentTermDays,
+    paymentMethod: invoice.paymentMethod,
+    sepaMandateId: invoice.sepaMandateId,
+    paidVia: invoice.paidVia,
+    paidOn: invoice.paidOn,
     skonto: invoice.skonto,
     format: invoice.format,
     intro: invoice.intro,
     note: invoice.note,
+    propertyRetention: invoice.propertyRetention,
+    groupedNumbering: invoice.groupedNumbering,
     buyerOrderReference: invoice.buyerOrderReference,
     sellerOrderReference: invoice.sellerOrderReference,
     despatchAdviceReference: invoice.despatchAdviceReference,
     taxTreatment: invoice.taxTreatment,
     exemptionReason: invoice.exemptionReason,
+    taxDetails: invoice.taxDetails,
     priceMode: invoice.priceMode,
     language: invoice.language,
     variant: invoice.variant,
+    advanceType: invoice.advanceType,
+    replacesInvoiceId: invoice.replacesInvoiceId,
     quoteId: invoice.quoteId,
     deducts: [...new Set(lines.flatMap((line) => (line.deductionOf ? [line.deductionOf] : [])))],
     currency: invoice.currency,
@@ -99,6 +133,8 @@ export function draftInputOf(invoice: Invoice, lines: InvoiceLine[]): DraftInput
         unitPrice: line.unitPrice,
         taxRate: line.taxRate as 1900 | 700 | 0,
         discount: discountFromColumns(line.discountPercent, line.discountAmount),
+        arbeitskosten: line.arbeitskosten,
+        ...lineLayout(line),
       })),
   };
 }

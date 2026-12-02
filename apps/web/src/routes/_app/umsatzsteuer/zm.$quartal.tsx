@@ -1,13 +1,17 @@
-import { formatEuro, parsePeriodKey, periodKey, periodLabel, ZM_ART_LABEL, zmEuro } from "@haben/core";
+import { formatEuro, parsePeriodKey, periodKey, periodLabel, type VatPeriod, ZM_ART_LABEL, zmEuro } from "@haben/core";
 import { Link, createFileRoute, notFound, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { ElsterSubmit } from "../../../components/ElsterSubmit.tsx";
+import { OutcomeStatus } from "../../../components/Status.tsx";
 import { Icon } from "../../../components/Icon.tsx";
+import { EricHinweis } from "../../../components/EricHinweis.tsx";
 import { ELSTER_KIND_LABEL, elsterNotice, type ElsterKind } from "../../../lib/elster.ts";
 import { formatDate, formatDateTime, formatLongDate } from "../../../lib/format.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getZm, submitZmMeldung } from "../../../server/functions/zm.ts";
-import { Field } from "../../../components/Field.tsx";
+import { ZmBestaetigung } from "../../../components/umsatzsteuer/ZmBestaetigung.tsx";
+import { ZeitraumAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { zeitraumSchritt } from "../../../lib/jahre.ts";
 
 export const Route = createFileRoute("/_app/umsatzsteuer/zm/$quartal")({
   loader: ({ params }) => {
@@ -22,10 +26,33 @@ export const Route = createFileRoute("/_app/umsatzsteuer/zm/$quartal")({
 type Data = Awaited<ReturnType<typeof getZm>>;
 type Zeile = Data["zeilen"][number];
 
+/** Quartal im Seitenkopf; die Pfeile blättern um ein Quartal, die Seite entsteht beim Wechsel neu, Auswahl und Pfeil behalten den Fokus */
+function QuartalImKopf({ period, quartale }: { period: VatPeriod; quartale: VatPeriod[] }) {
+  const navigate = useNavigate();
+  const zeitraum = { jahr: period.year, code: period.month };
+  const zurueck = zeitraumSchritt(zeitraum, -1);
+  const vor = zeitraumSchritt(zeitraum, 1);
+  const ziel = (z: { jahr: number; code: number }) => periodKey({ year: z.jahr, month: z.code });
+  return (
+    <Zeitraumwahl
+      label="Quartal wählen"
+      fokus="zm-quartal"
+      zurueck={zurueck ? { label: zurueck.label, link: { to: "/umsatzsteuer/zm/$quartal", params: { quartal: ziel(zurueck.ziel) } } } : null}
+      vor={vor ? { label: vor.label, link: { to: "/umsatzsteuer/zm/$quartal", params: { quartal: ziel(vor.ziel) } } } : null}
+    >
+      <ZeitraumAuswahl
+        label="Quartal"
+        wert={periodKey(period)}
+        optionen={quartale.map((option) => ({ value: periodKey(option), label: periodLabel(option) }))}
+        onWahl={(quartal) => void navigate({ to: "/umsatzsteuer/zm/$quartal", params: { quartal } })}
+      />
+    </Zeitraumwahl>
+  );
+}
+
 /** Zusammenfassende Meldung eines Quartals (§ 18a UStG): Zeilen aus den Rechnungen, Vorprüfung, Übermittlung und Verlauf */
 function ZmPage() {
   const data = Route.useLoaderData();
-  const navigate = useNavigate();
   const key = periodKey(data.period);
   const options = data.quartale.some((q) => periodKey(q) === key) ? data.quartale : [...data.quartale, data.period];
 
@@ -36,25 +63,12 @@ function ZmPage() {
           <div className="eyebrow">Umsatzsteuer › Zusammenfassende Meldung</div>
           <h1>{periodLabel(data.period)}</h1>
         </div>
-        <Field label="Quartal">
-          {(control) => (
-            <select {...control} value={key} onChange={(event) => navigate({ to: "/umsatzsteuer/zm/$quartal", params: { quartal: event.target.value } })}>
-              {options.map((option) => (
-                <option key={periodKey(option)} value={periodKey(option)}>
-                  {periodLabel(option)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+        <div className="actions">
+          <QuartalImKopf period={data.period} quartale={options} />
+        </div>
       </div>
 
-      {data.mode === "simuliert" && (
-        <div className="banner banner-info" role="status">
-          <Icon name="info" />
-          <span>ERiC ist nicht eingerichtet. Prüfen und Senden laufen simuliert, nichts geht an das Bundeszentralamt für Steuern.</span>
-        </div>
-      )}
+      {data.mode === "simuliert" && <EricHinweis empfaenger="Bundeszentralamt für Steuern" />}
       {data.issues.map((issue) => (
         <div key={issue.text} className={`banner ${issue.tone === "info" ? "banner-info" : ""}`} role="status">
           <Icon name={issue.tone === "info" ? "info" : "alert"} />
@@ -63,7 +77,9 @@ function ZmPage() {
             {issue.tone === "error" && issue.text.includes("Firmendaten") && (
               <>
                 {" "}
-                <Link to="/einstellungen">In den Einstellungen ergänzen</Link>
+                <Link to="/einstellungen" search={{ bereich: "firma" }}>
+                  In den Einstellungen ergänzen
+                </Link>
               </>
             )}
           </span>
@@ -115,6 +131,7 @@ function ZmPage() {
               </table>
             </details>
           )}
+          {data.bestaetigung.moeglich && data.zeilen.length > 0 && <ZmBestaetigung period={data.period} offen={data.bestaetigung.offen} />}
         </section>
         <ZmSenden data={data} />
       </div>
@@ -198,8 +215,8 @@ function ZmSenden({ data }: { data: Data }) {
             {data.submissions.map((entry) => (
               <li key={entry.id}>
                 {ELSTER_KIND_LABEL[entry.kind]}
-                {entry.berichtigt ? " (Berichtigung)" : ""} {entry.ok ? "OK" : `Fehler ${entry.code}`} · {formatDateTime(entry.createdAt)} ·{" "}
-                {entry.zeilen.length} {entry.zeilen.length === 1 ? "Zeile" : "Zeilen"}
+                {entry.berichtigt ? " (Berichtigung)" : ""} <OutcomeStatus ok={entry.ok}>{entry.ok ? "OK" : `Fehler ${entry.code}`}</OutcomeStatus> ·{" "}
+                {formatDateTime(entry.createdAt)} · {entry.zeilen.length} {entry.zeilen.length === 1 ? "Zeile" : "Zeilen"}
                 {entry.transferTicket ? ` · Ticket ${entry.transferTicket}` : ""}
                 {entry.hasPdf && (
                   <>

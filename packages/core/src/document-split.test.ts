@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { allocateSplitTax, documentSplitPosting, splitIssues, type DocumentSplitLine } from "./document-split.ts";
+import { verweisIssues } from "./beleg-positionen.ts";
+import {
+  allocateSplitTax,
+  documentSplitPosting,
+  privatanteilAbspalten,
+  splitIssues,
+  type AbspaltbarePosition,
+  type DocumentSplitLine,
+} from "./document-split.ts";
+import { istPrivatentnahme, PRIVATENTNAHME, type ExpenseCategory } from "./posting.ts";
 import { computeEuer } from "./euer.ts";
 import { totalsFromTaxes } from "./invoice.ts";
 import { documentPosting, paidTaxShares } from "./posting.ts";
@@ -10,6 +19,10 @@ import { documentPosting, paidTaxShares } from "./posting.ts";
  */
 
 const issueAmounts = [{ taxRate: 1900, net: 17_000, tax: 3_230 }];
+
+/** Die Privatentnahme steht noch nicht in EXPENSE_CATEGORIES (kommt mit der Buchung, #1975) und ist deshalb keine ExpenseCategory */
+const entnahmeKategorie = PRIVATENTNAHME as ExpenseCategory;
+const istPrivat = (line: DocumentSplitLine) => istPrivatentnahme(line.category);
 const issueLines: DocumentSplitLine[] = [
   { category: "wareneinkauf", taxRate: 1900, net: 10_000 },
   { category: "software", taxRate: 1900, net: 5_000 },
@@ -63,9 +76,49 @@ describe("allocateSplitTax", () => {
     expect(allocated.map((l) => l.tax)).toEqual([210, 380, 0, 70]);
   });
 
+  it("ohne Entnahme bleibt die Verteilung wie bisher: kaufmännisch gerundet, Rest auf die größte Zeile (#1976)", () => {
+    // Beispiel des Maintainers: 0,40 / 29,98 / 0,15 / 41,94 € netto zu 19 %, Steuer 13,77 €. Bisher 0,08 / 5,70 /
+    // 0,03 / 7,96 €; Abrunden nach größtem Bruchteil ergäbe 0,07 / 5,70 / 0,03 / 7,97 €.
+    const lines: DocumentSplitLine[] = [
+      { category: "wareneinkauf", taxRate: 1900, net: 40 },
+      { category: "software", taxRate: 1900, net: 2_998 },
+      { category: "buero", taxRate: 1900, net: 15 },
+      { category: "sonstiges", taxRate: 1900, net: 4_194 },
+    ];
+    const allocated = allocateSplitTax(lines, [{ taxRate: 1900, net: 7_247, tax: 1_377 }]);
+    expect(allocated.map((l) => l.tax)).toEqual([8, 570, 3, 796]);
+    expect(sumOf(allocated.map((l) => l.tax))).toBe(1_377);
+  });
+
   it("Gutschrift: negative Zeilen bekommen negative Steuer, exakt gespiegelt", () => {
     const negated = issueLines.map((l) => ({ ...l, net: -l.net }));
     expect(allocateSplitTax(negated, [{ taxRate: 1900, net: -17_000, tax: -3_230 }]).map((l) => l.tax)).toEqual([-1_900, -950, -380]);
+  });
+
+  it("teilt die Steuer je Satz zuerst zwischen Betrieb und Entnahme (#1976)", () => {
+    // Fünf Zeilen zu je 3 ct netto bei 19 %, Steuer des Belegs 3 ct: Vorher trug die erste Zeile den Rundungsrest,
+    // betrieblich waren es dann 4 ct (Entnahme vorn) oder 2 ct (hinten) — der abziehbare Teil hing an der Reihenfolge.
+    const betrieb: DocumentSplitLine[] = Array.from({ length: 4 }, () => ({ category: "wareneinkauf", taxRate: 1900, net: 3 }));
+    const entnahme: DocumentSplitLine = { category: entnahmeKategorie, taxRate: 1900, net: 3 };
+    const amounts = [{ taxRate: 1900, net: 15, tax: 3 }];
+    for (const lines of [
+      [entnahme, ...betrieb],
+      [...betrieb, entnahme],
+    ]) {
+      const allocated = allocateSplitTax(lines, amounts);
+      expect(sumOf(allocated.filter((line) => istPrivat(line)).map((line) => line.tax))).toBe(1);
+      expect(sumOf(allocated.filter((line) => !istPrivat(line)).map((line) => line.tax))).toBe(2);
+      expect(sumOf(allocated.map((line) => line.tax))).toBe(3);
+    }
+  });
+
+  it("Gutschrift: die Entnahme bekommt ihren negativen Anteil, der Betrieb bleibt negativ (#1976)", () => {
+    const betrieb: DocumentSplitLine[] = Array.from({ length: 4 }, () => ({ category: "wareneinkauf", taxRate: 1900, net: -3 }));
+    const entnahme: DocumentSplitLine = { category: entnahmeKategorie, taxRate: 1900, net: -3 };
+    const allocated = allocateSplitTax([entnahme, ...betrieb], [{ taxRate: 1900, net: -15, tax: -3 }]);
+    expect(allocated.filter((line) => istPrivat(line)).map((line) => line.tax)).toEqual([-1]);
+    expect(sumOf(allocated.filter((line) => !istPrivat(line)).map((line) => line.tax))).toBe(-2);
+    expect(sumOf(allocated.map((line) => line.tax))).toBe(-3);
   });
 });
 
@@ -268,5 +321,182 @@ describe("EÜR mit aufgeteiltem Beleg", () => {
     const euer = computeEuer(2026, [{ kind: "document", date: "2026-03-10", paid: 20_230, totals: issueTotals, category: "software" }]);
     expect(amount(euer, "ausgabe:software")).toBe(17_000);
     expect(amount(euer, "vorsteuer")).toBe(3_230);
+  });
+});
+
+describe("documentSplitPosting mit eigenem Konto (#270)", () => {
+  const eigenesKonto = { SKR03: "4999", SKR04: "6999" } as const;
+
+  describe.each(["SKR03", "SKR04"] as const)("%s", (kontenrahmen) => {
+    const k = KONTEN[kontenrahmen];
+    const mitKonto: DocumentSplitLine[] = [
+      { category: "wareneinkauf", taxRate: 1900, net: 10_000 },
+      { category: "software", taxRate: 1900, net: 5_000, account: eigenesKonto[kontenrahmen] },
+      { category: "buero", taxRate: 1900, net: 2_000 },
+    ];
+
+    it("bucht die Zeile mit eigenem Konto auf dessen Nummer, die übrigen wie bisher; Beträge und Vorsteuer bleiben", () => {
+      const eigen = documentSplitPosting(issueTotals, allocateSplitTax(mitKonto, issueAmounts), kontenrahmen, "einzelunternehmen", "bank");
+      const ohne = documentSplitPosting(issueTotals, allocateSplitTax(issueLines, issueAmounts), kontenrahmen, "einzelunternehmen", "bank");
+      const betrag = (lines: typeof eigen, account: string) => lines.filter((l) => l.account === account).reduce((s, l) => s + l.debit, 0);
+      expect(betrag(eigen, eigenesKonto[kontenrahmen])).toBe(5_000);
+      expect(betrag(eigen, k.software)).toBe(0);
+      expect(betrag(eigen, k.ware)).toBe(betrag(ohne, k.ware));
+      expect(betrag(eigen, k.buero)).toBe(betrag(ohne, k.buero));
+      expect(betrag(eigen, k.vorsteuer19)).toBe(betrag(ohne, k.vorsteuer19));
+      // dieselbe Summe Soll und Haben wie ohne eigenes Konto
+      expect(sumOf(eigen.map((l) => l.debit))).toBe(sumOf(ohne.map((l) => l.debit)));
+      expect(sumOf(eigen.map((l) => l.credit))).toBe(sumOf(ohne.map((l) => l.credit)));
+    });
+
+    it("zwei Zeilen derselben Kategorie, eine mit und eine ohne eigenes Konto, bleiben getrennte Aufwandszeilen", () => {
+      const lines: DocumentSplitLine[] = [
+        { category: "software", taxRate: 1900, net: 5_000, account: eigenesKonto[kontenrahmen] },
+        { category: "software", taxRate: 1900, net: 3_000 },
+      ];
+      const amounts = [{ taxRate: 1900, net: 8_000, tax: 1_520 }];
+      const result = documentSplitPosting(
+        totalsFromTaxes([{ rate: 1900, base: 8_000, tax: 1_520 }]),
+        allocateSplitTax(lines, amounts),
+        kontenrahmen,
+        "einzelunternehmen",
+        "bank",
+      );
+      const gesucht: string[] = [eigenesKonto[kontenrahmen], k.software];
+      expect(result.filter((l) => l.debit > 0 && gesucht.includes(l.account)).map((l) => [l.account, l.debit])).toEqual(
+        expect.arrayContaining([
+          [eigenesKonto[kontenrahmen], 5_000],
+          [k.software, 3_000],
+        ]),
+      );
+    });
+  });
+});
+
+describe("Gemischte Vorzeichen (#1976)", () => {
+  it("ohne Entnahme wie bisher: Gewicht ist das vorzeichenbehaftete Netto", () => {
+    // +100,00 € und −50,00 € zu 19 % mit 9,50 € Steuer: 19,00 € und −9,50 €, nicht 6,33 € und 3,17 € wie mit Σ|Netto|
+    const lines: DocumentSplitLine[] = [
+      { category: "buero", taxRate: 1900, net: 10_000 },
+      { category: "software", taxRate: 1900, net: -5_000 },
+    ];
+    expect(allocateSplitTax(lines, [{ taxRate: 1900, net: 5_000, tax: 950 }]).map((line) => line.tax)).toEqual([1_900, -950]);
+  });
+
+  it("weist einen Satz mit Entnahme und gemischten Vorzeichen ab, statt ihn zu verteilen", () => {
+    // −200,00 € betrieblich und +300,00 € Entnahme zu 19 %, Steuer 19,00 €: der Nenner der Entnahme verrechnet die
+    // Vorzeichen und ergäbe −38,00 € / +57,00 €. Ohne Zuteilung bleibt es bei 0 und splitIssues meldet den Satz.
+    const amounts = [{ taxRate: 1900, net: 10_000, tax: 1_900 }];
+    const lines: DocumentSplitLine[] = [
+      { category: "buero", taxRate: 1900, net: -20_000 },
+      { category: entnahmeKategorie, taxRate: 1900, net: 30_000 },
+    ];
+    const allocated = allocateSplitTax(lines, amounts);
+    expect(allocated.map((line) => line.tax)).toEqual([0, 0]);
+    expect(splitIssues(allocated, amounts)).toEqual([
+      "Aufteilung 19 %: Vorsteuer der Zeilen 0,00\u00a0€, Beleg 19,00\u00a0€",
+      "Aufteilung 19 %: Zeilen mit Plus und Minus gemischt; eine Gutschrift hat nur negative Zeilen",
+    ]);
+  });
+
+  it("hebt sich das Netto des Satzes auf, bleibt es nicht still bei 0", () => {
+    const amounts = [{ taxRate: 1900, net: 0, tax: 0 }];
+    const lines: DocumentSplitLine[] = [
+      { category: "buero", taxRate: 1900, net: -20_000 },
+      { category: entnahmeKategorie, taxRate: 1900, net: 20_000 },
+    ];
+    const allocated = allocateSplitTax(lines, amounts);
+    expect(allocated.map((line) => line.tax)).toEqual([0, 0]);
+    expect(splitIssues(allocated, amounts)).toEqual(["Aufteilung 19 %: Zeilen mit Plus und Minus gemischt; eine Gutschrift hat nur negative Zeilen"]);
+  });
+});
+
+describe("privatanteilAbspalten (#1975)", () => {
+  // 33,60 € netto mit 6,38 € Steuer, 39,98 € brutto
+  const internet: AbspaltbarePosition = { category: "internet", taxRate: 1900, net: 3_360, tax: 638, account: "4926" };
+  const abspalten = (line: AbspaltbarePosition, prozent: number) => {
+    const [betrieblich, privat] = privatanteilAbspalten([line], 1, prozent);
+    return { betrieblich: betrieblich!, privat: privat! };
+  };
+
+  it("teilt 39,98 € brutto zu 25 % in 10,00 € Privatentnahme (8,40 € netto, 1,60 € Steuer) mit Verweis und den Rest; das eigene Konto bleibt betrieblich", () => {
+    expect(privatanteilAbspalten([internet], 1, 25)).toEqual([
+      { category: "internet", taxRate: 1900, net: 2_520, tax: 478, account: "4926" },
+      { category: entnahmeKategorie, taxRate: 1900, net: 840, tax: 160, parentId: 1 },
+    ]);
+  });
+
+  it("setzt den Anteil hinter seine Position und rückt spätere Verweise mit", () => {
+    const telefon: AbspaltbarePosition = { category: "telefon", taxRate: 1900, net: 1_000, tax: 190 };
+    const vorher = privatanteilAbspalten([internet, telefon], 2, 40);
+    expect(vorher.map((p) => [p.category, p.net, p.tax, p.parentId ?? null])).toEqual([
+      ["internet", 3_360, 638, null],
+      ["telefon", 600, 114, null],
+      [entnahmeKategorie, 400, 76, 2],
+    ]);
+    const nachher = privatanteilAbspalten(vorher, 1, 25);
+    expect(nachher.map((p) => [p.category, p.net, p.parentId ?? null])).toEqual([
+      ["internet", 2_520, null],
+      [entnahmeKategorie, 840, 1],
+      ["telefon", 600, null],
+      [entnahmeKategorie, 400, 3],
+    ]);
+    expect(verweisIssues(nachher)).toEqual([]);
+  });
+
+  it("weist eine Position ab, die es nicht gibt oder die schon einen Anteil hat", () => {
+    const geteilt = privatanteilAbspalten([internet], 1, 25);
+    expect(() => privatanteilAbspalten(geteilt, 1, 10)).toThrow(/schon einen Privatanteil/);
+    expect(() => privatanteilAbspalten(geteilt, 2, 10)).toThrow(/Privatentnahme/);
+    expect(() => privatanteilAbspalten([internet], 2, 25)).toThrow(/gibt es auf diesem Beleg nicht/);
+    expect(() => privatanteilAbspalten([internet], 0, 25)).toThrow(/gibt es auf diesem Beleg nicht/);
+  });
+
+  it("rundet den privaten Teil vom Brutto und seine Steuer von der Steuer kaufmännisch, der betriebliche ist der Rest (Vorgabe der Steuerberatung)", () => {
+    // 3,97 € brutto zu 25 % = 0,9925 € → privat 0,99 €; 0,63 € Steuer zu 25 % = 0,1575 € → 0,16 €, netto 0,83 €;
+    // betrieblich 2,51 € netto. Netto und Steuer je für sich gerundet wären 0,84 € + 0,16 € = 1,00 €
+    const { betrieblich, privat } = abspalten({ category: "telefon", taxRate: 1900, net: 334, tax: 63 }, 25);
+    expect([betrieblich.net, privat.net, privat.tax]).toEqual([251, 83, 16]);
+  });
+
+  it("behält bei einer Gutschrift das Vorzeichen, gespiegelt", () => {
+    const { betrieblich, privat } = abspalten({ category: "telefon", taxRate: 1900, net: -334, tax: -63 }, 25);
+    expect([betrieblich.net, privat.net, privat.tax]).toEqual([-251, -83, -16]);
+  });
+
+  it("weist 0 und 100 Prozent, Bruchteile und das Abspalten von einer Privatentnahme ab", () => {
+    expect(() => abspalten(internet, 0)).toThrow(RangeError);
+    expect(() => abspalten(internet, 100)).toThrow(RangeError);
+    expect(() => abspalten(internet, 2.5)).toThrow(RangeError);
+    expect(() => abspalten({ category: entnahmeKategorie, taxRate: 1900, net: 840, tax: 160 }, 25)).toThrow(/Privatentnahme/);
+  });
+
+  it("weist ab, wenn gerundet eine Zeile mit 0 Cent entstünde", () => {
+    // 1 ct zu 25 % ist privat 0; 1 ct zu 99 % ist privat 1 ct, betrieblich 0
+    expect(() => abspalten({ category: "telefon", taxRate: 1900, net: 1, tax: 0 }, 25)).toThrow(/0 Cent/);
+    expect(() => abspalten({ category: "telefon", taxRate: 1900, net: 1, tax: 0 }, 99)).toThrow(/0 Cent/);
+  });
+
+  it("Telefonrechnung: abgespalten und verteilt ergibt 5,76 € Vorsteuer und 2,25 € Steuer der Entnahme", () => {
+    // 42,13 € netto, 8,01 € Steuer; Internet 33,60 € netto (39,99 € brutto) zu 25 %, Telefon 8,53 € (10,15 € brutto) zu 40 % privat
+    const betraege = [{ taxRate: 1900, net: 4_213, tax: 801 }];
+    const verteilt = allocateSplitTax(
+      [
+        { category: "internet", taxRate: 1900, net: 3_360 },
+        { category: "telefon", taxRate: 1900, net: 853 },
+      ],
+      betraege,
+    );
+    const zeilen = privatanteilAbspalten(privatanteilAbspalten(verteilt, 2, 40), 1, 25);
+    const allocated = allocateSplitTax(zeilen, betraege);
+    expect(allocated.map((line) => [line.net, line.tax])).toEqual([
+      [2_520, 479],
+      [840, 160],
+      [512, 97],
+      [341, 65],
+    ]);
+    expect(sumOf(allocated.filter((line) => !istPrivat(line)).map((line) => line.tax))).toBe(576);
+    expect(sumOf(allocated.filter((line) => istPrivat(line)).map((line) => line.tax))).toBe(225);
+    expect(splitIssues(allocated, betraege)).toEqual([]);
   });
 });

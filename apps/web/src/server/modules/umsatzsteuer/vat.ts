@@ -1,5 +1,5 @@
 import { UserError } from "../../errors.ts";
-import { computeUstva, toElsterSteuernummer, type Cents, type VatPeriod, vatReturnCorrectionProblem, vatReturnSendProblem } from "@haben/core";
+import { computeUstva, toElsterSteuernummer, toWholeEuros, type Cents, type VatPeriod, vatReturnCorrectionProblem, vatReturnSendProblem } from "@haben/core";
 import { buildUstvaXml, type ElsterClient, type ElsterResult } from "@haben/elster";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { companyIssues, loadCompany } from "../stammdaten/index.ts";
@@ -7,8 +7,9 @@ import { PRODUKT_VERSION, uebermitteln, type ElsterVorgang } from "../elster/ind
 import { computeVatFigures } from "./vat-figures.ts";
 import { loadFrequencies, periodProblem } from "./zeitraum.ts";
 import { kz39For } from "./dauerfrist.ts";
+import { uebernommenBegruendung, uebernommeneJahre } from "./uebernommen.ts";
 import { withActor } from "../../db/actor.ts";
-import { db, schema } from "../../db/index.ts";
+import { db, schema, type Db, type Tx } from "../../db/index.ts";
 
 export type VatReturn = typeof schema.vatReturns.$inferSelect;
 
@@ -48,6 +49,7 @@ export interface FiguresInput {
   kz86: Cents;
   kz21?: Cents;
   kz45?: Cents;
+  kz60?: Cents;
   kz48?: Cents;
   kz66: Cents;
   kz46?: Cents;
@@ -61,6 +63,8 @@ export interface FiguresInput {
   kz93?: Cents;
   kz61?: Cents;
   kz62?: Cents;
+  /** Minderung der Bemessungsgrundlage bei Uneinbringlichkeit */
+  kz50?: Cents;
   /** Abzug der Sondervorauszahlung in der letzten Voranmeldung des Jahres */
   kz39?: Cents;
 }
@@ -72,6 +76,7 @@ function stored(ustva: ReturnType<typeof computeUstva>) {
     kz86: ustva.kz86,
     kz21: ustva.kz21,
     kz45: ustva.kz45,
+    kz60: ustva.kz60,
     kz48: ustva.kz48,
     kz66: ustva.kz66,
     kz46: ustva.kz46,
@@ -85,6 +90,7 @@ function stored(ustva: ReturnType<typeof computeUstva>) {
     kz93: ustva.kz93,
     kz61: ustva.kz61,
     kz62: ustva.kz62,
+    kz50: ustva.kz50,
     kz39: ustva.kz39,
     kz83: ustva.kz83,
   };
@@ -94,9 +100,17 @@ function stored(ustva: ReturnType<typeof computeUstva>) {
 export type DraftInput = { mode: "berechnet" } | ({ mode: "manuell"; reason?: string } & FiguresInput);
 
 /** Berechnete Kennzahlen in der Form der Voranmeldung (Bemessungsgrundlagen auf volle Euro) */
-export async function computedValues(period: VatPeriod) {
-  const [figures, kz39] = await Promise.all([computeVatFigures(period), kz39For(period)]);
-  return stored(computeUstva({ ...figures, kz39 }));
+export async function computedValues(period: VatPeriod, q: Db | Tx = db) {
+  return (await berechnet(period, q)).werte;
+}
+
+/**
+ * Wie computedValues, dazu Kz 48 ohne die Umsätze als Kleinunternehmer, wie Haben sie vor #1268 gemeldet hat: Damit
+ * erkennt der Abgleich gesendeter Voranmeldungen eine ältere Anmeldung (ohne `smallBusinessRule`) als unverändert.
+ */
+export async function berechnet(period: VatPeriod, q: Db | Tx = db) {
+  const [figures, kz39] = await Promise.all([computeVatFigures(period, q), kz39For(period, q)]);
+  return { werte: stored(computeUstva({ ...figures, kz39 })), kz48OhneKleinunternehmer: toWholeEuros(figures.kz48 - figures.kz48Kleinunternehmer) };
 }
 
 /** Legt den Entwurf des Zeitraums an oder aktualisiert ihn. */
@@ -109,6 +123,8 @@ export async function saveDraft(actor: string, period: VatPeriod, input: DraftIn
     source: draftInput.mode,
     overrideReason: draftInput.mode === "manuell" ? draftInput.reason?.trim() || null : null,
     computed,
+    // Nach welcher Zuordnung die berechneten Werte entstanden sind (#1811)
+    smallBusinessRule: "leistung" as const,
   };
   return withActor(actor, async (tx) => {
     const [draft] = await tx
@@ -143,7 +159,11 @@ export async function saveDraft(actor: string, period: VatPeriod, input: DraftIn
   });
 }
 
-/** Berichtigte Anmeldung (Kz 10) als neuer Entwurf mit den Werten der letzten gesendeten. */
+/**
+ * Berichtigte Anmeldung (Kz 10) als neuer Entwurf mit den Werten der letzten gesendeten. In einem beim Update auf das
+ * Journal übernommenen Jahr (#1200) im Modus „manuell“ mit vorbelegter Begründung: Aus den Buchungen gerechnet würde die
+ * Berichtigung die übernommene Abweichung still mitberichtigen. `computed` hält daneben die Rechnung aus dem Journal fest.
+ */
 export async function createCorrection(actor: string, period: VatPeriod): Promise<VatReturn> {
   return withActor(actor, async (tx) => {
     const [latest] = await tx
@@ -162,6 +182,7 @@ export async function createCorrection(actor: string, period: VatPeriod): Promis
       .where(and(eq(schema.vatReturns.year, period.year), eq(schema.vatReturns.month, period.month), eq(schema.vatReturns.status, "draft")))
       .limit(1);
     if (openDraft) throw new VatError("Für diesen Zeitraum gibt es schon eine Voranmeldung als Entwurf. Sende oder lösche sie zuerst.");
+    const uebernommen = latest.source === "berechnet" && (await uebernommeneJahre(tx)).has(period.year);
     const [created] = await tx
       .insert(schema.vatReturns)
       .values({
@@ -171,6 +192,7 @@ export async function createCorrection(actor: string, period: VatPeriod): Promis
         kz86: latest.kz86,
         kz21: latest.kz21,
         kz45: latest.kz45,
+        kz60: latest.kz60,
         kz48: latest.kz48,
         kz66: latest.kz66,
         kz46: latest.kz46,
@@ -184,11 +206,14 @@ export async function createCorrection(actor: string, period: VatPeriod): Promis
         kz93: latest.kz93,
         kz61: latest.kz61,
         kz62: latest.kz62,
+        kz50: latest.kz50,
         kz39: latest.kz39,
         kz83: latest.kz83,
-        source: latest.source,
-        overrideReason: latest.overrideReason,
-        computed: latest.computed,
+        source: uebernommen ? "manuell" : latest.source,
+        overrideReason: uebernommen ? uebernommenBegruendung(period.year) : latest.overrideReason,
+        computed: uebernommen ? await computedValues(period, tx) : latest.computed,
+        // Gehört zu den berechneten Werten: übernommen mit ihnen, neu mit neu berechneten (#1811)
+        smallBusinessRule: uebernommen ? "leistung" : latest.smallBusinessRule,
         berichtigt: true,
         correctsId: latest.id,
       })

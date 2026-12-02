@@ -2,6 +2,7 @@ import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
 import { useState, type FormEvent } from "react";
 import { ORDER_KINDS, ORDER_STATUSES } from "../../../components/archiv/OrderDocuments.tsx";
 import { FilePicker } from "../../../components/FilePicker.tsx";
+import { orderSourceName } from "../../../lib/auftraege.ts";
 import { errorMessage, formatDate, formatDateTime } from "../../../lib/format.ts";
 import { getOrderDocument, uploadOrderPdf } from "../../../server/functions/archive.ts";
 import styles from "../../../styles/archiv.css?url";
@@ -123,8 +124,12 @@ function OrderFiles({ files, id }: { files: OrderDetail["files"]; id: string }) 
             PDF herunterladen
           </a>
           <p className="small muted archive-fingerprint">
-            {file.origin === "manuell" ? "Manuell nachgereicht" : file.origin === "import" ? "Geprüftes Original übernommen" : "Aus sevdesk abgerufen"} am{" "}
-            {formatDateTime(file.createdAt)} · SHA-256 {file.sha256}
+            {file.origin === "manuell"
+              ? "Manuell nachgereicht"
+              : file.origin === "import"
+                ? "Geprüftes Original übernommen"
+                : `Aus ${orderSourceName(file.origin)} abgerufen`}{" "}
+            am {formatDateTime(file.createdAt)} · SHA-256 {file.sha256}
           </p>
         </>
       ) : (

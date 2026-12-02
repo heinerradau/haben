@@ -82,7 +82,7 @@ describe("computeEuer", () => {
       2026,
       [{ kind: "document", date: "2026-03-02", paid: telefon.gross, totals: telefon, category: "telefon", privateShare: 20 }],
       undefined,
-      { privateKfz: 176_700, ustEntnahmen: 107_436 },
+      { privateKfz: 176_700, anlagenabgang: 0, ustEntnahmen: 107_436 },
     );
     expect(amount(euer, "ausgabe:telefon")).toBe(3_086);
     expect(amount(euer, "vorsteuer")).toBe(586);
@@ -224,5 +224,25 @@ describe("computeEuer mit Pauschalen", () => {
     expect(euer.totalAusgaben).toBe(13_320);
     expect(euer.gewinn).toBe(-13_320);
     expect(euer.monthly.ausgaben[3]).toBe(3_720);
+  });
+});
+
+describe("computeEuer: Mahngebühren und Verzugszinsen an Lieferanten (#610)", () => {
+  it("Mahngebühren als Sonstiger Aufwand, Verzugszinsen als übrige Schuldzinsen, ohne Vorsteuer; eine Erstattung mindert", () => {
+    const euer = computeEuer(2026, [
+      { kind: "mahngebuehrGezahlt", date: "2026-03-05", amount: -300 },
+      { kind: "mahngebuehrGezahlt", date: "2026-04-05", amount: 100 },
+      { kind: "verzugszinsGezahlt", date: "2026-03-06", amount: -1_875 },
+    ]);
+    expect(amount(euer, "ausgabe:sonstiges")).toBe(200);
+    expect(amount(euer, "schuldzinsen")).toBe(1_875);
+    expect(amount(euer, "vorsteuer")).toBe(0);
+    expect(euer.totalAusgaben).toBe(200 + 1_875);
+  });
+
+  it("Gegenprobe: Mahngebühren vom Kunden bleiben eine Einnahme", () => {
+    const euer = computeEuer(2026, [{ kind: "mahnerloes", date: "2026-03-05", amount: 500 }]);
+    expect(euer.totalAusgaben).toBe(0);
+    expect(euer.totalEinnahmen).toBe(500);
   });
 });

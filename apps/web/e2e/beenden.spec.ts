@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
+import { appDatabaseUrlFuer } from "./durchlaeufe.ts";
+import { serverEnvironment } from "./server-env.ts";
 
 /*
  * Der gebaute Server muss sich auf SIGTERM selbst beenden. podman stop und docker stop warten zehn Sekunden
@@ -40,21 +42,25 @@ function exited(child: ChildProcess, timeoutMs: number): Promise<boolean> {
 }
 
 let server: ChildProcess;
+let output = "";
 
 test.beforeAll(async () => {
   // exec: kill() trifft den Server selbst, nicht nur die Shell
   server = spawn("sh", ["-c", `exec ${command}`], {
-    stdio: "ignore",
-    env: {
+    stdio: ["ignore", "pipe", "ignore"],
+    env: serverEnvironment({
       ...process.env,
-      DATABASE_URL: process.env.E2E_DATABASE_URL ?? "",
+      DATABASE_URL: appDatabaseUrlFuer(undefined, "beenden"),
       PORT: String(port),
       BETTER_AUTH_URL: `http://localhost:${port}`,
       BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? "e2e-geheimnis-mindestens-zweiunddreissig-zeichen",
       HABEN_ENCRYPTION_KEY: process.env.HABEN_ENCRYPTION_KEY ?? Buffer.alloc(32, 7).toString("base64"),
       HABEN_SCHEDULER: "off",
       HABEN_SETUP_CODE: "e2e-einrichtungscode",
-    },
+    }),
+  });
+  server.stdout?.on("data", (chunk) => {
+    output += chunk.toString();
   });
   await waitForServer(`http://localhost:${port}/login`);
 });
@@ -67,6 +73,9 @@ test("beendet sich auf SIGTERM, auch mit offenen Verbindungen zur Datenbank", as
   // Die Anmeldeseite fragt die Datenbank ab (gibt es schon ein Konto?), danach liegen Verbindungen im Pool
   const response = await fetch(`http://localhost:${port}/login`, { redirect: "manual" });
   expect(response.status).toBeLessThan(500);
+
+  await expect.poll(() => output).toContain("Sperrtrigger: 0 Befunde, 0 Hinweise");
+  expect(output.split("\n").filter((line) => line.includes("Sperrtrigger:"))).toHaveLength(1);
 
   server.kill("SIGTERM");
   expect(await exited(server, MAX_EXIT_MS)).toBe(true);

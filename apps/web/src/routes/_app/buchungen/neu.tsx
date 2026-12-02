@@ -1,28 +1,30 @@
 import {
   formatEuro,
-  FREIE_STEUERSCHLUESSEL,
-  freieBuchungIssues,
-  freieBuchungKonto,
   SACHENTNAHME_KONTEN,
   freieBuchungPosting,
   type FreierSteuerschluessel,
   isKapitalgesellschaft,
   MANUAL_MAX_LINES,
-  manualPostingIssues,
+  manualFindingTexts,
   parseEuro,
   type ManualKind,
   type ManualLine,
 } from "@haben/core";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { DatevEroeffnung } from "../../../components/DatevEroeffnung.tsx";
-import { Icon } from "../../../components/Icon.tsx";
+import { SevdeskEroeffnung } from "../../../components/SevdeskEroeffnung.tsx";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { useAction } from "../../../lib/use-action.ts";
+import { useSubmitCheck } from "../../../lib/use-submit-check.ts";
 import { createManualEntryFn, getManualEntryForm } from "../../../server/functions/journal.ts";
 import styles from "../../../styles/auswertungen.css?url";
 import { Field } from "../../../components/Field.tsx";
+import { Optionsfelder } from "../../../components/Optionsfelder.tsx";
+import { buchungsdatumFehler } from "./-buchungsdatum.ts";
+import { BuchungsZeile, SCHLUESSEL_NAME, sevdeskEroeffnungZeilen, useZeilen } from "./-buchungs-zeile.tsx";
+import { buchungsFehler, buchungsMeldungen, zellenSchluessel } from "./-buchungs-pruefung.ts";
 
 export const Route = createFileRoute("/_app/buchungen/neu")({
   loader: () => getManualEntryForm(),
@@ -30,22 +32,7 @@ export const Route = createFileRoute("/_app/buchungen/neu")({
   component: ManualEntryPage,
 });
 
-/** Eine Zeile, wie sie im Formular steht: Beträge als Text, bis zum Buchen */
-interface Row {
-  key: number;
-  account: string;
-  debit: string;
-  credit: string;
-  /** Steuerschlüssel einer freien Buchung; der Betrag ist dann brutto */
-  taxCode: FreierSteuerschluessel | "";
-}
-
-const emptyRow = (key: number): Row => ({ key, account: "", debit: "", credit: "", taxCode: "" });
-
-/** Steuerschlüssel freier Buchungen, wie sie die Auswahl nennt (docs/adr/journal-als-quelle.md, Entscheidung 4) */
-const SCHLUESSEL_NAME: Record<FreierSteuerschluessel, string> = { USt19: "USt 19 %", USt7: "USt 7 %", frei: "0 %" };
-
-/** Betrag aus dem Feld; leer = 0, unlesbar = NaN, damit die Prüfung „Betrag ungültig“ meldet */
+/** Betrag aus dem Feld; leer = 0, unlesbar = NaN (am Feld meldet das buchungsFehler, der Server „Betrag ungültig“) */
 const amountOf = (text: string) => (text.trim() === "" ? 0 : (parseEuro(text) ?? Number.NaN));
 
 function ManualEntryPage() {
@@ -60,32 +47,37 @@ function ManualEntryPage() {
           <h1>Buchung erfassen</h1>
         </div>
       </div>
-      {isKapitalgesellschaft(data.rechtsform) || Number(data.today.slice(0, 4)) >= data.journalAb ? (
-        <ManualEntryForm data={data} />
-      ) : (
-        <p className="muted" style={{ maxWidth: 760 }}>
-          Im Einzelunternehmen gibt es manuelle Buchungen ab dem Stichjahr {data.journalAb}: Bis dahin rechnet die Anlage EÜR aus Rechnungen, Belegen und
-          Zahlungen, eine Buchung nur im Journal käme dort nicht an. Ab {data.journalAb} rechnen Voranmeldung und EÜR aus dem Journal.
-        </p>
-      )}
+      <ManualEntryForm data={data} />
     </>
   );
 }
 
-function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEntryForm>> }) {
+export type Data = Awaited<ReturnType<typeof getManualEntryForm>>;
+
+/** Bankbestände aus sevDesk ins Formular; gibt die Konten zurück, die schon von Hand dastehen (dann ohne Übernahme) */
+function takeOverBankBalances(
+  eroeffnung: Data["sevdeskEroeffnung"],
+  uebernehmen: ReturnType<typeof useZeilen>["uebernehmen"],
+  danach: (datum: string) => void,
+): string[] {
+  if (!eroeffnung) return [];
+  const doppelt = uebernehmen((firstKey) => sevdeskEroeffnungZeilen(eroeffnung.zeilen, firstKey));
+  if (doppelt.length === 0) danach(eroeffnung.datum);
+  return doppelt;
+}
+
+function ManualEntryForm({ data }: { data: Data }) {
   const navigate = useNavigate();
   const create = useServerFn(createManualEntryFn);
   const { busy, notice, run } = useAction();
   const [kind, setKind] = useState<ManualKind>("umbuchung");
   const [date, setDate] = useState(data.today);
   const [description, setDescription] = useState("");
-  const [rows, setRows] = useState<Row[]>([emptyRow(1), emptyRow(2)]);
-  const [nextKey, setNextKey] = useState(3);
+  const { rows, update, addRow, entfernen, uebernehmen } = useZeilen();
 
   const gmbh = isKapitalgesellschaft(data.rechtsform);
-  const ausDemJournal = Number(date.slice(0, 4)) >= data.journalAb;
-  // Steuerschlüssel gibt es für Umbuchungen ab dem Stichjahr, nicht als Kleinunternehmer (§ 19 Abs. 1 UStG)
-  const mitSchluesseln = kind === "umbuchung" && ausDemJournal && !data.kleinunternehmer;
+  // Steuerschlüssel gibt es für Umbuchungen, nicht als Kleinunternehmer (§ 19 Abs. 1 UStG)
+  const mitSchluesseln = kind === "umbuchung" && !data.kleinunternehmer;
   const lines: ManualLine[] = rows.map((r) => ({
     account: r.account.trim(),
     debit: amountOf(r.debit),
@@ -93,27 +85,42 @@ function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEn
     taxCode: mitSchluesseln && r.taxCode ? r.taxCode : null,
   }));
   const mitSchluessel = lines.some((l) => l.taxCode);
-  const issues = [
-    ...manualPostingIssues(lines, data.kontenrahmen, data.rechtsform, kind),
-    ...(kind === "umbuchung" && (!gmbh || mitSchluessel)
-      ? freieBuchungIssues(lines, { kontenrahmen: data.kontenrahmen, rechtsform: data.rechtsform, kleinunternehmer: data.kleinunternehmer, ausDemJournal })
-      : []),
-    ...(kind === "eroeffnung" && !date.endsWith("-01-01") ? ["Eine Eröffnungsbuchung steht am 1. Januar"] : []),
-  ];
+  const findings = buchungsMeldungen(rows, lines, data, kind);
+  const { zellen, buchung } = buchungsFehler(rows, findings);
   const sum = (side: "debit" | "credit") => lines.reduce((s, l) => s + (Number.isFinite(l[side]) ? l[side] : 0), 0);
   const difference = sum("debit") - sum("credit");
-  const touched = rows.some((r) => r.account || r.debit || r.credit);
+  const touched = rows.some((r) => r.account || r.accountText || r.debit || r.credit);
   // Was gebucht wird, wenn eine Zeile einen Steuerschlüssel trägt: brutto geteilt in Netto und Steuer
-  const gebucht = mitSchluessel && issues.length === 0 ? freieBuchungPosting(lines, data.kontenrahmen) : null;
+  const gebucht = mitSchluessel && findings.length === 0 ? freieBuchungPosting(lines, data.kontenrahmen) : null;
+  // Was an einer Zeile fehlt, steht an deren Feld; was die ganze Buchung betrifft, als Liste unter der Tabelle. Auf die
+  // Liste zeigt das Konto der ersten Zeile und bekommt den Fokus
+  const buchungsFehlerId = useId();
+  // Schlüssel der Zellen je Zeile (`<key>.<feld>`), daher string
+  const { form, error, check } = useSubmitCheck<string>({
+    date: buchungsdatumFehler(date, data.today, kind),
+    description: description.trim().length < 3 ? "Trag einen Buchungstext mit mindestens 3 Zeichen ein." : null,
+    ...zellen,
+    buchung: buchung.length > 0 ? buchung.join(" ") : null,
+  });
+  const buchungFehlt = Boolean(error("buchung"));
+  // Vor dem ersten „Buchen“ sagt die Liste schon beim Tippen, was noch fehlt, auch an den Zeilen; danach stehen die Fehler
+  // der Zeilen an ihren Feldern, und die Liste nennt nur noch, was die ganze Buchung betrifft
+  const [versucht, setVersucht] = useState(false);
+  const liste = versucht ? buchung : manualFindingTexts(findings);
 
-  const update = (key: number, patch: Partial<Row>) => setRows((current) => current.map((r) => (r.key === key ? { ...r, ...patch } : r)));
-  function addRow() {
-    setRows((current) => [...current, emptyRow(nextKey)]);
-    setNextKey((k) => k + 1);
-  }
+  const uebernehmeSevdesk = () =>
+    takeOverBankBalances(data.sevdeskEroeffnung, uebernehmen, (datum) => {
+      setDate(datum);
+      if (!description.trim()) setDescription("Eröffnung Bankbestände");
+    });
 
   function onSubmit(event: FormEvent) {
     event.preventDefault();
+    // Vor check, damit die Liste schon beim Fokus nur noch die ganze Buchung nennt; geht die Prüfung durch, zeigt useSubmitCheck
+    // keine Fehler mehr an den Feldern, und die Liste nennt beim Tippen wieder alles (etwa nach einem Fehler des Servers)
+    setVersucht(true);
+    if (!check()) return;
+    setVersucht(false);
     void run(async () => {
       await create({ data: { kind, date, description, lines: lines.map((l) => ({ ...l, taxCode: l.taxCode ?? null })) } });
       await navigate({ to: "/buchungen", search: { jahr: Number(date.slice(0, 4)), monat: Number(date.slice(5, 7)) } });
@@ -122,54 +129,30 @@ function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEn
 
   return (
     <>
-      <form className="card stack" onSubmit={onSubmit} aria-label="Manuelle Buchung">
-        <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
-          Soll an Haben auf frei gewählten Konten ({data.kontenrahmen}),{" "}
-          {gmbh ? "etwa das Stammkapital, ein Gesellschafterdarlehen oder eine falsche Kontierung" : "etwa eine Ausgabe ohne Beleg gegen Privat"}. Bank, Kasse,
-          offene Posten, Umsatzsteuer, Erlöse aus Rechnungen und Anlagen führen ihre eigenen Seiten und lassen sich hier nicht bebuchen.
-          {mitSchluesseln &&
-            ` Mit Steuerschlüssel bucht eine Zeile auf das Erlöskonto des Satzes, etwa eine Leistung für private Zwecke gegen ${gmbh ? "das Gesellschafter-Verrechnungskonto" : "Privat"}, oder als Sachentnahme auf ${SACHENTNAHME_KONTEN[data.kontenrahmen][1900]} (19 %) bzw. ${SACHENTNAHME_KONTEN[data.kontenrahmen][700]} (7 %), wenn Waren oder Gegenstände des Betriebs privat entnommen werden; der Betrag ist brutto, Haben teilt ihn in Netto und Umsatzsteuer. Vorsteuer gibt es nur mit Beleg.`}{" "}
-          Die Buchung ist sofort festgeschrieben; korrigiert wird per Storno.
-        </p>
+      <form ref={form} className="card stack" onSubmit={onSubmit} aria-label="Manuelle Buchung" noValidate>
+        <Buchungshinweise kontenrahmen={data.kontenrahmen} gmbh={gmbh} mitSchluesseln={mitSchluesseln} />
         {gmbh && (
-          <fieldset className="mode-switch" style={{ border: 0, padding: 0, margin: 0 }}>
-            <legend className="visually-hidden">Art der Buchung</legend>
-            <label className="checkbox">
-              <input type="radio" name="kind" checked={kind === "umbuchung"} onChange={() => setKind("umbuchung")} />
-              Umbuchung
-            </label>
-            <label className="checkbox">
-              <input
-                type="radio"
-                name="kind"
-                checked={kind === "eroeffnung"}
-                onChange={() => {
-                  setKind("eroeffnung");
-                  setDate(`${date.slice(0, 4)}-01-01`);
-                }}
-                aria-describedby="kind-eroeffnung-hint"
-              />
-              Eröffnungsbuchung
-            </label>
-            <span id="kind-eroeffnung-hint" className="small muted" style={{ display: "block" }}>
-              Salden aus der bisherigen Buchhaltung zum 1. Januar des ersten Jahres in Haben: Bestandskonten und der Kontostand der Bank gegen 9000
-              Saldenvorträge. Offene Rechnungen und Belege kommen einzeln über den Umzug, Anlagen über das Anlagenverzeichnis. Liegt der DATEV-Stapel der
-              bisherigen Buchhaltung im Archiv, schlägt Haben die ganze Eröffnung aus seiner Schlussbilanz vor (unter dem Formular).
-            </span>
-          </fieldset>
+          <ArtDerBuchung
+            kind={kind}
+            onChange={(neu) => {
+              setKind(neu);
+              if (neu === "eroeffnung") setDate(`${date.slice(0, 4)}-01-01`);
+            }}
+          />
         )}
         <div className="form-row cols-2">
-          <Field label="Datum">
+          <Field label="Datum" error={error("date")}>
             {(control) => <input {...control} type="date" value={date} max={data.today} onChange={(e) => setDate(e.target.value)} required />}
           </Field>
-          <Field label="Buchungstext">
+          <Field label="Buchungstext" error={error("description")}>
             {(control) => <input {...control} value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} required minLength={3} />}
           </Field>
         </div>
 
-        {/* Am Handy scrollt die Tabelle für sich (styles.css); relativ, damit die unsichtbaren Spaltennamen (visually-hidden,
-            absolut) im Scrollbereich bleiben und die Seite nicht verbreitern */}
-        <table className="report-table" style={{ position: "relative" }}>
+        {/* Am Handy steht jede Zeile als Karte (stack-table): In einer seitlich scrollenden Tabelle schnitte der Scrollbereich
+            die Trefferliste der Kontosuche ab. Relativ, damit die unsichtbaren Spaltennamen (visually-hidden, absolut) in der
+            Tabelle bleiben und die Seite nicht verbreitern */}
+        <table className="report-table stack-table" style={{ position: "relative" }}>
           <caption className="visually-hidden">Buchungszeilen</caption>
           <thead>
             <tr>
@@ -189,72 +172,19 @@ function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEn
           </thead>
           <tbody>
             {rows.map((r, index) => (
-              <tr key={r.key}>
-                <td>
-                  <input
-                    aria-label={`Konto Zeile ${index + 1}`}
-                    className="mono"
-                    inputMode="numeric"
-                    maxLength={4}
-                    size={6}
-                    value={r.account}
-                    onChange={(e) => update(r.key, { account: e.target.value.replace(/\D/g, "") })}
-                  />
-                </td>
-                <td className="small muted">{data.accounts[r.account.trim()] ?? ""}</td>
-                <td className="num">
-                  <input
-                    aria-label={`Soll Zeile ${index + 1}`}
-                    inputMode="decimal"
-                    size={10}
-                    value={r.debit}
-                    onChange={(e) => update(r.key, { debit: e.target.value })}
-                  />
-                </td>
-                <td className="num">
-                  <input
-                    aria-label={`Haben Zeile ${index + 1}`}
-                    inputMode="decimal"
-                    size={10}
-                    value={r.credit}
-                    onChange={(e) => update(r.key, { credit: e.target.value })}
-                  />
-                </td>
-                {mitSchluesseln && (
-                  <td>
-                    {/* biome-ignore lint/plugin: Zelle der Buchungstabelle: der Spaltenkopf und aria-label benennen sie, eine Hülle `.field` je Zelle sprengte die Zeile */}
-                    <select
-                      aria-label={`Steuerschlüssel Zeile ${index + 1}`}
-                      style={{ minWidth: 136 }}
-                      value={r.taxCode}
-                      onChange={(e) => {
-                        const taxCode = e.target.value as Row["taxCode"];
-                        // Ein Schlüssel gehört zu genau einem Erlöskonto; ein leeres Konto füllt Haben vor
-                        update(r.key, { taxCode, ...(taxCode && !r.account ? { account: freieBuchungKonto(data.kontenrahmen, taxCode) } : {}) });
-                      }}
-                    >
-                      <option value="">ohne</option>
-                      {(Object.keys(FREIE_STEUERSCHLUESSEL) as FreierSteuerschluessel[]).map((code) => (
-                        <option key={code} value={code}>
-                          {SCHLUESSEL_NAME[code]}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                )}
-                <td>
-                  {rows.length > 2 && (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => setRows((current) => current.filter((x) => x.key !== r.key))}
-                      aria-label={`Zeile ${index + 1} entfernen`}
-                    >
-                      <Icon name="close" size={16} />
-                    </button>
-                  )}
-                </td>
-              </tr>
+              <BuchungsZeile
+                key={r.key}
+                r={r}
+                index={index}
+                accounts={data.accounts}
+                kontenrahmen={data.kontenrahmen}
+                mitSchluesseln={mitSchluesseln}
+                meldung={(field) => error(zellenSchluessel(r.key, field))}
+                fehlerId={buchungFehlt && index === 0 ? buchungsFehlerId : null}
+                entfernbar={rows.length > 2}
+                update={update}
+                entfernen={() => entfernen(r.key)}
+              />
             ))}
           </tbody>
           <tfoot>
@@ -262,19 +192,33 @@ function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEn
               <th scope="row" colSpan={2}>
                 Summe{difference !== 0 && ` · Differenz ${formatEuro(Math.abs(difference))}`}
               </th>
-              <td className="num">{formatEuro(sum("debit"))}</td>
-              <td className="num">{formatEuro(sum("credit"))}</td>
+              <td className="num" data-label="Soll">
+                {formatEuro(sum("debit"))}
+              </td>
+              <td className="num" data-label="Haben">
+                {formatEuro(sum("credit"))}
+              </td>
               {mitSchluesseln && <td />}
               <td />
             </tr>
           </tfoot>
         </table>
 
+        {/* Anfügen einer Zeile steht unter der Tabelle, nicht neben „Buchen“ (DESIGN.md, Knöpfe: btn-dashed); bei der
+            Höchstzahl steht die Grenze an seiner Stelle (Gesperrte Knöpfe) */}
+        {rows.length < MANUAL_MAX_LINES ? (
+          <div>
+            <button type="button" className="btn btn-dashed" onClick={addRow}>
+              + Zeile
+            </button>
+          </div>
+        ) : (
+          <p className="small muted" style={{ margin: 0 }}>
+            Höchstens {MANUAL_MAX_LINES} Zeilen je Buchung.
+          </p>
+        )}
         <div className="actions">
-          <button type="button" className="btn" onClick={addRow} disabled={rows.length >= MANUAL_MAX_LINES}>
-            Zeile hinzufügen
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={busy || issues.length > 0 || description.trim().length < 3}>
+          <button type="submit" className="btn btn-primary" disabled={busy}>
             Buchen
           </button>
         </div>
@@ -294,16 +238,69 @@ function ManualEntryForm({ data }: { data: Awaited<ReturnType<typeof getManualEn
             </ul>
           </div>
         )}
-        {touched && issues.length > 0 && (
-          <ul className="small" role="status" aria-label="Noch nicht buchbar" style={{ margin: 0 }}>
-            {issues.map((issue) => (
-              <li key={issue}>{issue}</li>
-            ))}
-          </ul>
+        {(touched || buchungFehlt) && liste.length > 0 && (
+          // Die id an der Liste selbst: Ein aria-label daran ersetzte für aria-describedby ihren Text
+          <div role="status" aria-label="Noch nicht buchbar">
+            <ul id={buchungsFehlerId} className={buchungFehlt ? "small field-error" : "small"} style={{ margin: 0 }}>
+              {liste.map((text) => (
+                <li key={text}>{text}</li>
+              ))}
+            </ul>
+          </div>
         )}
         <NoticeBanner notice={notice} />
       </form>
       {kind === "eroeffnung" && data.datevEroeffnung && <DatevEroeffnung data={data.datevEroeffnung} />}
+      {kind === "eroeffnung" && data.sevdeskEroeffnung && <SevdeskEroeffnung data={data.sevdeskEroeffnung} onUebernehmen={uebernehmeSevdesk} />}
+    </>
+  );
+}
+
+function Buchungshinweise({
+  kontenrahmen,
+  gmbh,
+  mitSchluesseln,
+}: {
+  kontenrahmen: Awaited<ReturnType<typeof getManualEntryForm>>["kontenrahmen"];
+  gmbh: boolean;
+  mitSchluesseln: boolean;
+}) {
+  return (
+    <>
+      {!gmbh && (
+        <p className="muted small" style={{ margin: 0 }}>
+          <strong>Der Bank-Anfangsbestand braucht keine Buchung.</strong> Enthält der letzte Import oder Abruf einen Endsaldo, siehst du ihn unter{" "}
+          <Link to="/bank">Bank</Link>.
+        </p>
+      )}
+      <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
+        Soll an Haben auf frei gewählten Konten ({kontenrahmen}),{" "}
+        {gmbh ? "etwa das Stammkapital, ein Gesellschafterdarlehen oder eine falsche Kontierung" : "etwa eine Ausgabe ohne Beleg gegen Privat"}. Bank, Kasse,
+        offene Posten, Umsatzsteuer, Erlöse aus Rechnungen und Anlagen führen ihre eigenen Seiten und lassen sich hier nicht bebuchen.
+        {mitSchluesseln &&
+          ` Mit Steuerschlüssel bucht eine Zeile auf das Erlöskonto des Satzes, etwa eine Leistung für private Zwecke gegen ${gmbh ? "das Gesellschafter-Verrechnungskonto" : "Privat"}, oder als Sachentnahme auf ${SACHENTNAHME_KONTEN[kontenrahmen][1900]} (19 %) bzw. ${SACHENTNAHME_KONTEN[kontenrahmen][700]} (7 %), wenn Waren oder Gegenstände des Betriebs privat entnommen werden; der Betrag ist brutto, Haben teilt ihn in Netto und Umsatzsteuer. Vorsteuer gibt es nur mit Beleg.`}{" "}
+        Die Buchung ist sofort festgeschrieben; korrigiert wird per Storno.
+      </p>
+    </>
+  );
+}
+
+const ARTEN: { value: ManualKind; label: string }[] = [
+  { value: "umbuchung", label: "Umbuchung" },
+  { value: "eroeffnung", label: "Eröffnungsbuchung" },
+];
+
+/** Umbuchung oder Eröffnungsbuchung; die Wahl gibt es nur bei GmbH und UG */
+function ArtDerBuchung({ kind, onChange }: { kind: ManualKind; onChange: (kind: ManualKind) => void }) {
+  const hinweis = useId();
+  return (
+    <>
+      <Optionsfelder label="Art der Buchung" options={ARTEN} value={kind} onChange={onChange} describedBy={hinweis} />
+      <p id={hinweis} className="small muted" style={{ margin: 0 }}>
+        Eröffnungsbuchung: Salden aus der bisherigen Buchhaltung zum 1. Januar des ersten Jahres in Haben, Bestandskonten und der Kontostand der Bank gegen 9000
+        Saldenvorträge. Offene Rechnungen und Belege kommen einzeln über den Umzug, Anlagen über das Anlagenverzeichnis. Liegt der DATEV-Stapel der bisherigen
+        Buchhaltung im Archiv, schlägt Haben die ganze Eröffnung aus seiner Schlussbilanz vor (unter dem Formular).
+      </p>
     </>
   );
 }

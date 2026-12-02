@@ -1,9 +1,9 @@
-import { LEGACY_TAX_TYPES, type TaxCode } from "@haben/core";
+import { LEGACY_TAX_TYPES, type TaxCode, inBasisPoints, inCents } from "@haben/core";
 import { z } from "zod";
 
-const cents = z.number().int().min(-2_147_483_647).max(2_147_483_647);
+const cents = inCents(z.number().int().min(-2_147_483_647).max(2_147_483_647));
 const key = z.string().trim().min(1).max(200);
-const tax = z.strictObject({ rate: z.number().int().min(0).max(10000), net: cents, tax: cents });
+const tax = z.strictObject({ rate: inBasisPoints(z.number().int().min(0).max(10000)), net: cents, tax: cents });
 const original = {
   externalId: key,
   number: key,
@@ -48,7 +48,8 @@ export const externalInvoiceSchema = z.strictObject({
   serviceTo: z.iso.date().nullable().default(null),
   status: z.enum(["open", "paid", "partlyPaid", "voided", "unknown"]),
   taxes: z.array(tax).min(1).max(20),
-  taxType: z.enum(LEGACY_TAX_TYPES as [string, ...string[]]),
+  // oss kommt nur aus dem Abruf von sevDesk (Regel 18 bis 20); docs/belegimport.md führt ihn nicht
+  taxType: z.enum(LEGACY_TAX_TYPES as [string, ...string[]]).exclude(["oss"]),
   categories: z
     .array(z.strictObject({ categoryId: key, name: z.string().max(300), ...tax.shape }))
     .max(200)
@@ -77,11 +78,16 @@ const taxCodes = [
   "USt7",
   "frei",
   "RC",
+  "RC13bBau",
   "Drittland",
+  "NichtSteuerbar",
   "Steuerfrei",
   "KU",
   "VSt19",
   "VSt7",
+  "VSt16",
+  "VSt5",
+  "VStAndere",
   "keineVSt",
   "RC13bEU",
   "RC13bDrittland",
@@ -98,6 +104,8 @@ export const externalJournalSchema = z.strictObject({
   externalId: key,
   date: z.iso.date(),
   description: z.string().min(1).max(2000),
+  /** Quellidentität der ursprünglichen OP-Buchung derselben Quelle; keine Belegnummer und kein Zahlungsstatus. */
+  settles: key.optional(),
   lines: z
     .array(
       z
@@ -116,15 +124,18 @@ export const externalJournalSchema = z.strictObject({
 });
 
 /** V2 verwendet den gemeinsamen Umzugsbestand. V1 wird nicht stillschweigend umgedeutet. */
-export const externalImportSchema = z.strictObject({
-  version: z.literal(2),
-  source: key,
-  kontenrahmen: z.enum(["SKR03", "SKR04"]),
-  entries: z
-    .array(z.discriminatedUnion("kind", [externalQuoteSchema, externalInvoiceSchema, externalJournalSchema]))
-    .min(1)
-    .max(10000),
-});
+export const externalImportSchema = z
+  .strictObject({
+    version: z.literal(2),
+    source: key,
+    kontenrahmen: z.enum(["SKR03", "SKR04"]),
+    entries: z.array(z.discriminatedUnion("kind", [externalQuoteSchema, externalInvoiceSchema, externalJournalSchema])).max(10000),
+    settlements: z
+      .array(z.strictObject({ paymentExternalId: key, originalExternalId: key }))
+      .max(10000)
+      .default([]),
+  })
+  .refine((p) => p.entries.length > 0 || p.settlements.length > 0, "Das Paket enthält keine Vorgänge oder Zahlungszuordnungen.");
 export type ExternalQuote = z.output<typeof externalQuoteSchema>;
 export type ExternalInvoice = z.output<typeof externalInvoiceSchema>;
 export type ExternalJournal = z.output<typeof externalJournalSchema>;

@@ -4,8 +4,6 @@
   --series-out: #d08a2e;
 }
 
-.year-switch { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-
 .chart-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .chart-legend { list-style: none; margin: 0; padding: 0; display: flex; gap: 16px; font-size: 13px; color: var(--ink-2); }
 .chart-legend li { display: flex; align-items: center; gap: 6px; }
@@ -17,7 +15,7 @@
 .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
 .chart .grid { stroke: var(--line-soft); stroke-width: 1; }
 .chart .axis-base { stroke: var(--line-strong); stroke-width: 1; }
-.chart .tick { fill: var(--muted); font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .tick { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .chart .hit { fill: transparent; }
 .chart .month { cursor: default; outline: none; }
 .chart .month.active .hit { fill: var(--ground); }
@@ -28,20 +26,27 @@
 .chart-tooltip { position: absolute; top: 0; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 12px rgba(22, 33, 28, 0.1); padding: 8px 12px; font-size: 13px; pointer-events: none; white-space: nowrap; display: flex; flex-direction: column; gap: 4px; }
 .tt-title { color: var(--muted); font-size: 12px; }
 .tt-row { display: flex; align-items: center; gap: 8px; }
-.tt-row strong { font-family: var(--mono); font-weight: 500; }
+.tt-row strong { font-weight: 600; font-variant-numeric: tabular-nums; }
 .tt-key { width: 12px; height: 2px; border-radius: 1px; }
 .tt-in { background: var(--series-in); }
 .tt-out { background: var(--series-out); }
 
 .chart-table summary { cursor: pointer; font-size: 13px; color: var(--link); min-height: 32px; display: flex; align-items: center; }
+/* Leitsatz der Seite (#1253): größer als der Fließtext, reiner Text ohne hervorgehobenen Betrag */
+.ergebnis-satz { margin: 0; max-width: 760px; font-size: 18px; font-weight: 500; line-height: 24px; color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 .report-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .report-table th, .report-table td { text-align: left; font-weight: 400; padding: 10px 8px; border-top: 1px solid var(--line-soft); vertical-align: baseline; }
+/* Meldungen der Felder einer Buchungszeile (#1277): direkt unter der Zeile, ohne eigene Trennlinie */
+.report-table tr.zeilen-meldungen td { border-top: 0; padding-top: 0; }
+.zeilen-meldungen .line-errors { display: flex; flex-direction: column; gap: 4px; }
 .report-table thead th { border-top: 0; font-size: 13px; color: var(--muted); font-weight: 400; padding-top: 0; }
 .report-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* Eingaben in Tabellen (Buchungszeilen, Restlaufzeiten) wie die Formularfelder, nur etwas niedriger */
-.report-table td input:not([type="checkbox"]):not([type="radio"]), .report-table td select { min-height: 36px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 8px; font: inherit; font-size: 14px; color: var(--ink); background-color: var(--surface); }
-.report-table td.num input { text-align: right; font-family: var(--mono); font-size: 13px; }
+.report-table td input:not([type="checkbox"]):not([type="radio"]):not(.option-sheet-search), .report-table td select { min-height: 36px; padding: 0 10px; border: 1px solid var(--control-border); border-radius: 8px; font: inherit; font-size: 14px; color: var(--ink); background-color: var(--surface); }
+.report-table td.num input { text-align: right; font-family: var(--sans); font-size: 14px; font-variant-numeric: tabular-nums; }
+/* Feld mit Fehler in einer Tabellenzeile, wie das Konto (.combobox) und die Positionen (.line-row) */
+.report-table td input:not([type="checkbox"]):not([type="radio"])[aria-invalid="true"], .report-table td select[aria-invalid="true"] { border-color: var(--danger-ink); }
 .report-table td input:focus-visible, .report-table td select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .report-table tfoot th, .report-table tfoot td { border-top: 2px solid var(--ink); font-weight: 600; }
 
@@ -51,9 +56,17 @@
 .euer-table .euer-total th, .euer-table .euer-total td { font-weight: 600; border-top: 1px solid var(--line-strong); }
 .euer-table .euer-result th, .euer-table .euer-result td { font-weight: 600; font-size: 16px; border-top: 2px solid var(--ink); padding-top: 14px; }
 
-.table-scroll { overflow-x: auto; }
 .open-table { min-width: 720px; }
 .open-table td.ellipsis { max-width: 260px; }
+/* Zeile über den offenen Posten: was aus früheren Jahren stammt (#1110) */
+.vorjahres-hinweis { color: var(--info-ink); }
+/* Stand zum Stichtag (#1110): der Schalter steht in der Jahresleiste, dieser Hinweis unter der Kopfzeile */
+.stand-hinweis { margin: 0 0 12px; }
+/* Spalte „Jahr“: das gewählte Jahr leise, ein Vorjahr deutlich */
+.open-table td.jahr { white-space: nowrap; color: var(--muted); }
+.open-table td.jahr.vorjahr { color: var(--ink); font-weight: 600; }
+/* Am Handy fehlt die Spalte „Jahr“; dort hängt der Vermerk an der Fälligkeit */
+.vorjahr-handy { display: none; }
 
 /* Konten und Journal: feste Kopfzeile, Klassenzeilen, Zwischensummen */
 .sticky-head thead th { position: sticky; top: var(--below-head); background: var(--surface); z-index: 1; box-shadow: inset 0 -1px 0 var(--line); }
@@ -61,7 +74,7 @@
 .report-table .subtotal-row th, .report-table .subtotal-row td { color: var(--muted); font-size: 13px; }
 .group-toggle { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; font-weight: 500; color: var(--ink); }
 .group-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-.chevron { display: inline-block; width: 12px; transition: transform 0.15s; color: var(--muted); }
+.chevron { display: inline-block; width: 12px; transition: transform var(--fade); color: var(--muted); }
 .chevron.open { transform: rotate(90deg); }
 .saldo-hint { display: inline-block; min-width: 4.5em; text-align: left; margin-left: 6px; font-size: 12px; color: var(--muted); font-family: var(--sans); }
 .side-mark { font-size: 12px; color: var(--muted); margin-left: 4px; }
@@ -69,6 +82,9 @@
 /* Kacheln über der Saldenliste */
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .kpi-grid .card { padding: 16px; }
+@media (min-width: 861px) and (max-width: 1024px) {
+  :root:not([data-nav="collapsed"]) .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 /* Journal: eine Zeile je Buchung */
 .journal-table td { vertical-align: top; }
@@ -81,6 +97,15 @@
 .chart .line-series { fill: none; stroke: var(--series-in); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .crosshair { stroke: var(--line-strong); stroke-width: 1; }
 .chart .marker { fill: var(--series-in); stroke: var(--surface); stroke-width: 2; }
+/* Mindestbestand der Liquiditätsvorschau (#1381): gestrichelt in der Farbe der Warnung, die Beschriftung über oder unter der Linie (BalanceChart) */
+.chart .grenze { stroke: var(--warn-dot); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.chart .grenze-label { fill: var(--warn-ink); }
+
+/* Ziel eines Links auf eine Buchung (BWA → Kontenblatt, #1635) */
+.report-table tr[aria-current] > td { background: var(--accent-soft); }
+
+/* Vorschau des CSV-Imports: Status in der letzten Spalte, 12px mehr Abstand zur Spalte davor (DESIGN.md, Status) */
+.csv-preview .csv-status { padding-left: 20px; white-space: nowrap; }
 
 /* Schmale Bildschirme: Tabellenzeilen als Karten */
 @media (max-width: 720px) {
@@ -94,7 +119,29 @@
   .stack-table td[data-label] { position: relative; padding-left: 108px !important; }
   .stack-table td[data-label]::before { content: attr(data-label); position: absolute; left: 0; width: 100px; color: var(--muted); font-family: var(--sans); font-weight: 400; font-size: 12px; line-height: 1.6; }
   .stack-table td:empty { display: none; }
+  .stack-table tr.zeilen-meldungen { border-top: 0; padding-top: 0; }
+  .stack-table tr[aria-current] { background: var(--accent-soft); border-radius: 8px; margin-inline: -8px; padding-inline: 8px; width: calc(100% + 16px); }
   .stack-table .group-row, .stack-table .subtotal-row { padding: 6px 0; }
+  /* Vorschau des CSV-Imports: Zeile, Kontakt und Status oben, Hinweis und Auswahl darunter über die ganze Breite */
+  .csv-preview tr { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 12px; align-items: first baseline; }
+  .csv-preview td.num::before { content: "Zeile "; color: var(--muted); }
+  /* Status oben rechts wie am Desktop am Ende der Zeile (DESIGN.md, Status), der Hinweis darunter */
+  .csv-preview td.csv-status { grid-column: 3; grid-row: 1; padding-left: 0 !important; }
+  .csv-preview td.csv-status .status-urgent:not(.status-inline) .status-label { margin-left: 0; margin-right: -8px; }
+  .csv-preview td:nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
+}
+
+/* Buchungszeilen mit Kontosuche (/buchungen/neu): auch auf Tablet-Breiten als Karten, damit kein Scrollcontainer die Trefferliste abschneidet */
+@media (min-width: 721px) and (max-width: 1024px) {
+  .stack-table:has(.account-combobox) thead { display: none; }
+  .stack-table:has(.account-combobox), .stack-table:has(.account-combobox) :is(tbody, tfoot, tr, td, th) { display: block; width: 100%; }
+  .stack-table:has(.account-combobox) tr { border-top: 1px solid var(--line); padding: 8px 0; }
+  .stack-table:has(.account-combobox) tbody:first-of-type tr:first-child { border-top: 0; }
+  .stack-table:has(.account-combobox) :is(td, th) { border-top: 0 !important; padding: 4px 0 !important; text-align: left !important; }
+  .stack-table:has(.account-combobox) td[data-label] { position: relative; padding-left: 108px !important; }
+  .stack-table:has(.account-combobox) td[data-label]::before { content: attr(data-label); position: absolute; left: 0; width: 100px; color: var(--muted); font-family: var(--sans); font-weight: 400; font-size: 12px; line-height: 1.6; }
+  .stack-table:has(.account-combobox) td:empty { display: none; }
+  .stack-table:has(.account-combobox) tr.zeilen-meldungen { border-top: 0; padding-top: 0; }
 }
 
 @media (max-width: 720px) {
@@ -115,9 +162,9 @@
   .fristen-table td[data-label] { padding-left: 0 !important; width: auto !important; }
   .fristen-table td[data-label]::before { content: none; }
   .fristen-table td[data-label="Datum"] { grid-column: 1; grid-row: 1; }
-  .fristen-table td[data-label="Datum"] > div { display: inline; margin-left: 8px; }
-  .fristen-table td[data-label="Art"] { grid-column: 2; grid-row: 1; }
-  .fristen-table td[data-label="Frist"] { grid-column: 1 / -1; grid-row: 2; }
+  .fristen-table td[data-label="Status"] { grid-column: 2; grid-row: 1 / span 2; align-self: start; }
+  .fristen-table td[data-label="Frist"] { grid-column: 1; grid-row: 2; }
+  .fristen-table td[data-label="Art"] { grid-column: 1; grid-row: 3; color: var(--muted); }
 }
 
 /* Offene Posten auf dem Handy: Nummer, Partei und Fälligkeit links, offener Betrag und Status rechts */
@@ -134,6 +181,15 @@
   .open-table tr > :nth-child(4)::before { content: "fällig "; }
   .open-table tr > :nth-child(6) { grid-column: 2; grid-row: 1 / span 2; align-self: center; text-align: right; font-weight: 600; }
   .open-table tr > :nth-child(7) { grid-column: 2; grid-row: 3; justify-self: end; }
+  .vorjahr-handy { display: inline; }
+
+  /* Mit der Spalte „Jahr“ rückt alles ab dem Datum eine Spalte weiter */
+  .open-table.mit-jahr tr > :nth-child(3), .open-table.mit-jahr tr > :nth-child(4), .open-table.mit-jahr tr > :nth-child(6) { display: none; }
+  .open-table.mit-jahr tr > :nth-child(4)::before { content: none; }
+  .open-table.mit-jahr tr > :nth-child(5) { display: block; grid-column: 1; grid-row: 3; font-size: 12px; color: var(--muted); }
+  .open-table.mit-jahr tr > :nth-child(5)::before { content: "fällig "; }
+  .open-table.mit-jahr tr > :nth-child(7) { grid-column: 2; grid-row: 1 / span 2; align-self: center; text-align: right; font-weight: 600; }
+  .open-table.mit-jahr tr > :nth-child(8) { display: block; grid-column: 2; grid-row: 3; justify-self: end; }
 }
 
 @media (max-width: 720px) {
@@ -146,19 +202,34 @@
 /* Kopf „Saldo“ über den Beträgen, nicht über dem S/H-Hinweis daneben (6px Abstand + 6.5em bei 12px) */
 .report-table th.saldo-head { padding-right: calc(8px + 6px + 78px); }
 
-/* Jahreserklärung: Sprungleiste, zuklappbare Blöcke, Speichern am unteren Rand */
-.jump-nav { position: sticky; top: var(--below-head); z-index: 5; display: flex; gap: 4px; flex-wrap: wrap; padding: 8px 0; background: var(--ground); border-bottom: 1px solid var(--line); }
-.jump-nav a { padding: 6px 12px; border-radius: 16px; color: var(--ink-2); text-decoration: none; font-size: 13px; font-weight: 500; }
-.jump-nav a:hover { background: var(--accent-tint); color: var(--ink); }
-/* Zusätzlich zu scroll-padding-top (styles.css): Platz für die Sprungleiste unter dem Kopf */
+/* Jahreserklärung: die drei Erklärungen in der Reihenfolge, in der sie anstehen */
+.reihenfolge { display: grid; gap: 12px; margin: 0; padding-left: 24px; }
+.reihenfolge li::marker { color: var(--muted); font-weight: 600; }
+.reihenfolge-zeile { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
+.reihenfolge-text { display: flex; flex: 1 1 320px; flex-direction: column; gap: 2px; }
+.reihenfolge-text > a { font-weight: 600; }
+/* Zusätzlich zu scroll-padding-top (styles.css): Luft über dem Abschnitt, den ein Link der Reihenfolge anspringt */
 .jump-target { scroll-margin-top: 56px; }
+/* Jahreserklärung: zuklappbare Blöcke, Speichern am unteren Rand */
 .est-block { border: 1px solid var(--line); border-radius: 10px; padding: 0 16px; }
 .est-block[open] { padding-bottom: 16px; }
 .est-block > summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 48px; cursor: pointer; list-style: none; }
 .est-block > summary::-webkit-details-marker { display: none; }
-.est-block > summary::before { content: "›"; display: inline-block; width: 12px; color: var(--muted); transition: transform 0.15s; }
+.est-block > summary::before { content: "›"; content: "›" / ""; display: inline-block; width: 12px; color: var(--muted); transition: transform var(--fade); }
 .est-block[open] > summary::before { transform: rotate(90deg); }
 .est-block-title { flex: 1; font-weight: 600; }
+/* Schätzrechnung (Finanzamt): Titel, darunter der Kurzwert auf der Textkante des Titels (Pfeil 12px + Abstand 12px) */
+.est-block-schaetzung > summary { flex-wrap: wrap; justify-content: flex-start; gap: 0 12px; padding-block: 8px; }
+.est-block-schaetzung > summary::before { flex: none; font-size: 18px; line-height: 1; text-align: center; }
+.est-block-schaetzung .est-block-title { flex: 1 1 0; min-width: 0; }
+.est-block-schaetzung .est-block-wert { flex: 0 0 100%; padding-left: 24px; }
+/* Am Handy steht der Kurzwert jedes Blocks so unter dem Titel; lange Wörter im Titel trennt der Browser nach Silben,
+   statt den Kurzwert aus dem Block zu schieben (320 px, „Einkommensersatzleistungen“) */
+@media (max-width: 720px) {
+  .est-block > summary { flex-wrap: wrap; justify-content: flex-start; gap: 0 12px; padding-block: 8px; }
+  .est-block-title { min-width: 0; hyphens: auto; overflow-wrap: anywhere; }
+  .est-block > summary > .est-block-title + * { flex: 0 0 100%; padding-left: 24px; }
+}
 .est-sub { margin: 4px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
 .form-sticky-footer { position: sticky; bottom: 0; z-index: 4; display: flex; flex-direction: column; gap: 8px; margin: 0 -20px -20px; padding: 12px 20px; background: var(--surface); border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; }
 
@@ -182,13 +253,13 @@
 .geschaeft-fluss { --zweig-eigenes: #2a78d6; --zweig-fremdes: #eb6834; --zweig-gemeinsam: #8b919c; --zweig-eigenes-soft: #cde2fb; }
 [data-theme="nacht"] .geschaeft-fluss, [data-theme="tiefsee"] .geschaeft-fluss { --zweig-eigenes: #3987e5; --zweig-fremdes: #d95926; --zweig-gemeinsam: #7d838e; --zweig-eigenes-soft: #1c3a5e; }
 .fluss-jahre { display: flex; flex-wrap: wrap; gap: 8px; }
-.fluss-chip { border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 14px; font-size: 14px; color: var(--ink); text-decoration: none; }
+.fluss-chip { border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 16px; font-size: 14px; color: var(--ink); text-decoration: none; }
 .fluss-chip:hover { background: var(--accent-tint); }
 .fluss-chip-aktiv, .fluss-chip-aktiv:hover { background: var(--ink); border-color: var(--ink); color: var(--surface); }
 .fluss-satz { margin: 0; font-size: clamp(18px, 2.4vw, 24px); line-height: 1.35; max-width: 36em; text-wrap: balance; }
 .fluss-satz b { white-space: nowrap; }
-.fluss-legende { display: flex; flex-wrap: wrap; gap: 4px 18px; }
-.fluss-legende i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.fluss-legende { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.fluss-legende i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 8px; vertical-align: -1px; }
 .geschaeft-fluss svg { display: block; font-family: var(--sans); }
 .fluss-bild { width: 100%; min-width: 760px; height: auto; }
 .fluss-name { font-size: 14px; font-weight: 600; fill: var(--ink); }
@@ -212,14 +283,14 @@
 .fluss-punkt-ein { fill: var(--zweig-eigenes); stroke: var(--surface); stroke-width: 2; }
 .fluss-punkt-aus { fill: var(--zweig-gemeinsam); stroke: var(--surface); stroke-width: 2; }
 .fluss-zwei { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
-.fluss-rang { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.fluss-rang li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; font-size: 14px; }
+.fluss-rang { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.fluss-rang li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 14px; }
 .fluss-rang-spur { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--line-soft); overflow: hidden; }
 .fluss-rang-spur i { display: block; height: 100%; border-radius: 4px; }
 .geschaeft-zahlen > summary { cursor: pointer; font-weight: 600; }
 .geschaeft-zahlen[open] > summary { margin-bottom: 16px; }
 .geschaeft-zahlen > .stack-lg { display: flex; flex-direction: column; gap: 16px; }
-.fix-kopf { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-weight: 600; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+.fix-kopf { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-weight: 600; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
 
 /* Geschäftsbereiche als Bilder: Überschriften, Balkenlisten, Säulen je Jahr, Kacheln, Füllbalken der Ware */
 .geschaeft-fluss { --bunt-1: #2a78d6; --bunt-2: #eb6834; --bunt-3: #1baf7a; --bunt-4: #eda100; --bunt-5: #e87ba4; --bunt-6: #008300; --bunt-7: #6250d6; --bunt-8: #e34948; --marke-raus: #9aa1ad; }
@@ -227,9 +298,9 @@
 .bild-ueberschrift { margin: 0; font-size: 18px; }
 .bild-titel { margin: 0; font-size: 15px; font-weight: 600; }
 .bild-kopf { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
-.bild-kopf .fluss-satz { margin-top: 6px; }
-.geschaeft-fluss .fluss-satz { margin-top: 6px; }
-.bild-balken { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.bild-kopf .fluss-satz { margin-top: 8px; }
+.geschaeft-fluss .fluss-satz { margin-top: 8px; }
+.bild-balken { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .bild-balken li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: baseline; }
 .bild-balken-name { font-size: 14px; overflow-wrap: anywhere; }
 .bild-balken-wert { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -263,21 +334,21 @@
 .jahre-zahl { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 18px; }
 .jahre-rest { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
 .jahre-rest-minus { color: var(--danger-ink); }
-.marke-jahr { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.marke-jahr { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .marke-saeulen { display: flex; align-items: flex-end; justify-content: center; gap: 4px; height: 170px; width: 100%; border-bottom: 2px solid var(--line-strong); }
 .marke-saeulen span { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; width: 42%; max-width: 44px; }
 .marke-saeulen b { font-size: 11px; font-weight: 500; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .marke-saeulen i { display: block; width: 100%; border-radius: 4px 4px 0 0; flex: none; }
 .fix-bild { position: relative; width: 100%; min-height: 300px; }
-.fix-kachel { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; overflow: hidden; border: 2px solid var(--surface); border-radius: 10px; background: color-mix(in srgb, var(--kachel) 26%, var(--surface)); box-shadow: inset 0 5px 0 var(--kachel); }
+.fix-kachel { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; overflow: hidden; border: 2px solid var(--surface); border-radius: 10px; background: color-mix(in srgb, var(--kachel) 26%, var(--surface)); box-shadow: inset 0 5px 0 var(--kachel); }
 .fix-kachel-name { font-size: 15px; font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; }
 .fix-kachel-wert { font-size: 26px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .fix-kachel-hinweis { font-size: 12px; color: var(--ink-2); }
-.fix-klein { padding: 9px 8px 6px; }
+.fix-klein { padding: 8px 8px 8px; }
 .fix-klein .fix-kachel-name { font-size: 12px; }
 .fix-klein .fix-kachel-wert { font-size: 17px; }
 .fix-klein .fix-kachel-hinweis, .fix-winzig .fix-kachel-hinweis { display: none; }
-.fix-winzig { padding: 7px 4px 2px; }
+.fix-winzig { padding: 8px 4px 4px; }
 .fix-winzig .fix-kachel-name { font-size: 10px; font-weight: 500; }
 .fix-winzig .fix-kachel-wert { font-size: 12px; }
 .bunt-1 { --kachel: var(--bunt-1); } .bunt-2 { --kachel: var(--bunt-2); } .bunt-3 { --kachel: var(--bunt-3); } .bunt-4 { --kachel: var(--bunt-4); }
@@ -289,11 +360,36 @@
 .ware-haendler { background: var(--zweig-eigenes); }
 .ware-einkauf { background: var(--ink); }
 .fluss-legende i.ware-direkt, .fluss-legende i.ware-haendler, .fluss-legende i.ware-einkauf { position: static; }
-.ware-liste { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px 28px; }
-.ware-posten { display: flex; flex-direction: column; gap: 6px; }
+.ware-liste { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px 28px; }
+.ware-posten { display: flex; flex-direction: column; gap: 8px; }
 .ware-name { font-weight: 600; }
-.ware-zeile { display: flex; flex-direction: column; gap: 3px; }
+.ware-zeile { display: flex; flex-direction: column; gap: 4px; }
 .ware-fuell { display: block; height: 16px; border-radius: 8px; background: var(--line-soft); overflow: hidden; border: 1px solid var(--line-strong); }
 .ware-fuell i { display: block; height: 100%; background: var(--bunt-3); }
 .ware-spur { display: block; height: 16px; }
 .ware-text { font-size: 13px; color: var(--ink-2); }
+/* BWA (#1380): je Zeile der EÜR eine Tabelle, ihr Titel linksbündig über der Tabelle */
+.bwa-details caption { caption-side: top; text-align: left; font-weight: 600; padding: 16px 0 4px; }
+.bwa-warum h3 { margin: 16px 0 4px; font-size: 14px; font-weight: 600; }
+/* Kontakt und „3 × 240,00 € statt 1 × 90,00 €“ je in einer Zeile; am Handy scrollt die Tabelle statt hoher Zeilen */
+.bwa-warum table { white-space: nowrap; }
+/* Kartenkopf der BWA: Titel links, „Leere Zeilen anzeigen“ rechts, am Handy darunter (#1635) */
+.bwa-kopf { align-items: center; }
+
+/* Liquiditätsvorschau (#1381): Zeitraum mit dem Tiefpunkt auf weicher Warnfläche, negative Stände in der Farbe für Gefahr */
+.liq-wahl { align-items: end; flex-wrap: wrap; }
+/* Am Handy scrollt die Kopfzeile sonst seitlich und schneidet den Schalter ab: Horizont und Schalter brechen um */
+.page-head .actions.liq-wahl { flex-wrap: wrap; overflow: visible; }
+.liq-table .liq-tief > th, .liq-table .liq-tief > td { background: var(--warn-soft); }
+.liq-umschalter { display: inline-flex; align-items: center; gap: 4px; }
+.liq-umschalter .small { margin-left: 4px; }
+.liq-ohne { padding-left: 20px; }
+.liq-aufgeklappt > td { padding: 0 0 12px 20px; }
+.liq-posten { font-size: 13px; }
+.liq-hinweise { margin: 0; padding-left: 20px; }
+.form-row.liq-mindestbestand,
+.form-row.liq-lohn { grid-template-columns: minmax(0, 240px); }
+
+/* Gesamtumsatz nach § 19: lange Dateinamen als Quelle (DATEV-Stapel ohne Leerzeichen) brechen um, statt die Spalte so
+   breit zu machen, dass die Begründung der Einordnung in einer schmalen Spalte viele Zeilen hoch wird */
+.gesamtumsatz-quelle { overflow-wrap: anywhere; min-width: 12ch; }

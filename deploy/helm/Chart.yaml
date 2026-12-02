@@ -1,0 +1,10 @@
+apiVersion: v2
+name: haben
+description: Haben, selbst gehostete Buchhaltung für Freiberufler und kleine GmbHs (App, PostgreSQL, Backup)
+type: application
+# Version des Charts; die Version von Haben steht in image.tag
+version: 0.1.0
+home: https://haben.app/
+sources:
+  - https://github.com/Speicherstadt/haben
+icon: https://raw.githubusercontent.com/Speicherstadt/haben/main/apps/web/public/favicon.svg

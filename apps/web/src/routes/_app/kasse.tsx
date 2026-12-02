@@ -1,4 +1,5 @@
 import {
+  amountError,
   bareinnahmeText,
   currentYear,
   CASH_BOOKINGS,
@@ -11,22 +12,28 @@ import {
   type BareinnahmeAngabe,
   type CashBooking,
 } from "@haben/core";
-import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
+import { Link, createFileRoute, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { z } from "zod/mini";
 import { errorMessage, formatDate } from "../../lib/format.ts";
 import { BareinnahmeFelder, bareinnahmeWahl } from "../../components/BareinnahmeFelder.tsx";
 import { CashInvoiceFields } from "../../components/CashInvoiceFields.tsx";
 import { NoticeBanner } from "../../components/NoticeBanner.tsx";
 import type { Notice } from "../../lib/use-action.ts";
+import { kindHint, type Mode } from "./-kasse-hinweis.ts";
+import { KassenzeileText } from "./-kasse-zeile.tsx";
 import { createCashEntryFn, createCashIncomeFn, createCashInvoiceEntryFn, getCashBook, reverseCashEntryFn } from "../../server/functions/cash.ts";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Field } from "../../components/Field.tsx";
+import { Optionsfelder } from "../../components/Optionsfelder.tsx";
+import { JahrAuswahl, Zeitraumwahl } from "../../components/Zeitraumwahl.tsx";
+import { ERSTES_JAHR, LETZTES_JAHR, naheJahre } from "../../lib/jahre.ts";
+import { menueGruppe } from "../../lib/menue-gruppe.ts";
 
 export const Route = createFileRoute("/_app/kasse")({
   validateSearch: z.object({
-    jahr: z.optional(z.int().check(z.minimum(2000), z.maximum(2100))),
+    jahr: z.optional(z.int().check(z.minimum(ERSTES_JAHR), z.maximum(LETZTES_JAHR))),
     /** Von der Rechnung aus: diese Rechnung bar kassieren */
     rechnung: z.optional(z.string()),
   }),
@@ -40,46 +47,40 @@ type Data = Awaited<ReturnType<typeof getCashBook>>;
 
 const KINDS = Object.keys(CASH_BOOKINGS) as CashBooking[];
 
-/** Kassenbuchung ohne Beleg, Bareinnahme auf eine Rechnung oder ohne Rechnung */
-type Mode = CashBooking | "rechnung" | "einnahme";
-
 function CashPage() {
   const data = Route.useLoaderData();
   const { year } = data;
   const [notice, setNotice] = useState<Notice>(null);
-  const thisYear = currentYear();
-  const years = [...new Set([thisYear, thisYear - 1, thisYear - 2, year])].sort((a, b) => b - a);
+  const navigate = useNavigate();
 
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Bargeld</div>
+          <div className="eyebrow">{menueGruppe("/kasse")}</div>
           <h1>Kassenbuch {year}</h1>
         </div>
         <div className="actions">
+          <Zeitraumwahl
+            label="Jahr wählen"
+            zurueck={year > ERSTES_JAHR ? { label: `Vorjahr ${year - 1}`, link: { to: "/kasse", search: { jahr: year - 1 } } } : null}
+            vor={year < LETZTES_JAHR ? { label: `Folgejahr ${year + 1}`, link: { to: "/kasse", search: { jahr: year + 1 } } } : null}
+          >
+            <JahrAuswahl jahr={year} jahre={naheJahre(year)} onWahl={(jahr) => void navigate({ to: "/kasse", search: { jahr } })} />
+          </Zeitraumwahl>
           <a className="btn" href={`/api/kasse/${year}`}>
             CSV herunterladen
           </a>
         </div>
       </div>
       <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
+        Das Kassenbuch führt dein Bargeld: Einnahmen, Ausgaben und den Bestand.
+      </p>
+      <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
         Bar bezahlte <Link to="/belege">Belege</Link> landen beim Buchen automatisch hier; Bareinnahmen auf <Link to="/rechnungen">Rechnungen</Link> und ohne
         Rechnung, {isKapitalgesellschaft(data.rechtsform) ? "Geld vom und an den Gesellschafter" : "Einlagen, Entnahmen"} und Geld von oder zur Bank trägst du
         ein. Einträge lassen sich nur stornieren, der Bestand darf nie negativ werden.
       </p>
-
-      {years.length > 1 && (
-        <nav className="filter-row" aria-label="Jahr wählen" style={{ marginBottom: 0 }}>
-          <div className="chip-row">
-            {years.map((y) => (
-              <Link key={y} to="/kasse" search={{ jahr: y }} className={y === year ? "chip active" : "chip"} aria-current={y === year ? "page" : undefined}>
-                {y}
-              </Link>
-            ))}
-          </div>
-        </nav>
-      )}
 
       <div className="grid-3">
         <div className="card">
@@ -116,8 +117,13 @@ function CashForm({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
   const [gewaehlt, setSteuer] = useState<BareinnahmeAngabe | null>(null);
   const { rechnung } = Route.useSearch();
   const [kind, setKind] = useState<Mode>(rechnung ? "rechnung" : "einlage");
+  const hintId = useId();
+  const kindOptions: { value: Mode; label: string }[] = [
+    ...KINDS.map((k) => ({ value: k, label: cashBookingLabel(k, data.rechtsform) })),
+    { value: "rechnung", label: "Rechnung bar bezahlt" },
+    { value: "einnahme", label: "Bareinnahme ohne Rechnung" },
+  ];
   const [busy, setBusy] = useState(false);
-  // biome-ignore lint/complexity/useMathMinMax: Datumstexte (JJJJ-MM-TT), Math.min ergäbe NaN
   const defaultDate = `${data.year}-12-31` < data.today ? `${data.year}-12-31` : data.today;
   const [date, setDate] = useState(defaultDate);
   // Stand am Ende des Monats der Bareinnahme, wie ihn der Server prüft; nach dem Ende von § 19 gilt er für Monate davor weiter
@@ -161,7 +167,7 @@ function CashForm({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
     const values = new FormData(form);
     const amount = parseEuro(String(values.get("amount") ?? ""));
     if (amount === null || amount <= 0) {
-      onNotice({ tone: "danger", text: "Bitte einen positiven Betrag eingeben." });
+      onNotice({ tone: "danger", text: amountError("einen Betrag über 0") });
       return;
     }
     setBusy(true);
@@ -182,19 +188,7 @@ function CashForm({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
   return (
     <form className="card" onSubmit={onSubmit} aria-label="Kassenbuchung eintragen">
       <h2 style={{ margin: 0, fontSize: 16 }}>Eintragen</h2>
-      <div className="mode-switch" role="group" aria-label="Art">
-        {KINDS.map((k) => (
-          <button key={k} type="button" className={`chip${kind === k ? " active" : ""}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
-            {cashBookingLabel(k, data.rechtsform)}
-          </button>
-        ))}
-        <button type="button" className={`chip${kind === "rechnung" ? " active" : ""}`} aria-pressed={kind === "rechnung"} onClick={() => setKind("rechnung")}>
-          Rechnung bar bezahlt
-        </button>
-        <button type="button" className={`chip${kind === "einnahme" ? " active" : ""}`} aria-pressed={kind === "einnahme"} onClick={() => setKind("einnahme")}>
-          Bareinnahme ohne Rechnung
-        </button>
-      </div>
+      <Optionsfelder label="Art" options={kindOptions} value={kind} onChange={setKind} describedBy={hintId} />
       <div className="form-grid">
         <Field label="Datum">
           {(control) => <input {...control} type="date" name="date" value={date} onChange={(e) => setDate(e.target.value)} max={data.today} required />}
@@ -224,18 +218,8 @@ function CashForm({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
           )}
         </Field>
       </div>
-      <p className="small muted" style={{ margin: 0 }}>
-        {kind === "einnahme"
-          ? "Für Verkäufe an Privatkunden ohne Rechnung, auch als Tagessumme. Gebucht am Tag der Bareinnahme: Kasse an Erlöse, die Umsatzsteuer ist im selben Monat fällig, bei Ist- wie bei Soll-Versteuerung."
-          : kind === "rechnung"
-            ? "Gebucht wie eine Zahlung im Bankabgleich, nur Kasse an Forderungen; bei Ist-Versteuerung wird die Umsatzsteuer mit der Bareinnahme fällig. Ein Rest bleibt offen oder wird als Skonto ausgebucht; gibt der Kunde mehr, etwa Trinkgeld, wird der Teil darüber eine weitere Einnahme."
-            : kind === "abhebung" || kind === "einzahlung"
-              ? "Gebucht über Geldtransit. Den Umsatz auf dem Bankkonto ordnest du im Bankabgleich als „Geldtransit“ zu."
-              : isKapitalgesellschaft(data.rechtsform)
-                ? "Gebucht über das Gesellschafter-Verrechnungskonto, z. B. Wechselgeld vom Gesellschafter oder eine Barauszahlung an ihn."
-                : kind === "einlage"
-                  ? "Privates Geld in die Kasse, z. B. als Wechselgeld oder um eine Barausgabe zu bezahlen."
-                  : "Geld aus der Kasse für private Zwecke."}
+      <p id={hintId} className="small muted" style={{ margin: 0 }}>
+        {kindHint(kind, data.rechtsform)}
       </p>
       <div className="actions">
         <button type="submit" className="btn btn-primary" disabled={busy || (kind === "rechnung" && data.openInvoices.length === 0)}>
@@ -247,6 +231,7 @@ function CashForm({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
 }
 
 function CashList({ data, onNotice }: { data: Data; onNotice: (n: Notice) => void }) {
+  const rolle = Route.useRouteContext().user.role;
   const router = useRouter();
   const reverse = useServerFn(reverseCashEntryFn);
   const [confirming, setConfirming] = useState<(typeof data.entries)[number] | null>(null);
@@ -284,7 +269,7 @@ function CashList({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
       </ConfirmDialog>
       {data.entries.length === 0 ? (
         <p className="muted" style={{ margin: 0 }}>
-          Keine Einträge in {data.year}.
+          Keine Einträge in {data.year}; Bareinnahmen und Barausgaben trägst du oben im Formular „Eintragen“ ein.
         </p>
       ) : (
         <div className="table">
@@ -301,17 +286,7 @@ function CashList({ data, onNotice }: { data: Data; onNotice: (n: Notice) => voi
               <div className="mono small muted">{e.number}</div>
               <div className="small muted">{formatDate(e.date)}</div>
               <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-                {e.documentId ? (
-                  <Link to="/belege/$id" params={{ id: e.documentId }}>
-                    {e.text}
-                  </Link>
-                ) : e.invoiceId ? (
-                  <Link to="/rechnungen/$id" params={{ id: e.invoiceId }}>
-                    {e.text}
-                  </Link>
-                ) : (
-                  e.text
-                )}
+                <KassenzeileText zeile={e} rolle={rolle} />
                 <span className="small muted" style={{ display: "block" }}>
                   {cashEntryLabel(e.kind, data.rechtsform)}
                   {e.invoiceNumber && ` ${e.invoiceNumber}`}

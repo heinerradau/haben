@@ -8,12 +8,12 @@ import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
  * Abgleich und Belegliste korrigieren beim Lesen. Belege in der Form, wie sie im Archiv stehen.
  */
 describe.skipIf(!testDatabaseUrl)("Selbst geschuldete Steuer im Lexware-Altbestand (Postgres)", () => {
-  let lexoffice: typeof import("./lexoffice.ts");
+  let lexoffice: typeof import("./index.ts");
   let sql: postgres.Sql;
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    lexoffice = await import("./lexoffice.ts");
+    lexoffice = await import("./index.ts");
   }, 30_000);
 
   afterAll(async () => {
@@ -92,13 +92,13 @@ describe.skipIf(!testDatabaseUrl)("Selbst geschuldete Steuer im Lexware-Altbesta
         const year = (await lexoffice.reconciliation()).years.find((y) => y.year === 2026)!;
         // 131,00 + 17,25 + 135,30 − 42,49 netto ohne Steuer, Bürobedarf 10,00 + 1,90
         expect(year.ausgaben).toMatchObject({ count: 5, net: 13100 + 1725 + 13530 - 4249 + 1000, tax: 190 });
-        const months = year.vat.map((m) => [m.month, m.kz66, m.kz46, m.kz47, m.kz84, m.kz85, m.kz67, m.kz89, m.tax89, m.kz61, m.kz81, m.tax81]);
+        const months = year.vat.map((m) => [m.month, m.kz66, m.kz46, m.kz47, m.kz84, m.kz85, m.kz67, m.kz89, m.kz61, m.kz81, m.tax81]);
         const julyToAugust = [
-          ["2026-07", 190, 13100, 2489, 0, 0, 2489, 13530 - 4249, 2571 - 807, 2571 - 807, 0, 0],
-          ["2026-08", 0, 0, 0, 1725, 328, 328, 0, 0, 0, 0, 0],
+          ["2026-07", 190, 13100, 2489, 0, 0, 2489, 13530 - 4249, 2571 - 807, 0, 0],
+          ["2026-08", 0, 0, 0, 1725, 328, 328, 0, 0, 0, 0],
         ];
         // Einnahme: Ist mit der Zahlung im Oktober, die Gebühr gehört zum Entgelt; Soll mit dem Rechnungsdatum
-        const revenue = versteuerung === "ist" ? ["2026-10", 0, 0, 0, 0, 0, 0, 0, 0, 0, 3018, 574] : ["2026-09", 0, 0, 0, 0, 0, 0, 0, 0, 0, 3018, 574];
+        const revenue = versteuerung === "ist" ? ["2026-10", 0, 0, 0, 0, 0, 0, 0, 0, 3018, 574] : ["2026-09", 0, 0, 0, 0, 0, 0, 0, 0, 3018, 574];
         expect(months).toEqual([...julyToAugust, revenue]);
       });
 

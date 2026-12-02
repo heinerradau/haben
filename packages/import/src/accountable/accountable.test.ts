@@ -1,6 +1,7 @@
 import { EXPENSE_CATEGORIES } from "@haben/core";
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
+import { maxUnpackedBytes } from "../entpack-grenze.ts";
 import { categoryForCode, mapAccountableExport, taxFromGross } from "./map.ts";
 import { readAccountableExport, type AccountableExport } from "./source.ts";
 import { accountableStatements } from "./statement.ts";
@@ -252,16 +253,30 @@ describe("Accountable-Export lesen", () => {
     });
     expect(exp.warnings).toEqual([]);
   });
+
+  it("entpackt Daten.xlsx nur einmal: ein Export, dessen Daten.xlsx über einem Drittel des Budgets liegt, wird gelesen", () => {
+    const dateien = {
+      ...unzipSync(xlsx([AUSGABEN_KOPF, ...AUSGABEN])),
+      "xl/media/fuellung.bin": new Uint8Array(28 * 1024 ** 2),
+    };
+    const archiv = export_(XML, zipSync(dateien));
+    const entpackt = Object.values(dateien).reduce((summe, bytes) => summe + bytes.length, 0);
+    const budget = maxUnpackedBytes(archiv.length);
+    // Vorbedingung: dreimal entpackt wäre es zu viel, einmal nicht
+    expect(entpackt).toBeGreaterThan(budget / 3);
+    expect(entpackt).toBeLessThan(budget);
+    expect(readAccountableExport(archiv).expenses).toHaveLength(4);
+  });
 });
 
 describe("Kontobewegungen als Kontoauszug", () => {
   const bewegung = (date: string, amount: number, matched: boolean, row: number) => ({
     date,
-    account: "DE42100140009610447304",
+    account: "DE02120300000000202051",
     purpose: "Zweck",
     amount,
     counterparty: "Vodafone",
-    counterpartyAccount: "DE13380700590045335700",
+    counterpartyAccount: "DE75512108001245126199",
     matched,
     row,
   });
@@ -271,7 +286,7 @@ describe("Kontobewegungen als Kontoauszug", () => {
       bankMovements: [bewegung("2026-10-29", -4499, true, 2), bewegung("2026-07-06", 14875, true, 3)],
     } as unknown as AccountableExport);
     expect(stmt?.format).toBe("accountable-xlsx");
-    expect(stmt?.accountIban).toBe("DE42100140009610447304");
+    expect(stmt?.accountIban).toBe("DE02120300000000202051");
     expect(stmt?.transactions.map((t) => [t.bookingDate, t.amount])).toEqual([
       ["2026-10-29", -4499],
       ["2026-07-06", 14875],
@@ -295,13 +310,13 @@ describe("Kontobewegungen als Kontoauszug", () => {
 
   it("macht je eigenem Konto einen eigenen Auszug", () => {
     const auszuege = accountableStatements({
-      bankMovements: [bewegung("2026-10-29", -4499, true, 2), { ...bewegung("2026-10-30", -100, true, 3), account: "DE02120300000000202051" }],
+      bankMovements: [bewegung("2026-10-29", -4499, true, 2), { ...bewegung("2026-10-30", -100, true, 3), account: "DE44500105175407324931" }],
     } as unknown as AccountableExport);
     expect(auszuege).toHaveLength(2);
     const jeKonto = Object.fromEntries(auszuege.map((a) => [a.accountIban, a.transactions.map((t) => t.amount)]));
     expect(jeKonto).toEqual({
-      DE42100140009610447304: [-4499],
-      DE02120300000000202051: [-100],
+      DE02120300000000202051: [-4499],
+      DE44500105175407324931: [-100],
     });
   });
 });
@@ -311,7 +326,7 @@ describe("Daten.xlsx lesen", () => {
 
   it("liest geteilte und eingebettete Zeichenketten, Spalten über den Kopf", () => {
     for (const mode of ["shared", "inline"] as const) {
-      const sheet = readXlsxSheet(xlsx(rows, mode), "Ausgaben");
+      const sheet = readXlsxSheet(unzipSync(xlsx(rows, mode)), "Ausgaben");
       expect(sheet).toHaveLength(4);
       expect(sheet[0]?.["Name Des Lieferanten"]).toBe("Serverprofis Hosting GmbH");
       // führende Null bleibt: der Code ist Text, keine Zahl
@@ -321,12 +336,12 @@ describe("Daten.xlsx lesen", () => {
   });
 
   it("wählt das Sheet über seinen Namen und liefert für ein unbekanntes Sheet nichts", () => {
-    expect(readXlsxSheet(xlsx(rows), "Rechnungen")).toEqual([{ Rechnungsnummer: "2025-001" }]);
-    expect(readXlsxSheet(xlsx(rows), "Gibt es nicht")).toEqual([]);
+    expect(readXlsxSheet(unzipSync(xlsx(rows)), "Rechnungen")).toEqual([{ Rechnungsnummer: "2025-001" }]);
+    expect(readXlsxSheet(unzipSync(xlsx(rows)), "Gibt es nicht")).toEqual([]);
   });
 
   it("überspringt leere Zeilen und füllt fehlende Zellen leer", () => {
-    const sheet = readXlsxSheet(xlsx([AUSGABEN_KOPF, AUSGABEN[3]!, []]), "Ausgaben");
+    const sheet = readXlsxSheet(unzipSync(xlsx([AUSGABEN_KOPF, AUSGABEN[3]!, []])), "Ausgaben");
     expect(sheet).toHaveLength(1);
     expect(sheet[0]?.["Betrag Ohne USt."]).toBe("");
     expect(sheet[0]?.["Dokument Vorhanden"]).toBe("Nein");
@@ -551,7 +566,7 @@ describe("Steuer aus Brutto", () => {
 });
 
 describe("Accountable-Export in SKR04 (Review #579)", () => {
-  // SKR04: Bank 1800, Privatentnahmen 2100, Privateinlagen 2180, Geldtransit 1460 (Kontenrahmen in packages/core/src/posting.ts)
+  // SKR04: Bank 1800, Privatentnahmen 2100, Privateinlagen 2180, Geldtransit 1460 (Kontenrahmen in packages/core/src/kontenplan.ts)
   const zeile04 = (betrag: string, gegen: string, ttmm: string, nr: string, text: string) =>
     [betrag, "H", "EUR", "", betrag, "EUR", "1800", gegen, "", ttmm, nr, `${ttmm}2025`, "", text, ""].join(";");
 
@@ -585,7 +600,7 @@ describe("Privateinlage im Accountable-Stapel (Review #579, Runde 2)", () => {
 
 describe("Privatkonten im SKR03 (Review #579, Runde 2)", () => {
   it("zählt Privatsteuern (1810) und Sonderausgaben (1830) als Privatzeilen und legt keinen Ausgabebeleg an", () => {
-    // SKR03 1800–1899 ist Privat (packages/core/src/posting.ts); die Einkommensteuer vom Geschäftskonto ist keine Betriebsausgabe
+    // SKR03 1800–1899 ist Privat (packages/core/src/kontenplan.ts); die Einkommensteuer vom Geschäftskonto ist keine Betriebsausgabe
     const rows = [
       zeile("1200,00", "H", "1810", "", "1003", "10032025_120000", "10032025", "Einkommensteuer Vorauszahlung"),
       zeile("80,00", "H", "1830", "", "1503", "15032025_8000", "15032025", "Spende"),

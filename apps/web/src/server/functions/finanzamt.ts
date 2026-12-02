@@ -19,6 +19,7 @@ import {
   autoFetchStatus,
   disableAutoFetch,
   enableAutoFetch,
+  erledigtVermerken,
   fetchPostfach,
   lastPostfachRequest,
   listPostfachDocuments,
@@ -48,6 +49,9 @@ export const getFinanzamt = createServerFn({ method: "GET" })
     return {
       company: { name: company.name, finanzamt: company.finanzamt, steuernummer: company.steuernummer, iban: company.iban },
       taxAccount: taxAccount ? { name: taxAccount.name, iban: taxAccount.iban } : null,
+      // Alle gepflegten Konten mit Name und Zweck: die Bankverbindung beim Finanzamt wird daraus gewaehlt,
+      // nicht abgetippt. Ein Konto ohne IBAN (Verrechnungskonto eines Zahlungsdienstleisters) fehlt in der Auswahl.
+      konten: accounts.filter((a) => a.iban).map((a) => ({ id: a.id, name: a.name, iban: a.iban!, zweck: a.purpose })),
       person: company.taxpayer.a ? { vorname: company.taxpayer.a.vorname, name: company.taxpayer.a.name } : null,
       issues: messageIssues(company),
       bankIssues: bankChangeIssues(company),
@@ -57,6 +61,8 @@ export const getFinanzamt = createServerFn({ method: "GET" })
       autoFetch,
       // Einkommensteuer-Vorauszahlungen hat nur ein Einzelunternehmen; eine GmbH oder UG zahlt Körperschaftsteuer
       basis: isKapitalgesellschaft(company.rechtsform) ? null : basis,
+      // Der Haken „Keine Einkommensteuer-Vorauszahlungen festgesetzt“ steuert den Hinweis im Reiter (#1287)
+      keineVorauszahlungen: company.taxpayer.keineVorauszahlungen ?? false,
       messages,
       certificate: certificate ? { filename: certificate.filename } : null,
       mode: elsterMode(),
@@ -66,10 +72,11 @@ export const getFinanzamt = createServerFn({ method: "GET" })
 
 export const sendFinanzamtMessage = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
-  .validator(messageSchema.extend({ kind: z.enum(["validate", "test", "send"]), pin: z.string().max(64).optional() }))
+  .validator(messageSchema.and(z.object({ kind: z.enum(["validate", "test", "send"]), pin: z.string().max(64).optional() })))
   .handler(async ({ data, context }) => {
-    const { kind, pin, ...message } = data;
-    const result = await sendMessage(context.user.id, message, elsterClient(), { kind, pin, herstellerId: env().ELSTER_HERSTELLER_ID });
+    // sendMessage liest die Nachricht selbst mit messageSchema; kind und pin fallen dabei weg
+    const { kind, pin } = data;
+    const result = await sendMessage(context.user.id, data, elsterClient(), { kind, pin, herstellerId: env().ELSTER_HERSTELLER_ID });
     return { ok: result.ok, code: result.code, message: result.message, transferTicket: result.transferTicket ?? null };
   });
 
@@ -98,3 +105,12 @@ export const disablePostfachAutoFetch = createServerFn({ method: "POST" })
     await disableAutoFetch(context.user.id);
     return { ok: true };
   });
+
+/**
+ * Bescheid als geprüft abhaken oder wieder öffnen (#1819). Der Vermerk ist ein Ereignis, kein Zustandsfeld: `postfach_documents`
+ * bleibt unverändert, und im Audit-Log steht, wer wann abgehakt hat.
+ */
+export const markPostfachDocument = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({ id: z.string().uuid(), art: z.enum(["geprueft", "wieder_offen"]) }))
+  .handler(async ({ data, context }) => erledigtVermerken(data.id, data.art, context.user.id));

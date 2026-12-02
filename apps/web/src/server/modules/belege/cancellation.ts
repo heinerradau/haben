@@ -4,14 +4,25 @@ import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { isUniqueViolation } from "../../errors.ts";
-import { lockCash, reverseDocumentCashEntry } from "../bank/index.ts";
-import { journalAbJahr } from "../stammdaten/index.ts";
+import { documentBankAllocations, lockCash, reverseAllocationIn, reverseDocumentCashEntry } from "../bank/index.ts";
+import { loadOwnAccountNumbers } from "../eigene-konten/index.ts";
 import { openBooks, periodReported, post } from "../buchhaltung/index.ts";
 import { belegZeilen } from "./belegbuchung.ts";
+import { belegZahlungStornieren } from "./belegzahlung.ts";
+import { freigabeStornieren, PARKKONTEN } from "../umsatzsteuer/index.ts";
 
 export { vatPeriodsOf } from "../buchhaltung/index.ts";
 import { DocumentError, type Document } from "./documents.ts";
-import { loadSplits } from "./splits.ts";
+import {
+  belegKategorie,
+  hatGespeichertePositionen,
+  loadPositionen,
+  ohnePlatz,
+  positionenAusBeleg,
+  schreibePositionen,
+  sperreEigeneKonten,
+  type Belegposition,
+} from "./positionen.ts";
 
 /*
  * Storno gebuchter Belege (#237), nach dem Muster der Stornorechnung: Die Belegbuchung wird mit vertauschten Seiten
@@ -20,31 +31,69 @@ import { loadSplits } from "./splits.ts";
  * laufenden Zeitraum (§ 17 Abs. 1 UStG). Ist er noch offen, im Zeitraum der Belegbuchung: Ein Erfassungsfehler, etwa ein
  * vertauschtes Belegdatum, verschiebt dann keine Vorsteuer in einen Zeitraum, in den sie nicht gehört. Der Beleg selbst
  * ändert sich nicht, er bleibt gesperrt und versiegelt; den Storno hält eine eigene, nur anhängbare Zeile in
- * `document_cancellations` fest. Neu erfasst wird als neuer Entwurf mit derselben Datei.
+ * `document_cancellations` fest. Neu erfasst wird als neuer Entwurf mit derselben Datei. Die mit aufgehobenen
+ * Bankzuordnungen tragen dasselbe Datum wie der Storno; ihre Gegenzeilen wirken also im selben Zeitraum.
  */
 
 export const cancellationInputSchema = z.object({
   reason: z.string().trim().max(500).default(""),
+  allocationIds: z.array(z.uuid()).default([]),
 });
 
 export type CancellationInput = z.input<typeof cancellationInputSchema>;
 export type DocumentCancellation = typeof schema.documentCancellations.$inferSelect;
 
 /** Was gegen einen Storno spricht; leere Liste = stornierbar. Bank- und Kassenstand prüft cancelDocument selbst. */
-export function cancellationIssues(doc: Pick<Document, "lockedAt" | "lexofficeVoucherId" | "category">): string[] {
+export function cancellationIssues(doc: Pick<Document, "lockedAt" | "lexofficeVoucherId">, positionen: readonly Belegposition[]): string[] {
   if (!doc.lockedAt) return ["Der Beleg ist noch nicht gebucht; einen Entwurf änderst oder löschst du einfach."];
-  if (doc.lexofficeVoucherId) return ["Aus Lexoffice übernommene Belege sind dort angemeldet und lassen sich hier nicht stornieren."];
+  if (doc.lexofficeVoucherId) return ["Aus einem Umzug übernommene Belege sind im bisherigen Programm angemeldet und lassen sich hier nicht stornieren."];
   // Die Anlage aus dem Beleg bleibt im Verzeichnis und würde weiter abgeschrieben; ihr Abgang gehört ins Anlagenverzeichnis
-  if (doc.category === "anlage") return ["Belege zu Anlagegütern lassen sich nicht stornieren. Erfasse stattdessen den Abgang im Anlagenverzeichnis."];
+  if (belegKategorie(positionen) === "anlage")
+    return ["Belege zu Anlagegütern lassen sich nicht stornieren. Erfasse stattdessen den Abgang im Anlagenverzeichnis."];
   return [];
 }
 
-/** Ein Beleg über die Bank darf noch keiner Zahlung zugeordnet sein (Zuordnungen und Skonto, Gegenzeilen abgezogen) */
+/** Nach der Rücknahme der Bankzuordnungen darf keine separate Ausbuchung am Beleg verbleiben. */
 async function settled(tx: Tx, documentId: string): Promise<number> {
   const [row] = await tx.execute<{ settled: string }>(sql`
     select coalesce((select sum(amount) from allocations where document_id = ${documentId}), 0)
-         + coalesce((select sum(amount) from write_offs where document_id = ${documentId}), 0) as settled`);
+         + coalesce((select sum(amount) from write_offs where document_id = ${documentId}), 0)
+         + coalesce((select sum(amount) from document_settlements where document_id = ${documentId}), 0) as settled`);
   return Number(row?.settled ?? 0);
+}
+
+/** Bestätigter Umfang; die Gegenzeilen bleiben in der withActor-Transaktion des Belegstornos. */
+async function reverseConfirmedAllocations(tx: Tx, doc: Pick<Document, "id" | "payment">, allocationIds: string[], date: string) {
+  const allocations = doc.payment === "bank" ? await documentBankAllocations(doc.id, tx) : [];
+  if (allocations.length > 0 && allocationIds.length === 0) {
+    throw new DocumentError("Der Beleg ist schon einer Zahlung zugeordnet. Hebe erst im Bankabgleich die Zuordnung auf, dann stornierst du ihn.");
+  }
+  const expected = allocations
+    .map((a) => a.id)
+    .sort()
+    .join();
+  if ([...allocationIds].sort().join() !== expected) {
+    throw new DocumentError("Die Bankzuordnungen haben sich geändert. Lade den Beleg neu und bestätige den aktuellen Umfang.");
+  }
+  const groups = new Map(allocations.map((a) => [a.splitId ?? a.id, a.id]));
+  // Originale bleiben nachvollziehbar (§ 146 Abs. 4 AO); scheitert der Storno, werden auch die Bankgegenzeilen zurückgerollt.
+  // https://www.gesetze-im-internet.de/ao_1977/__146.html
+  for (const allocationId of groups.values()) await reverseAllocationIn(tx, allocationId, date);
+}
+
+/**
+ * Steht die Vorsteuer des Belegs auf dem Zwischenkonto (Leistung beim Buchen noch nicht ausgeführt, #693, oder Gutschrift
+ * „erstattet bereits Bezahltes“, #786) oder die Steuer nach § 13b auf ihrem Parkkonto (#2181, ohne Vorsteuerabzug gibt es
+ * nur diese Zeile), hat jede Zahlung ihren Anteil umgebucht, und ihre Aufhebung
+ * nimmt ihn am Tag des Stornos zurück. Der Storno liegt dann nie vor der jüngsten aufgehobenen Zahlung: Sonst minderte er
+ * die Vorsteuer in einem Zeitraum, in dem sie noch nicht zählte (§ 17 Abs. 1 UStG, Berichtigung im Zeitraum der Änderung).
+ */
+async function nieVorDerUmbuchung(tx: Tx, entryId: string, doc: Pick<Document, "id" | "payment">, allocationIds: string[], date: string) {
+  if (doc.payment !== "bank" || allocationIds.length === 0) return date;
+  const zeilen = await tx.select({ account: schema.journalLines.account }).from(schema.journalLines).where(eq(schema.journalLines.entryId, entryId));
+  if (!zeilen.some((z) => PARKKONTEN.includes(z.account))) return date;
+  const tage = (await documentBankAllocations(doc.id, tx)).filter((a) => allocationIds.includes(a.id)).map((a) => a.date);
+  return tage.reduce((spaetester, tag) => (tag.localeCompare(spaetester) > 0 ? tag : spaetester), date);
 }
 
 /** Die Buchung des Belegs; ein Storno hat reverses_id und zählt nicht */
@@ -92,11 +141,12 @@ export async function plannedCancellationDate(id: string, todayDate: string): Pr
 function heutigeBelegZeilen(
   doc: Document,
   amounts: { taxRate: number; net: number; tax: number }[],
-  splits: Awaited<ReturnType<typeof loadSplits>>,
+  positionen: readonly Belegposition[],
   books: Awaited<ReturnType<typeof openBooks>>,
+  eigene: ReadonlyMap<string, string>,
 ): PostingLine[] | null {
   try {
-    return belegZeilen(doc, amounts, splits, books, doc.vorsteuerAbzug);
+    return belegZeilen(doc, amounts, positionen, books, doc.vorsteuerAnteil ?? doc.vorsteuerAbzug, eigene);
   } catch {
     return null;
   }
@@ -108,7 +158,7 @@ function heutigeBelegZeilen(
  * Ein abgeschlossenes Jahr lehnt das Hauptbuch ab.
  */
 export async function cancelDocument(actor: string, id: string, input: CancellationInput, todayDate: string): Promise<DocumentCancellation> {
-  const { reason } = cancellationInputSchema.parse(input);
+  const { reason, allocationIds } = cancellationInputSchema.parse(input);
   return withActor(actor, async (tx) => {
     const [peek] = await tx.select({ payment: schema.documents.payment }).from(schema.documents).where(eq(schema.documents.id, id));
     if (!peek) throw new DocumentError("Beleg nicht gefunden.");
@@ -116,19 +166,30 @@ export async function cancelDocument(actor: string, id: string, input: Cancellat
     if (peek.payment === "kasse") await lockCash(tx);
     const [doc] = await tx.select().from(schema.documents).where(eq(schema.documents.id, id)).for("update");
     if (!doc) throw new DocumentError("Beleg nicht gefunden.");
-    const issues = cancellationIssues(doc);
+    const positionen = await loadPositionen(id, tx);
+    const issues = cancellationIssues(doc, positionen);
     if (issues.length > 0) throw new DocumentError(issues[0]!);
     const [already] = await tx
       .select({ id: schema.documentCancellations.id })
       .from(schema.documentCancellations)
       .where(eq(schema.documentCancellations.documentId, id));
     if (already) throw new DocumentError("Der Beleg ist bereits storniert.");
+    const original = await documentEntry(tx, id);
+    // Das Datum des Stornos gilt auch für die mit aufgehobenen Bankzuordnungen (#782): eine Gegenbuchung, ein Zeitraum.
+    // Es steht deshalb fest, bevor reverseAllocationIn die Zuordnungen zurücknimmt.
+    const date = await nieVorDerUmbuchung(
+      tx,
+      original.id,
+      doc,
+      allocationIds,
+      await cancellationDate(tx, { entryDate: original.date, documentDate: doc.documentDate, payment: doc.payment }, todayDate),
+    );
+    await reverseConfirmedAllocations(tx, doc, allocationIds, date);
     if (doc.payment === "bank" && (await settled(tx, id)) !== 0) {
-      throw new DocumentError("Der Beleg ist schon einer Zahlung zugeordnet. Hebe erst im Bankabgleich die Zuordnung auf, dann stornierst du ihn.");
+      throw new DocumentError("Dem Beleg ist noch eine separate Ausbuchung zugeordnet. Hebe diese im Bankabgleich auf, dann stornierst du ihn.");
     }
 
     const books = await openBooks(tx);
-    const original = await documentEntry(tx, id);
     // Gleiche Kontonummern bedeuten in einem anderen Kontenrahmen etwas anderes
     if (original.kontenrahmen !== books.kontenrahmen) {
       throw new DocumentError(
@@ -145,12 +206,11 @@ export async function cancelDocument(actor: string, id: string, input: Cancellat
       .from(schema.journalLines)
       .where(eq(schema.journalLines.entryId, original.id))
       .orderBy(asc(schema.journalLines.id));
-    // Vor dem Stichjahr gebucht: im heutigen Format, wenn es auf jedem Konto dasselbe ergibt (zeilenWieHeute)
+    // Im heutigen Format, wenn es auf jedem Konto dasselbe ergibt (zeilenWieHeute): Ältere Buchungen tragen den
+    // Steuerschlüssel am privaten Teil noch nicht (#551, #1116)
     const gebucht: PostingLine[] = lines.map((l) => ({ ...l, taxCode: l.taxCode as TaxCode | null }));
-    const vorStichjahr = Number(original.date.slice(0, 4)) < (await journalAbJahr(tx));
-    const amounts = vorStichjahr ? await tx.select().from(schema.documentAmounts).where(eq(schema.documentAmounts.documentId, id)) : [];
-    const zeilen = vorStichjahr ? zeilenWieHeute(gebucht, heutigeBelegZeilen(doc, amounts, await loadSplits(id, tx), books) ?? []) : gebucht;
-    const date = await cancellationDate(tx, { entryDate: original.date, documentDate: doc.documentDate, payment: doc.payment }, todayDate);
+    const amounts = await tx.select().from(schema.documentAmounts).where(eq(schema.documentAmounts.documentId, id));
+    const zeilen = zeilenWieHeute(gebucht, heutigeBelegZeilen(doc, amounts, positionen, books, await loadOwnAccountNumbers(tx)) ?? []);
     const journalEntryId = await post(tx, books, {
       date,
       description: `Storno: ${original.description}`,
@@ -160,14 +220,19 @@ export async function cancelDocument(actor: string, id: string, input: Cancellat
       // Soll und Haben getauscht, Steuerschlüssel wie gebucht
       lines: zeilen.map((l) => ({ account: l.account, debit: l.credit, credit: l.debit, taxCode: l.taxCode })),
     });
+    // Getrennt gebuchte Zahlung (bar oder privat, #2147) mit zurück; die Gegenzeile im Kassenbuch hängt dann an ihr
+    const zahlungStorno = await belegZahlungStornieren(tx, books, id, date);
     if (doc.payment === "kasse") {
       await reverseDocumentCashEntry(tx, {
         documentId: id,
         date,
         text: `Storno: ${doc.supplierName}${doc.invoiceNumber ? ` · ${doc.invoiceNumber}` : ""}`,
-        journalEntryId,
+        journalEntryId: zahlungStorno ?? journalEntryId,
       });
     }
+    // Eine beim Buchen freigegebene Vorsteuer (#693) nimmt der Storno mit zurück; sonst bliebe sie auf dem Vorsteuerkonto,
+    // ohne dass der Beleg noch steht
+    await freigabeStornieren(tx, books, id, date);
     const [row] = await tx.insert(schema.documentCancellations).values({ documentId: id, date, reason, journalEntryId }).returning();
     return row!;
   });
@@ -201,6 +266,13 @@ export async function reenterDocument(actor: string, id: string): Promise<string
       const [doc] = await tx.select().from(schema.documents).where(eq(schema.documents.id, id));
       const amounts = await tx.select().from(schema.documentAmounts).where(eq(schema.documentAmounts.documentId, id));
       const d = doc!;
+      // Positionen (#1975) wie gebucht, mit derselben Steuer je Position. Ein Beleg aus der Zeit davor bekommt sie aus
+      // Kategorie, eigenem Konto und Privatanteil, dieser nach der Regel für den Privatanteil (bruttoAnteile). Ihre Konten
+      // vor dem Anlegen sperren: Das schreibt schon ins Audit-Log
+      const positionen = (await hatGespeichertePositionen(id, tx))
+        ? await loadPositionen(id, tx)
+        : positionenAusBeleg({ ...d, fremd: d.currency !== "EUR" }, amounts);
+      await sperreEigeneKonten(tx, positionen);
       const [created] = await tx
         .insert(schema.documents)
         .values({
@@ -215,7 +287,9 @@ export async function reenterDocument(actor: string, id: string): Promise<string
           invoiceNumber: d.invoiceNumber,
           documentDate: d.documentDate,
           dueDate: d.dueDate,
-          category: d.category,
+          // Mit dem Leistungszeitraum bleibt auch der Monat des Kurses (#2093) und die Zuordnung der Vorsteuer (#693)
+          serviceFrom: d.serviceFrom,
+          serviceTo: d.serviceTo,
           payment: d.payment,
           note: d.note,
           currency: d.currency,
@@ -225,9 +299,17 @@ export async function reenterDocument(actor: string, id: string): Promise<string
           net: d.net,
           tax: d.tax,
           gross: d.gross,
+          // Dieselbe Datei, dasselbe Gesamt laut Beleg (#1975)
+          statedGross: d.statedGross,
           asset: d.asset,
-          privateShare: d.privateShare,
+          vorsteuerAnteil: d.vorsteuerAnteil ?? (d.vorsteuerAbzug ? 10_000 : 0),
           reverseCharge: d.reverseCharge,
+          // Die Neuerfassung mindert dasselbe Entgelt; die Angabe „erstattet bereits Bezahltes“ bleibt (#786)
+          erstattetBezahltes: d.erstattetBezahltes,
+          // Mit dem Leistungszeitraum bleiben die Teilleistungen je Monat (#2182)
+          teilleistungen13b: d.teilleistungen13b,
+          // Dieselben Beträge und Daten: Die Bestätigung § 24 gilt weiter (#696)
+          averageTaxRateApplies: d.averageTaxRateApplies,
           replacesDocumentId: id,
         })
         .returning({ id: schema.documents.id });
@@ -238,16 +320,13 @@ export async function reenterDocument(actor: string, id: string): Promise<string
             taxRate: a.taxRate,
             net: a.net,
             tax: a.tax,
+            vorsteuerAnteil: a.vorsteuerAnteil,
             originalNet: a.originalNet,
             originalTax: a.originalTax,
           })),
         );
       }
-      // Aufteilung (#271) wie gebucht, mit derselben Vorsteuer je Zeile
-      const splits = await loadSplits(id, tx);
-      if (splits.length > 0) {
-        await tx.insert(schema.documentSplits).values(splits.map(({ id: _id, documentId: _documentId, ...line }) => ({ documentId: created!.id, ...line })));
-      }
+      await schreibePositionen(tx, created!.id, ohnePlatz(positionen));
       return created!.id;
     });
   } catch (error) {

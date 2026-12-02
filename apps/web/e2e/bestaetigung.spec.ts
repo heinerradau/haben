@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import { SESSION } from "./daten.ts";
-import { kundeWaehlen } from "./einrichtung.ts";
+import { enterFreeText, kundeWaehlen } from "./einrichtung.ts";
 import { ziehen } from "./kopfzeile.ts";
 
 /**
@@ -14,10 +14,11 @@ test.use({ storageState: SESSION });
 async function neuerEntwurf(page: Page) {
   await page.goto("/rechnungen/neu", { waitUntil: "networkidle" });
   await kundeWaehlen(page);
-  await page.getByLabel("Beschreibung Position 1").fill("Beratung");
+  await enterFreeText(page.getByLabel("Beschreibung Position 1", { exact: true }), "Beratung");
   await page.getByLabel("Menge Position 1").fill("1");
   await page.getByLabel(/Einzelpreis Position 1/).fill("100");
-  return page.locator(".main > .page-head").getByRole("button", { name: "Festschreiben" });
+  const bereich = (page.viewportSize()?.width ?? 1280) <= 860 ? ".main > .action-bar" : ".main > .page-head";
+  return page.locator(bereich).getByRole("button", { name: "Festschreiben" });
 }
 
 const rueckfrage = (page: Page) => page.getByRole("dialog", { name: /festschreiben\?$/ });
@@ -36,7 +37,7 @@ test("Der Dialog ist modal, nennt die Folgen und hat den Fokus auf Abbrechen, di
 
 test("Festschreiben nennt Nummer, Kunde und Betrag über den Folgen", async ({ page }) => {
   const ausloeser = await neuerEntwurf(page);
-  const kunde = (await page.getByLabel("Kunde").inputValue()).split(" · ")[0]!.trim();
+  const kunde = (await page.getByRole("combobox", { name: "Kunde", exact: true }).inputValue()).split(" · ")[0]!.trim();
   await ausloeser.click();
   const dialog = rueckfrage(page);
   await expect(dialog.locator("dt")).toHaveText(["Nummer", "Kunde", "Betrag"]);
@@ -154,9 +155,9 @@ for (const [name, viewport] of [
   ["Desktop", { width: 1440, height: 900 }],
   ["Handy", { width: 320, height: 720 }],
 ] as const) {
-  for (const theme of ["wald", "nacht"]) {
-    test(`Barrierefreiheit des Dialogs: ${name}, Theme ${theme}`, async ({ page }) => {
-      await page.addInitScript((t) => localStorage.setItem("haben-theme", t), theme);
+  for (const modus of ["hell", "dunkel"]) {
+    test(`Barrierefreiheit des Dialogs: ${name}, ${modus}`, async ({ page }) => {
+      await page.addInitScript((m) => localStorage.setItem("haben-modus", m), modus);
       await page.setViewportSize(viewport);
       const ausloeser = await neuerEntwurf(page);
       await ausloeser.click();

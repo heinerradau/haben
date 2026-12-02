@@ -1,9 +1,11 @@
 import { z } from "zod/mini";
+import type { Einheit } from "./einheit.ts";
+import { inBasisPoints, inCents, inMillis } from "./einheit-schema.ts";
 import { roundHalfAwayFromZero, taxIncluded, taxOf, type BasisPoints, type Cents } from "./money.ts";
 import { discountBasis, discountedLineAmount, netOf, splitDocumentDiscount, type Discount, type DocumentAllowance } from "./rabatt.ts";
 
 /** Mengen als ganze Tausendstel: 152 Std. = 152000, 0,5 Tage = 500. */
-export type Millis = number;
+export type Millis = Einheit<"Millis">;
 
 export const TAX_RATES = [1900, 700, 0] as const;
 
@@ -21,12 +23,18 @@ export const UNITS = {
 
 export type UnitLabel = keyof typeof UNITS;
 
+/** Grenzen einer Position; der Editor meldet sie am Feld, bevor der Server sie abweist (#1277) */
+export const LINE_DESCRIPTION_MAX = 500;
+export const LINE_QUANTITY_MAX: Millis = 1_000_000_000;
+export const LINE_UNIT_PRICE_MAX: Cents = 100_000_000_00;
+
 export const invoiceLineInputSchema = z.object({
-  description: z.string().check(z.trim(), z.minLength(1, "Beschreibung fehlt"), z.maxLength(500)),
-  quantity: z.int().check(z.minimum(1), z.maximum(1_000_000_000)),
-  unit: z.enum(Object.keys(UNITS) as [UnitLabel, ...UnitLabel[]]),
-  unitPrice: z.int().check(z.minimum(-100_000_000_00), z.maximum(100_000_000_00)),
-  taxRate: z.literal(TAX_RATES),
+  description: z.string().check(z.trim(), z.minLength(1, "Beschreibung fehlt"), z.maxLength(LINE_DESCRIPTION_MAX)),
+  quantity: inMillis(z.int().check(z.minimum(1), z.maximum(LINE_QUANTITY_MAX))),
+  // Feste (UNITS) oder eigene Einheit (#748); ob es die eigene gibt, prüft der Server
+  unit: z.string().check(z.trim(), z.minLength(1, "Einheit fehlt"), z.maxLength(10, "Einheit höchstens 10 Zeichen")),
+  unitPrice: inCents(z.int().check(z.minimum(-LINE_UNIT_PRICE_MAX), z.maximum(LINE_UNIT_PRICE_MAX))),
+  taxRate: inBasisPoints(z.literal(TAX_RATES)),
 });
 
 export type InvoiceLineInput = z.infer<typeof invoiceLineInputSchema>;
@@ -47,6 +55,8 @@ export interface TaxBreakdown {
   rate: BasisPoints;
   base: Cents;
   tax: Cents;
+  /** Nur bei Eingangsbelegen: festgehaltener Abzug je Satz, sonst gilt der Beleganteil. */
+  vorsteuerAnteil?: BasisPoints | null;
 }
 
 export interface InvoiceTotals {
@@ -66,6 +76,8 @@ export const PRICE_MODES = ["netto", "brutto"] as const;
 /** Zahlungsart einer Rechnung (#445): Überweisung durch den Kunden oder Einzug per SEPA-Lastschrift */
 export const PAYMENT_METHODS = ["ueberweisung", "lastschrift"] as const;
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+export const INVOICE_PAYMENT_METHODS = [...PAYMENT_METHODS, "bereits_bezahlt"] as const;
+export type InvoicePaymentMethod = (typeof INVOICE_PAYMENT_METHODS)[number];
 
 export type PriceMode = (typeof PRICE_MODES)[number];
 
@@ -152,7 +164,14 @@ export function convertPrice(unitPrice: Cents, taxRate: BasisPoints, from: Price
 
 /** Summen aus den gespeicherten Beträgen je Steuersatz */
 export function totalsFromTaxes(rows: TaxBreakdown[]): InvoiceTotals {
-  const taxes = [...rows].sort((a, b) => b.rate - a.rate).map(({ rate, base, tax }) => ({ rate, base, tax }));
+  const taxes = [...rows]
+    .sort((a, b) => b.rate - a.rate)
+    .map(({ rate, base, tax, vorsteuerAnteil }) => ({
+      rate,
+      base,
+      tax,
+      ...(vorsteuerAnteil === undefined ? {} : { vorsteuerAnteil }),
+    }));
   const net = taxes.reduce((sum, t) => sum + t.base, 0);
   const tax = taxes.reduce((sum, t) => sum + t.tax, 0);
   return { net, tax, gross: net + tax, taxes };

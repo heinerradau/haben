@@ -2,8 +2,10 @@ import { abschluss, carryForward, isKapitalgesellschaft, kapgSteuern, type Absch
 import { datevSalden, hasOpeningBalances, type DatevSaldenBooking } from "@haben/import";
 import { eq, lte, sql } from "drizzle-orm";
 import { db, schema } from "../../db/index.ts";
-import { abschlussHinweise, accountName, type AbschlussHinweis } from "../buchhaltung/index.ts";
-import { gespeicherteKapgAngaben } from "../jahreserklaerung/index.ts";
+import { refreshOwnAccountNames } from "../eigene-konten/index.ts";
+import { accountName } from "../buchhaltung/index.ts";
+import { abschlussHinweise, type AbschlussHinweis } from "../jahresabschluss/index.ts";
+import { gespeicherteKapgAngaben } from "../koerperschaft/index.ts";
 import { loadCompany } from "../stammdaten/index.ts";
 
 /*
@@ -97,6 +99,7 @@ function hinweise(kontenrahmen: Kontenrahmen, year: number, inYear: Row[], vortr
 
 /** Abschluss eines Jahres aus den archivierten DATEV-Buchungen; null ohne Buchungen im Jahr oder im Einzelunternehmen */
 export async function datevAbschluss(year: number): Promise<DatevAbschluss | null> {
+  await refreshOwnAccountNames();
   const company = await loadCompany();
   if (!isKapitalgesellschaft(company.rechtsform)) return null;
   const rows = await bookingsUntil(year);
@@ -121,6 +124,6 @@ export async function datevAbschluss(year: number): Promise<DatevAbschluss | nul
     salden,
     names: Object.fromEntries(salden.map((s) => [s.account, accountName(kontenrahmen, s.account)])),
     steuern,
-    issues: [...hinweise(kontenrahmen, year, inYear, opening.vortrag, steuern !== null), ...abschlussHinweise(report, kontenrahmen)],
+    issues: [...hinweise(kontenrahmen, year, inYear, opening.vortrag, steuern !== null), ...abschlussHinweise(report, kontenrahmen, "hinweis")],
   };
 }

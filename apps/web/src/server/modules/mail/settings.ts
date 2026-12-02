@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
-import { db, schema } from "../../db/index.ts";
+import { db, schema, type Tx } from "../../db/index.ts";
 import { MailError } from "./errors.ts";
 import { readCertificate } from "./graph/certificate.ts";
 
@@ -17,6 +17,12 @@ export const SMTP_PRESETS = {
 } as const;
 
 const email = z.string().trim().email("Keine gültige E-Mail-Adresse");
+const serverName = (beispiel: string) =>
+  z
+    .string()
+    .trim()
+    .max(253)
+    .regex(/^[A-Za-z0-9.-]*$/, `Nur der Servername, z. B. ${beispiel}`);
 const guid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Was beide Versandwege teilen: Absender, Erinnerungen, Vorlagen */
@@ -24,6 +30,13 @@ const common = {
   fromAddress: email,
   /** leer: der Firmenname */
   fromName: z.string().trim().max(200).default(""),
+  /** Antwortadresse (Reply-To), genau eine; leer: keine, Antworten gehen an den Absender */
+  replyTo: z
+    .string()
+    .trim()
+    .max(320)
+    .refine((value) => value === "" || email.safeParse(value).success, "Keine gültige E-Mail-Adresse")
+    .default(""),
   reminderTo: email,
   remindersEnabled: z.boolean(),
   reminderDays: z.array(z.number().int().min(0).max(60)).max(5),
@@ -38,19 +51,26 @@ const common = {
   pruefwertMail: z.boolean().default(true),
 };
 
+/** Absender, Erinnerungen und Vorlagen ohne Versandweg, für die Übernahme aus einer anderen Instanz */
+export const mailCommonSchema = z.object(common);
+
 const smtpSchema = z.object({
   transport: z.literal("smtp"),
-  host: z
-    .string()
-    .trim()
-    .min(1, "Server fehlt")
-    .max(253)
-    .regex(/^[A-Za-z0-9.-]+$/, "Nur der Servername, z. B. smtp.gmail.com"),
+  host: serverName("smtp.gmail.com").min(1, "Server fehlt"),
   port: z.number().int().min(1).max(65535),
   secure: z.boolean(),
   username: z.string().trim().min(1, "Benutzername fehlt").max(320),
   /** leer: das gespeicherte Passwort behalten */
   password: z.string().max(500).optional(),
+  /** Ordner im eigenen Postfach für gesendete Mails (#2326); leer: keine Ablage. Steuerzeichen und „"“ verträgt IMAP nicht im Namen */
+  sentFolder: z
+    .string()
+    .trim()
+    .max(200)
+    .regex(/^[^\p{Cc}"\\]*$/u, "Der Ordnername darf keine Anführungszeichen, Backslashes oder Steuerzeichen enthalten")
+    .default(""),
+  /** leer: aus dem SMTP-Server abgeleitet (imapHostFor in ablage.ts) */
+  imapHost: serverName("imap.gmail.com").default(""),
   ...common,
 });
 
@@ -94,7 +114,7 @@ export async function mailSettingsSummary() {
   return { ...rest, hasSecret: ciphertext !== null, reminderDays: [...rest.reminderDays].sort((a, b) => b - a) };
 }
 
-const NO_SMTP = { host: null, port: null, secure: null, username: null } as const;
+const NO_SMTP = { host: null, port: null, secure: null, username: null, sentFolder: "", imapHost: "" } as const;
 const NO_GRAPH = { graphTenantId: null, graphClientId: null, graphAuth: null, graphThumbprint: null, graphMailbox: null } as const;
 
 /** Die Spalten des gewählten Versandwegs samt Geheimnis; ein leeres Geheimnis behält das gespeicherte, wenn es zum selben Weg gehört */
@@ -109,6 +129,8 @@ function credentials(data: z.output<typeof mailSettingsSchema>, existing: Awaite
       port: data.port,
       secure: data.secure,
       username: data.username,
+      sentFolder: data.sentFolder,
+      imapHost: data.imapHost,
       ciphertext: data.password ? encrypt(new TextEncoder().encode(data.password)) : keep,
     };
   }
@@ -145,6 +167,7 @@ export async function saveMailSettings(actor: string, input: MailSettingsInput):
   const values = {
     fromAddress: data.fromAddress,
     fromName: data.fromName,
+    replyTo: data.replyTo,
     reminderTo: data.reminderTo,
     remindersEnabled: data.remindersEnabled,
     reminderDays: [...new Set(data.reminderDays)].sort((a, b) => b - a),
@@ -159,6 +182,28 @@ export async function saveMailSettings(actor: string, input: MailSettingsInput):
       .values({ id: 1, ...values })
       .onConflictDoUpdate({ target: schema.mailSettings.id, set: values }),
   );
+}
+
+/**
+ * Absender, Erinnerungen und Vorlagen aus der Einstellungsdatei einer anderen Instanz (#488), ohne Zugang. Nur, wenn der
+ * Versand hier schon eingerichtet ist; eine Zeile ohne Zugang gibt es nicht. Liefert, ob etwas übernommen wurde.
+ */
+export async function putMailTemplates(tx: Tx, input: z.input<typeof mailCommonSchema>): Promise<boolean> {
+  const data = mailCommonSchema.parse(input);
+  const m = schema.mailSettings;
+  const [vorher] = await tx
+    .select({ transport: m.transport, graphMailbox: m.graphMailbox, fromAddress: m.fromAddress })
+    .from(m)
+    .where(eq(m.id, 1))
+    .for("update");
+  if (!vorher) return false;
+  // Graph ohne eigenes Postfach sendet aus dem Postfach der Absenderadresse (transport-graph.ts): Sie gehört dann zum Zugang
+  const fromAddress = vorher.transport === "graph" && !vorher.graphMailbox ? vorher.fromAddress : data.fromAddress;
+  await tx
+    .update(m)
+    .set({ ...data, fromAddress, reminderDays: [...new Set(data.reminderDays)].sort((a, b) => b - a), updatedAt: new Date() })
+    .where(eq(m.id, 1));
+  return true;
 }
 
 export async function deleteMailSettings(actor: string): Promise<void> {

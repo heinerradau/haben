@@ -2,6 +2,7 @@ import {
   BESCHAEFTIGUNGSARTEN,
   formatEuro,
   LSTA_TURNUS_LABEL,
+  lstaKey,
   lstaLabel,
   monatsname,
   parseLstaKey,
@@ -9,11 +10,13 @@ import {
   type Jahresteile,
   type LstaKennzahlen,
   type LstaTurnus,
+  type LstaZeitraum,
 } from "@haben/core";
 import { Link, createFileRoute, notFound, useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { ElsterSubmit } from "../../../components/ElsterSubmit.tsx";
+import { EricHinweis } from "../../../components/EricHinweis.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { ELSTER_KIND_LABEL, elsterNotice, zahllastFakt, type ElsterKind } from "../../../lib/elster.ts";
@@ -21,6 +24,8 @@ import { formatDate, formatDateTime, formatLongDate } from "../../../lib/format.
 import { useAction } from "../../../lib/use-action.ts";
 import { getLsta, saveLstaTurnusFn, submitLstaFn } from "../../../server/functions/lsta.ts";
 import { Field } from "../../../components/Field.tsx";
+import { ZeitraumAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { zeitraumSchritt } from "../../../lib/jahre.ts";
 
 export const Route = createFileRoute("/_app/lohn/anmeldung/$zeitraum")({
   loader: ({ params }) => {
@@ -34,10 +39,36 @@ export const Route = createFileRoute("/_app/lohn/anmeldung/$zeitraum")({
 
 type Data = Awaited<ReturnType<typeof getLsta>>;
 
+/**
+ * Zeitraum im Seitenkopf; die Pfeile blättern um einen Monat, ein Quartal oder ein Kalenderjahr, auch über die Liste
+ * hinaus. Die Seite entsteht beim Wechsel neu, Auswahl und Pfeil behalten dabei den Fokus
+ */
+function ZeitraumImKopf({ zeitraum, optionen }: { zeitraum: LstaZeitraum; optionen: { value: string; label: string }[] }) {
+  const navigate = useNavigate();
+  const jetzt = { jahr: zeitraum.year, code: zeitraum.zeitraum };
+  const zurueck = zeitraumSchritt(jetzt, -1);
+  const vor = zeitraumSchritt(jetzt, 1);
+  const ziel = (z: { jahr: number; code: number }) => lstaKey({ year: z.jahr, zeitraum: z.code });
+  return (
+    <Zeitraumwahl
+      label="Zeitraum wählen"
+      fokus="lsta-zeitraum"
+      zurueck={zurueck ? { label: zurueck.label, link: { to: "/lohn/anmeldung/$zeitraum", params: { zeitraum: ziel(zurueck.ziel) } } } : null}
+      vor={vor ? { label: vor.label, link: { to: "/lohn/anmeldung/$zeitraum", params: { zeitraum: ziel(vor.ziel) } } } : null}
+    >
+      <ZeitraumAuswahl
+        label="Zeitraum"
+        wert={lstaKey(zeitraum)}
+        optionen={optionen}
+        onWahl={(key) => void navigate({ to: "/lohn/anmeldung/$zeitraum", params: { zeitraum: key } })}
+      />
+    </Zeitraumwahl>
+  );
+}
+
 /** Lohnsteuer-Anmeldung eines Zeitraums (§ 41a EStG): Kennzahlen aus den festgeschriebenen Abrechnungen, Senden, Verlauf */
 function LstaPage() {
   const data = Route.useLoaderData();
-  const navigate = useNavigate();
   const options = data.zeitraeume.some((z) => z.key === data.key) ? data.zeitraeume : [...data.zeitraeume, { ...data.zeitraum, key: data.key }];
 
   return (
@@ -47,25 +78,12 @@ function LstaPage() {
           <div className="eyebrow">Personal › Lohnsteuer-Anmeldung</div>
           <h1>{data.label}</h1>
         </div>
-        <Field label="Zeitraum">
-          {(control) => (
-            <select {...control} value={data.key} onChange={(event) => navigate({ to: "/lohn/anmeldung/$zeitraum", params: { zeitraum: event.target.value } })}>
-              {options.map((option) => (
-                <option key={option.key} value={option.key}>
-                  {lstaLabel(option)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+        <div className="actions">
+          <ZeitraumImKopf zeitraum={data.zeitraum} optionen={options.map((option) => ({ value: option.key, label: lstaLabel(option) }))} />
+        </div>
       </div>
 
-      {data.mode === "simuliert" && (
-        <div className="banner banner-info" role="status">
-          <Icon name="info" />
-          <span>ERiC ist nicht eingerichtet. Prüfen und Senden laufen simuliert, nichts geht an das Finanzamt.</span>
-        </div>
-      )}
+      {data.mode === "simuliert" && <EricHinweis />}
       {data.issues.map((issue) => (
         <div key={issue.text} className={`banner ${issue.tone === "info" ? "banner-info" : ""}`} role="status">
           <Icon name={issue.tone === "info" ? "info" : "alert"} />
@@ -74,7 +92,9 @@ function LstaPage() {
             {issue.tone === "error" && issue.text.startsWith("Firmendaten") && (
               <>
                 {" "}
-                <Link to="/einstellungen">In den Einstellungen ergänzen</Link>
+                <Link to="/einstellungen" search={{ bereich: "firma" }}>
+                  In den Einstellungen ergänzen
+                </Link>
               </>
             )}
           </span>

@@ -1,18 +1,18 @@
-import { dauerbelegSummen, formatEuro, RECURRING_INTERVALS, type RecurringInterval } from "@haben/core";
+import { dauerbelegSummen, formatEuro, recurrenceLabel } from "@haben/core";
 import { Link, createFileRoute, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { formatDate } from "../../../lib/format.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getDauerbelegList, runDauerbelegeNow } from "../../../server/functions/dauerbelege.ts";
+import { RecurringDocumentStatus } from "../../../components/RecurringStatus.tsx";
+import { menueGruppe } from "../../../lib/menue-gruppe.ts";
 
 export const Route = createFileRoute("/_app/dauerbelege/")({
   loader: () => getDauerbelegList(),
   head: () => ({ meta: [{ title: "Dauerbelege · Haben" }] }),
   component: DauerbelegePage,
 });
-
-const STATUS_LABEL = { aktiv: null, pausiert: "pausiert", beendet: "beendet" } as const;
 
 function DauerbelegePage() {
   const { items, categories, today } = Route.useLoaderData();
@@ -34,7 +34,7 @@ function DauerbelegePage() {
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">Wiederkehrende Ausgaben</div>
+          <div className="eyebrow">{menueGruppe("/dauerbelege")}</div>
           <h1>Dauerbelege</h1>
         </div>
         <div className="actions">
@@ -48,13 +48,21 @@ function DauerbelegePage() {
           </Link>
         </div>
       </div>
+      <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
+        Wiederkehrende Ausgaben legst du einmal mit Betrag und Intervall an; Haben macht zu jedem Termin einen Beleg zum Prüfen daraus und schlägt ihn im
+        Bankabgleich vor.
+      </p>
       <NoticeBanner notice={notice} />
       <section className="card" aria-label="Dauerbelege">
         {items.length === 0 ? (
-          <p className="muted" style={{ margin: 0 }}>
-            Noch kein Dauerbeleg. Für Miete, Versicherung, Leasing oder Abos legst du einmal den Vertrag mit Betrag und Intervall an; Haben legt zu jedem Termin
-            einen Beleg zum Prüfen an und schlägt ihn im Bankabgleich vor.
-          </p>
+          <>
+            <p className="muted" style={{ margin: 0 }}>
+              Hier stehen deine Dauerbelege, etwa für Miete, Versicherung, Leasing oder Abos.
+            </p>
+            <Link to="/dauerbelege/neu" className="btn btn-primary" style={{ alignSelf: "flex-start" }}>
+              Neuer Dauerbeleg
+            </Link>
+          </>
         ) : (
           <div className="table">
             <div className="table-row head recurring-cols">
@@ -67,15 +75,14 @@ function DauerbelegePage() {
             {items.map(({ vorlage, belege, zuPruefen }) => (
               <Link key={vorlage.id} to="/dauerbelege/$id" params={{ id: vorlage.id }} className="table-row recurring-cols">
                 <div>
-                  {vorlage.name} {STATUS_LABEL[vorlage.status] && <span className="pill">{STATUS_LABEL[vorlage.status]}</span>}
-                  {vorlage.lastError && <span className="pill pill-warn">Fehler</span>}
+                  {vorlage.name} <RecurringDocumentStatus status={vorlage.status} lastError={vorlage.lastError} />
                   <div className="small muted">
                     {vorlage.supplierName} · {belege} {belege === 1 ? "Beleg" : "Belege"}
                     {zuPruefen > 0 ? `, ${zuPruefen} zu prüfen` : ""}
                   </div>
                 </div>
                 <div className="small">{categoryLabel.get(vorlage.category) ?? vorlage.category}</div>
-                <div className="small">{RECURRING_INTERVALS[vorlage.intervalMonths as RecurringInterval]}</div>
+                <div className="small">{recurrenceLabel(vorlage.recurrence)}</div>
                 <div className="small">{vorlage.status === "aktiv" ? formatDate(vorlage.nextDate) : "–"}</div>
                 <div className="num">{formatEuro(dauerbelegSummen(vorlage.amounts).gross)}</div>
               </Link>

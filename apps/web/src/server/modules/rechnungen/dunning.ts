@@ -1,14 +1,28 @@
+import { invoicePaymentList } from "./invoice-payment-history.ts";
 import { UserError } from "../../errors.ts";
-import { addDays, DEFAULT_INTEREST_MARKUP, DUNNING_LEVELS, DUNNING_TEXTS, dunningAmounts, type DunningLevel } from "@haben/core";
-import { buildDunningDraftPdf, buildDunningPdf, type DraftPdf, type DunningDocument } from "@haben/einvoice";
+import {
+  addDays,
+  DEFAULT_INTEREST_MARKUP,
+  DUNNING_LEVELS,
+  DUNNING_TEXTS,
+  dunningAmounts,
+  type DunningLevel,
+  letterheadDesignInputSchema,
+  MAX_DUNNING_FEE,
+  inCents,
+} from "@haben/core";
+import { asDraft, buildDunningDraftPdf, buildDunningPdf, type DraftPdf, type DunningDocument, dunningPdfData, dunningSheetText, texts } from "@haben/dokumente";
 import { desc, eq, inArray } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { loadCompany } from "../stammdaten/index.ts";
+import { loadCompany, mahnstufeStandard, standardTexte } from "../stammdaten/index.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
-import { listInvoices, withCurrentLegalInfo } from "./invoices.ts";
-import { loadLetterhead, withCustomLayout } from "../stammdaten/index.ts";
+import { type DocumentPreview, renderPreview, withDesign } from "./document-preview.ts";
+import { withCurrentBuyer, withCurrentSeller } from "./invoice-document.ts";
+import { listInvoices } from "./invoices.ts";
+import { importedDunnings, type ImportedDunning } from "./mahnung-altbestand.ts";
+import { loadDesign, loadLetterhead, logoInfo, withCustomLayout } from "../stammdaten/index.ts";
 
 export class DunningError extends UserError {}
 
@@ -42,7 +56,11 @@ export async function dunningsFor(invoiceIds: string[]): Promise<Dunning[]> {
     .orderBy(desc(schema.dunnings.date), desc(schema.dunnings.createdAt));
 }
 
-const nextLevel = (last: Pick<Dunning, "level"> | undefined): DunningLevel => Math.min((last?.level ?? 0) + 1, 3) as DunningLevel;
+/** Bisher höchste Stufe, auch aus der bisherigen Buchhaltung (mahnung-altbestand.ts); 0 = noch nicht gemahnt */
+const previousLevel = (last: Pick<Dunning, "level"> | undefined, imported: ImportedDunning | undefined): number =>
+  Math.max(last?.level ?? 0, imported?.level ?? 0);
+const nextLevel = (last: Pick<Dunning, "level"> | undefined, imported?: ImportedDunning): DunningLevel =>
+  Math.min(previousLevel(last, imported) + 1, 3) as DunningLevel;
 
 /**
  * Überfällige Rechnungen mit ihrer letzten Mahnung. „Frist läuft“, solange die Frist der letzten
@@ -50,14 +68,18 @@ const nextLevel = (last: Pick<Dunning, "level"> | undefined): DunningLevel => Ma
  */
 export async function overdueInvoices(today: string) {
   const overdue = owed(await listInvoices(today)).filter((i) => i.listStatus === "ueberfaellig" && i.open > 0);
-  const dunnings = await dunningsFor(overdue.map((i) => i.id));
+  const ids = overdue.map((i) => i.id);
+  const [dunnings, imported] = await Promise.all([dunningsFor(ids), importedDunnings(ids)]);
   return overdue.map((invoice) => {
     const last = dunnings.find((d) => d.invoiceId === invoice.id);
+    const before = imported.get(invoice.id);
     return {
       ...invoice,
       lastDunning: last ?? null,
-      nextLevel: nextLevel(last),
-      waiting: Boolean(last && last.dueDate >= today),
+      // Angezeigt, solange Haben selbst noch nicht gemahnt hat; die Stufe zählt immer
+      importedDunning: last ? null : (before ?? null),
+      nextLevel: nextLevel(last, before),
+      waiting: Boolean(last ? last.dueDate >= today : before?.dueDate && before.dueDate >= today),
     };
   });
 }
@@ -65,6 +87,11 @@ export async function overdueInvoices(today: string) {
 /**
  * Was der Kunde je Rechnung schuldet: deren offener Betrag abzüglich der noch offenen Korrekturen (Gutschriften).
  * In der Rechnungsliste stehen beide getrennt, gemahnt wird nur der Rest.
+ *
+ * Die Minderung bleibt hier und wandert nicht in die Anzeige der Liste: Eine festgeschriebene Kundenkorrektur mindert
+ * die Forderung, auch bevor jemand sie mit der Rechnung verrechnet; verrechnet wird nur, was ohne Bankumsatz
+ * ausgeglichen werden soll. Eine verrechnete Korrektur steht selbst auf 0 und zählt deshalb nicht doppelt (#877,
+ * `rechnungen.review.test.ts` und `offene-posten.test.ts` halten das fest).
  */
 function owed(list: Awaited<ReturnType<typeof listInvoices>>) {
   return list.map((invoice) => {
@@ -99,9 +126,14 @@ export async function dunningDraft(invoiceId: string, today: string) {
   const found = await finalInvoice(invoiceId, today);
   if (!found) return null;
   const invoice = assertOpen(found);
-  const { dunning } = await loadCompany();
-  const [last] = await dunningsFor([invoiceId]);
-  const level = nextLevel(last);
+  const [{ dunning }, [last], imported, design, logo] = await Promise.all([
+    loadCompany(),
+    dunningsFor([invoiceId]),
+    importedDunnings([invoiceId]),
+    loadDesign(),
+    logoInfo(),
+  ]);
+  const level = nextLevel(last, imported.get(invoiceId));
   return {
     invoice: {
       id: invoice.id,
@@ -116,7 +148,10 @@ export async function dunningDraft(invoiceId: string, today: string) {
     dueDate: addDays(today, dunning.deadlineDays),
     fee: dunning.fees[String(level) as "1" | "2" | "3"] ?? 0,
     baseRate: dunning.baseRate,
-    texts: DUNNING_TEXTS,
+    texts: await mahnTexte(),
+    /** Für Vorschau und Gestaltung, wie im Rechnungseditor */
+    design,
+    logo: logo?.sha256 ?? null,
   };
 }
 
@@ -124,7 +159,7 @@ export const dunningInputSchema = z.object({
   invoiceId: z.uuid(),
   level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   dueDate: z.iso.date(),
-  fee: z.number().int().min(0).max(100_000),
+  fee: inCents(z.number().int().min(0).max(MAX_DUNNING_FEE)),
   flatFee: z.boolean(),
   /** Verzugszinsen: Aufschlag auf den Basiszinssatz nach Kundenart, null = keine */
   interest: z.enum(["geschaeftskunde", "verbraucher"]).nullable(),
@@ -134,11 +169,24 @@ export const dunningInputSchema = z.object({
 
 export type DunningInput = z.infer<typeof dunningInputSchema>;
 
-/** Prüfungen vor jeder Mahnung, auch vor dem Entwurf: offen, fällig, Frist in der Zukunft, Basiszins für Zinsen */
-async function checkedInput(input: DunningInput, today: string) {
+/**
+ * Stand des Formulars für die Vorschau: Beim Tippen ist manches noch unfertig (Frist leer oder vorbei, Einleitung leer);
+ * das Blatt zeigt es trotzdem, die Prüfung kommt beim Erstellen. Die Gebühr prüft es wie Entwurf und Erstellen
+ */
+export const dunningPreviewSchema = dunningInputSchema.extend({
+  dueDate: z.iso.date().or(z.literal("")),
+  intro: z.string().max(2000),
+  closing: z.string().max(2000),
+  design: letterheadDesignInputSchema,
+});
+
+export type DunningPreviewInput = z.input<typeof dunningPreviewSchema>;
+
+/** Prüfungen vor jeder Mahnung, auch vor dem Entwurf: offen, fällig, Frist in der Zukunft, Basiszins für Zinsen; die Vorschau lässt die Frist offen */
+async function checkedInput(input: DunningInput, today: string, preview = false) {
   const listed = await openInvoice(input.invoiceId, today);
   if (listed.dueDate >= today) throw new DunningError("Die Rechnung ist noch nicht fällig.");
-  if (input.dueDate <= today) throw new DunningError("Die neue Zahlungsfrist muss in der Zukunft liegen.");
+  if (!preview && input.dueDate <= today) throw new DunningError("Die neue Zahlungsfrist muss in der Zukunft liegen.");
   const company = await loadCompany();
   if (input.interest && company.dunning.baseRate === null) {
     throw new DunningError("Für Verzugszinsen bitte zuerst den Basiszinssatz in den Einstellungen eintragen.");
@@ -168,10 +216,12 @@ async function dunningDocument(
     .where(eq(schema.dunnings.invoiceId, invoice.id))
     .orderBy(desc(schema.dunnings.date), desc(schema.dunnings.createdAt))
     .limit(1);
-  const allowed = nextLevel(last);
+  const imported = (await importedDunnings([invoice.id], q)).get(invoice.id);
+  const allowed = nextLevel(last, imported);
   if (input.level < allowed) {
+    const previous = DUNNING_LEVELS[previousLevel(last, imported) as DunningLevel].label;
     throw new DunningError(
-      `Die Rechnung ist schon mit „${DUNNING_LEVELS[last!.level as DunningLevel].label}“ gemahnt. Als Nächstes folgt „${DUNNING_LEVELS[allowed].label}“.`,
+      `Die Rechnung ist schon mit „${previous}“ gemahnt${last ? "" : ` (in ${imported!.source === "sevdesk" ? "sevDesk" : imported!.source})`}. Als Nächstes folgt „${DUNNING_LEVELS[allowed].label}“.`,
     );
   }
   return {
@@ -179,10 +229,11 @@ async function dunningDocument(
     level: input.level,
     date: today,
     dueDate: input.dueDate,
-    seller: withCurrentLegalInfo(invoice.seller, company),
-    buyer: invoice.buyer,
+    seller: withCurrentSeller(invoice.seller, company),
+    buyer: await withCurrentBuyer(q, invoice.buyer, invoice.contactId),
     // Gemahnt wird erst nach der Fälligkeit, also nach jeder Skontofrist: dann gilt der volle Betrag
-    invoice: { number: invoice.number, issueDate: invoice.issueDate, dueDate: invoice.dueDate, skontoExpired: invoice.skonto.length > 0 },
+    invoice: { number: invoice.number, issueDate: invoice.issueDate, dueDate: invoice.dueDate, skontoExpired: invoice.skonto.length > 0, gross: invoice.gross },
+    payments: await invoicePaymentList(invoice.id, q),
     amounts: dunningAmounts({
       open,
       dueDate: invoice.dueDate,
@@ -204,6 +255,18 @@ export async function dunningDraftPdf(input: DunningInput, today: string): Promi
   const checked = await checkedInput(input, today);
   const doc = await dunningDocument(db, input, today, checked, false);
   return withCustomLayout("mahnung", doc, (letterhead) => buildDunningDraftPdf({ ...doc, ...letterhead }));
+}
+
+/** Blatt der Mahnung aus dem Formular, wie beim Entwurf, aber ohne „ENTWURF“ und als Bild; gespeichert wird nichts */
+export async function dunningPreview(input: z.output<typeof dunningPreviewSchema>, today: string): Promise<DocumentPreview> {
+  const { design, ...rest } = input;
+  const form = { ...rest, dueDate: rest.dueDate || today };
+  const checked = await checkedInput(form, today, true);
+  const letterhead = withDesign(checked.letterhead, design);
+  const doc = await dunningDocument(db, form, today, { ...checked, letterhead }, false);
+  // Statt des GiroCodes ein Platzhalter, damit niemand eine Vorschau bezahlt; Mahnungen sind deutsch
+  const { draft: _noMark, ...sheet } = asDraft(dunningPdfData(doc), texts("de", "EUR"));
+  return renderPreview("mahnung", "mahnung.typ", sheet, letterhead, () => dunningSheetText(sheet), design.layoutOptions);
 }
 
 /** Erstellt die Mahnung mit PDF; Beträge werden zum heutigen Stand berechnet */
@@ -238,4 +301,14 @@ export async function loadDunningPdf(id: string) {
     .where(eq(schema.dunnings.id, id));
   if (!row) return null;
   return { pdf: row.pdf, filename: `${DUNNING_LEVELS[row.level as DunningLevel].title.replace(/ /g, "-")}-${row.number}.pdf` };
+}
+
+/** Texte je Stufe: Kopftext des Standards der Stufe als Einleitung, sein Fußtext als Schluss (#1678), sonst die Vorgabe der Stufe */
+async function mahnTexte(): Promise<typeof DUNNING_TEXTS> {
+  const stufe = async (level: DunningLevel) => {
+    const standard = await standardTexte(mahnstufeStandard(level));
+    return { intro: standard.kopf || DUNNING_TEXTS[level].intro, closing: standard.fuss || DUNNING_TEXTS[level].closing };
+  };
+  const [eins, zwei, drei] = await Promise.all([stufe(1), stufe(2), stufe(3)]);
+  return { 1: eins, 2: zwei, 3: drei };
 }

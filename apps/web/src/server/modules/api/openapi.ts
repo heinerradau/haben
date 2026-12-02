@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { TOKEN_SCOPE_LABELS, TOKEN_SCOPES } from "../mcp/index.ts";
 import { API_ROUTES, type ApiRoute } from "./routes.ts";
-import { MAX_DOCUMENT_SIZE } from "../belege/index.ts";
-import { DOCUMENT_MEDIA_TYPES, requestSchemas, responseSchemas } from "./schemas.ts";
+import { MAX_DOCUMENT_MB } from "./http.ts";
+import { requestSchemas, responseSchemas } from "./schemas.ts";
 
 /*
  * OpenAPI-3.1-Beschreibung von /api/v1, erzeugt aus der Tabelle der Endpunkte (routes.ts) und den Zod-Schemas
@@ -14,15 +14,16 @@ type JsonSchema = Record<string, unknown>;
 
 const DOCS = "https://haben.app/api.html";
 const REF = (id: string) => `#/components/schemas/${id}`;
-const MAX_DOCUMENT_MB = MAX_DOCUMENT_SIZE / 1024 / 1024;
 
 const DESCRIPTION = [
-  "Allgemeine Schnittstelle von Haben für eigene Werkzeuge und Automationen. Sie liest und schreibt Kontakte und",
-  "Rechnungsentwürfe und nimmt Eingangsbelege an, die in Haben als „Zu prüfen“ landen. Sie bucht nichts, schreibt nichts",
-  "fest und versendet nichts: Das bleibt wegen GoBD ein Klick in Haben.",
+  "Allgemeine Schnittstelle von Haben für eigene Werkzeuge und Automationen. Sie liest und schreibt Kontakte,",
+  "Rechnungs- und Angebotsentwürfe und Katalogartikel. Eingangsbelege landen in Haben als „Zu prüfen“. Sie bucht",
+  "nichts und schreibt nichts fest, mit einer Ausnahme: Ein Token mit rechnungen:festschreiben schreibt bereits bezahlte",
+  "Entwürfe der einen Quelle fest, die in Haben beim Anlegen gewählt wurde (samt Buchung), und versendet sie auf Wunsch;",
+  "Storno, Korrektur und ELSTER bleiben ein Klick in Haben.",
   "",
-  "Anmeldung mit einem API-Token aus Einstellungen → KI-Assistenten und API als `Authorization: Bearer hb_…`. Jeder",
-  "Endpunkt verlangt ein Recht (scope); schreiben schließt lesen ein.",
+  "Anmeldung mit einem API-Token aus Einstellungen › KI-Assistenten und API als `Authorization: Bearer hb_…`. Jeder",
+  "Endpunkt verlangt das in seiner Beschreibung genannte Recht (scope).",
   "",
   "Geld in ganzen Cent (5712 = 57,12 €), Steuersätze in Basispunkten (1900 = 19 %), Mengen in Tausendsteln (1 Stück = 1000),",
   "Datumsangaben JJJJ-MM-TT. Fehler kommen immer als `{ error: { code, message, issues? } }` mit deutscher Meldung.",
@@ -52,11 +53,11 @@ const errorResponse = (description: string) => ({ description, content: { "appli
 /** Fehler, die bei diesem Endpunkt vorkommen können */
 function errorResponses(route: ApiRoute): Record<string, unknown> {
   const withBody = route.requestBody !== undefined;
-  const multipart = route.multipartLimit !== undefined;
-  const bodyErrors = multipart
+  const multipart = route.multipart !== undefined;
+  const bodyErrors = route.multipart
     ? {
         413: errorResponse(`Datei größer als ${MAX_DOCUMENT_MB} MB`),
-        415: errorResponse(`Body nicht als multipart/form-data, oder die Datei ist ${route.fileTypes?.label ?? "kein PDF, Bild oder E-Rechnungs-XML"}`),
+        415: errorResponse(`Body nicht als multipart/form-data, oder die Datei ist kein ${route.multipart.formats}`),
       }
     : { 413: errorResponse("Body größer als 1 MB"), 415: errorResponse("Body nicht als application/json") };
   const invalid = multipart ? "kein gültiges multipart/form-data (invalid_multipart)" : "kein JSON (invalid_json)";
@@ -65,16 +66,17 @@ function errorResponses(route: ApiRoute): Record<string, unknown> {
     401: errorResponse("Kein gültiges Token, oder der Zugang ist in Haben ausgeschaltet"),
     403: errorResponse(`Dem Token fehlt das Recht ${route.scope}`),
     ...(route.path.includes("{id}") ? { 404: errorResponse("Nicht gefunden") } : {}),
-    ...Object.fromEntries(Object.entries(route.errors ?? {}).map(([status, description]) => [status, errorResponse(description)])),
     ...(withBody ? bodyErrors : {}),
     ...(route.method !== "GET" ? { 422: errorResponse("Fachlich abgelehnt, z. B. unbekannter Kontakt") } : {}),
     429: errorResponse("Mehr als 120 Anfragen je Minute und Token"),
     500: errorResponse("Interner Fehler, Details im Server-Log"),
+    ...Object.fromEntries(Object.entries(route.errors ?? {}).map(([status, description]) => [status, errorResponse(description)])),
   };
 }
 
 function parameters(route: ApiRoute) {
-  const path = route.path.includes("{id}") ? [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }] : [];
+  // Jeder Pfadparameter ist eine UUID (matchPath in router.ts), etwa {id} und {anhangId}
+  const path = [...route.path.matchAll(/\{(\w+)\}/g)].map(([, name]) => ({ name, in: "path", required: true, schema: { type: "string", format: "uuid" } }));
   const query = Object.entries(route.query?.shape ?? {}).map(([name, field]) => {
     const schema = withoutDialect(z.toJSONSchema(field as z.ZodType, { target: "draft-2020-12", io: "output", unrepresentable: "any" }) as JsonSchema);
     const { description, ...rest } = schema;
@@ -84,10 +86,10 @@ function parameters(route: ApiRoute) {
 }
 
 function requestBody(route: ApiRoute, schema: string) {
-  if (!route.multipartLimit) return { required: true, content: { "application/json": { schema: { $ref: REF(schema) } } } };
+  if (!route.multipart) return { required: true, content: { "application/json": { schema: { $ref: REF(schema) } } } };
   // Welche Dateien Haben annimmt; erkannt wird am Inhalt, der angegebene Typ ist nur ein Hinweis
-  const contentType = (route.fileTypes?.mediaTypes ?? DOCUMENT_MEDIA_TYPES).join(", ");
-  const encoding = { datei: { contentType }, file: { contentType } };
+  const contentType = route.multipart.mediaTypes.join(", ");
+  const encoding = Object.fromEntries(route.multipart.fields.map((field) => [field, { contentType }]));
   return { required: true, content: { "multipart/form-data": { schema: { $ref: REF(schema) }, encoding } } };
 }
 
@@ -120,9 +122,20 @@ function buildDocument() {
     servers: [{ url: "/api/v1" }],
     tags: [
       { name: "Kontakte", description: "Kunden; versioniert, nicht löschbar" },
-      { name: "Rechnungen", description: "Alle Rechnungen lesen, Entwürfe anlegen, ändern und löschen" },
+      {
+        name: "Rechnungen",
+        description:
+          "Alle Rechnungen lesen, Entwürfe anlegen, ändern und löschen, PDFs an Entwürfe anhängen, Entwürfe einer Quelle festschreiben und versenden",
+      },
+      { name: "Angebote", description: "Alle Angebote lesen, Entwürfe anlegen, ändern und löschen; festgeschrieben, versendet und abgerechnet wird in Haben" },
       { name: "Belege", description: "Eingangsbelege hochladen und ihren Stand lesen; geprüft und gebucht wird in Haben" },
-      { name: "Bank", description: "Konten und Umsätze lesen; mit eigenem Recht Umsätze zuordnen" },
+      { name: "Artikel", description: "Katalogartikel lesen, anlegen und ändern" },
+      { name: "Leistungen", description: "Zeiteinträge je Kunde, auch aus Zeiterfassungsprogrammen wie Kimai; abgerechnet wird in Haben" },
+      {
+        name: "Bank",
+        description:
+          "Bankumsätze nach dem Importvertrag in freigegebene Quellen liefern; Konten und Umsätze lesen, Kontoauszüge einlesen und mit eigenem Recht Umsätze zuordnen",
+      },
       { name: "Geschäft", description: "Die Auswertung „Mein Geschäft“ lesen: Bereiche, Zweige, laufende Kosten, Warenbestand" },
     ],
     paths,

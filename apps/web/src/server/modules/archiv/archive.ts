@@ -1,8 +1,8 @@
 import { UserError } from "../../errors.ts";
-import { DatevParseError, isDatevFile, parseDatevBuchungsstapel } from "@haben/import";
+import { DatevParseError, isDatevFile, otherDatevExportName, parseDatevBuchungsstapel } from "@haben/import";
 import { and, asc, count, desc, eq, gte, ilike, lte, or, sql, type SQL } from "drizzle-orm";
 import { withActor } from "../../db/actor.ts";
-import { datevGuidFound, datevInternalId, datevVoucherFound, datevWithoutReceipt } from "./datev-belegnummer.ts";
+import { datevAufladung, datevFieldWithoutNumber, datevInternalId, datevOpenBooking } from "./datev-belegnummer.ts";
 import { loadCompany } from "../stammdaten/index.ts";
 import { db, schema, type Db, type Tx } from "../../db/index.ts";
 import { loadFile, sha256Of, sniff, storeFile } from "../../storage.ts";
@@ -21,6 +21,9 @@ export const ARCHIVE_KINDS = {
 export type ArchiveKind = keyof typeof ARCHIVE_KINDS;
 
 export class ArchiveError extends UserError {}
+
+/** Rückmeldung je Datei von „Ins Archiv legen“; `notice` ist ein Hinweis ohne Fehler, etwa Jahre ohne Buchungen */
+export type ArchiveUploadResult = { filename: string; bookings?: number; warnings?: string[]; notice?: string; error?: string };
 
 const EXTENSION_TYPES: Record<string, string> = {
   csv: "text/csv",
@@ -42,7 +45,8 @@ function mimeTypeOf(bytes: Uint8Array, filename: string): string {
 
 /**
  * Legt eine Originaldatei unverändert ins Archiv. Ein DATEV-Buchungsstapel wird zusätzlich zeilenweise
- * übernommen; Zeiträume dürfen sich nicht mit schon übernommenen Stapeln überschneiden.
+ * übernommen; Zeiträume dürfen sich nicht mit schon übernommenen Stapeln überschneiden. Andere DATEV-Exporte
+ * (Formatkategorie nicht 21) liegen unter der gewählten Art, statt „DATEV-Buchungsstapel“ unter Sonstiges.
  */
 /** Notiz an den Originaldateien des BuchhaltungsButler-Imports */
 export const BB_ORIGINAL_NOTE = "BuchhaltungsButler-Originalexport";
@@ -51,7 +55,7 @@ export async function addArchiveFile(
   actor: string,
   file: { bytes: Uint8Array; filename: string; kind: ArchiveKind; year: number | null; note?: string },
   maxBytes = MAX_ARCHIVE_SIZE,
-): Promise<{ id: string; bookings: number; warnings: string[] }> {
+): Promise<{ id: string; year: number; bookings: number; warnings: string[] }> {
   if (file.bytes.byteLength === 0) throw new ArchiveError(`${file.filename}: Datei ist leer.`);
   if (file.bytes.byteLength > maxBytes) throw new ArchiveError(`${file.filename}: größer als ${Math.floor(maxBytes / 1024 / 1024)} MB.`);
   const sha256 = sha256Of(file.bytes);
@@ -59,11 +63,19 @@ export async function addArchiveFile(
   if (existing) throw new ArchiveError(`${file.filename}: liegt schon im Archiv (als ${existing.filename}).`);
 
   let kind = file.kind;
-  if (kind !== "datev" && isDatevFile(file.bytes)) kind = "datev";
   let year = file.year;
   let meta: Record<string, unknown> | null = null;
   let bookings: ReturnType<typeof parseDatevBuchungsstapel>["bookings"] = [];
   let warnings: string[] = [];
+
+  // Nur der Buchungsstapel wird zeilenweise gelesen; andere DATEV-Exporte bleiben reine Originale
+  const otherExport = otherDatevExportName(file.bytes);
+  if (otherExport && kind === "datev") {
+    kind = "sonstiges";
+    warnings = [`Das ist ein DATEV-Export „${otherExport}“, kein Buchungsstapel. Abgelegt als ${ARCHIVE_KINDS.sonstiges}.`];
+  } else if (!otherExport && isDatevFile(file.bytes)) {
+    kind = "datev";
+  }
 
   if (kind === "datev") {
     let stack;
@@ -131,7 +143,7 @@ export async function addArchiveFile(
     }
     return fileId;
   });
-  return { id, bookings: bookings.length, warnings };
+  return { id, year, bookings: bookings.length, warnings };
 }
 
 /**
@@ -185,10 +197,16 @@ export async function loadArchiveFile(id: string) {
   return { ...row, bytes: await loadFile(row.sha256) };
 }
 
-const matchedSql = sql<boolean>`(${datevVoucherFound("datev_bookings.voucher_field1")} or ${datevGuidFound("datev_bookings.document_link")})`;
-const internalIdSql = datevInternalId("datev_bookings.voucher_field1");
+/** Felder einer Buchung des DATEV-Stapels, wie sie Abgleich und Liste prüfen */
+const datevFields = {
+  number: "datev_bookings.voucher_field1",
+  link: "datev_bookings.document_link",
+  file: "datev_bookings.file_id",
+  date: "datev_bookings.date",
+  contra: "datev_bookings.contra_account",
+};
 
-export async function listDatevBookings(filter: { year: number; search: string; unmatched: boolean; page: number }) {
+export async function listDatevBookings(filter: { year: number; search: string; unmatched: boolean; page: number; aufladung?: boolean }) {
   const conditions: SQL[] = [gte(schema.datevBookings.date, `${filter.year}-01-01`), lte(schema.datevBookings.date, `${filter.year}-12-31`)];
   if (filter.search.trim()) {
     const term = `%${filter.search.trim()}%`;
@@ -203,8 +221,16 @@ export async function listDatevBookings(filter: { year: number; search: string; 
   }
   // Dieselbe Ausnahme wie im Abgleich (reconciliation): Privat, Geldtransit, Vortrag und Accountable-Erlöse brauchen keinen Beleg
   const { kontenrahmen } = await loadCompany();
-  const withoutReceiptSql = datevWithoutReceipt(kontenrahmen, "datev_bookings.contra_account", "datev_bookings.file_id");
-  if (filter.unmatched) conditions.push(sql`not ${matchedSql} and not ${internalIdSql} and not ${withoutReceiptSql}`);
+  const openSql = datevOpenBooking(datevFields, kontenrahmen);
+  // Belegfeld ohne Nummer: Solche Zeilen sind kein offener Punkt und zählen wie ein leeres Feld unter „ohne Belegnummer“ (#1355)
+  const withoutNumberSql = datevFieldWithoutNumber(datevFields, kontenrahmen);
+  // Eine Aufladung ohne Bezug ist weder ein offener Punkt noch erledigt, sondern eine eigene Gruppe (#1356). Das Merkmal
+  // gilt nur bei leerem Belegfeld 1: Steht dort eine Belegnummer, ist die Zeile offen wie jede andere, bis ein Beleg sie
+  // trägt, und keine Aufladung ohne Bezug (#1369).
+  // Die Klammern sind nötig: Ohne sie bindet ein `not` davor nur an den ersten Teil und die Zeile fiele aus beiden Filtern.
+  const aufladungSql = sql<boolean>`(${datevAufladung("datev_bookings.text")} and btrim(datev_bookings.voucher_field1) = '')`;
+  if (filter.aufladung) conditions.push(aufladungSql);
+  if (filter.unmatched) conditions.push(openSql, sql`not ${withoutNumberSql}`, sql`not ${aufladungSql}`);
   const where = and(...conditions);
   const pageSize = 100;
   const [rows, [total]] = await Promise.all([
@@ -220,8 +246,11 @@ export async function listDatevBookings(filter: { year: number; search: string; 
         buKey: schema.datevBookings.buKey,
         voucherField1: schema.datevBookings.voucherField1,
         text: schema.datevBookings.text,
-        // Eine interne Kennung ist nichts, wozu ein Beleg fehlt
-        matched: sql<boolean>`${matchedSql} or ${internalIdSql} or ${withoutReceiptSql}`,
+        // Eine interne Kennung ist nichts, wozu ein Beleg fehlt; ein Belegfeld ohne Nummer ebenso wenig.
+        // Eine Aufladung ohne Bezug ist weder gefunden noch ein offener Punkt, sondern ihre eigene Gruppe (#1356)
+        matched: sql<boolean>`not ${openSql} and not ${aufladungSql}`,
+        /** Aufladung eines Guthabens ohne Bezug auf die spätere Rechnung (#1356) */
+        aufladung: aufladungSql,
         filename: schema.archiveFiles.filename,
       })
       .from(schema.datevBookings)
@@ -263,16 +292,17 @@ function periodBounds(year: number, month?: number) {
 }
 
 /** DATEV-Buchungen eines Jahres oder Monats, auf Wunsch nur die eines Kontos (als Konto oder Gegenkonto) */
-export async function datevBookingsForPeriod(filter: { year: number; month?: number; account: string; unmatched: boolean; limit: number }) {
+export async function datevBookingsForPeriod(filter: { year: number; month?: number; account: string; unmatched: boolean; limit: number; offset?: number }) {
   const { from, to } = periodBounds(filter.year, filter.month);
   const conditions: SQL[] = [gte(schema.datevBookings.date, from), lte(schema.datevBookings.date, to)];
   const account = filter.account.trim();
   if (account) conditions.push(or(eq(schema.datevBookings.account, account), eq(schema.datevBookings.contraAccount, account))!);
   // Dieselbe Ausnahme wie im Abgleich (reconciliation) und in listDatevBookings
   const { kontenrahmen } = await loadCompany();
-  const withoutReceiptSql = datevWithoutReceipt(kontenrahmen, "datev_bookings.contra_account", "datev_bookings.file_id");
-  if (filter.unmatched)
-    conditions.push(sql`${schema.datevBookings.voucherField1} <> '' and not ${matchedSql} and not ${internalIdSql} and not ${withoutReceiptSql}`);
+  const openSql = datevOpenBooking(datevFields, kontenrahmen);
+  // Belegfeld ohne Nummer: zählt wie ein leeres Feld unter „ohne Belegnummer“, damit MCP dieselbe Einordnung nennt (#1355)
+  const withoutNumberSql = datevFieldWithoutNumber(datevFields, kontenrahmen);
+  if (filter.unmatched) conditions.push(sql`${schema.datevBookings.voucherField1} <> ''`, openSql, sql`not ${withoutNumberSql}`);
   const where = and(...conditions);
   const [rows, [total]] = await Promise.all([
     db
@@ -285,13 +315,16 @@ export async function datevBookingsForPeriod(filter: { year: number; month?: num
         buKey: schema.datevBookings.buKey,
         voucherField1: schema.datevBookings.voucherField1,
         text: schema.datevBookings.text,
-        matched: sql<boolean>`${matchedSql} or ${withoutReceiptSql}`,
-        internalId: internalIdSql,
+        matched: sql<boolean>`not ${openSql}`,
+        internalId: sql<boolean>`${datevInternalId("datev_bookings.voucher_field1")}`,
+        withoutNumber: sql<boolean>`${withoutNumberSql}`,
       })
       .from(schema.datevBookings)
       .where(where)
-      .orderBy(asc(schema.datevBookings.date), asc(schema.datevBookings.row))
-      .limit(filter.limit),
+      // Die Zeile ist nur je Stapel eindeutig; beim Blättern braucht auch der Gleichstand eine feste Reihenfolge
+      .orderBy(asc(schema.datevBookings.date), asc(schema.datevBookings.row), asc(schema.datevBookings.fileId))
+      .limit(filter.limit)
+      .offset(filter.offset ?? 0),
     db.select({ n: count() }).from(schema.datevBookings).where(where),
   ]);
   return { total: total?.n ?? 0, rows };

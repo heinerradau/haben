@@ -1,0 +1,103 @@
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { z } from "zod/mini";
+import { offenerEntwurf } from "../lib/suchziel.ts";
+import { Field } from "./Field.tsx";
+
+/**
+ * Filter über einer Liste (DESIGN.md › Filter über Listen): eine Zeile mit Suchfeld, Chips für Zustände, weiteren
+ * Filtern und rechts dem Zähler. `role="search"` macht sie zum Orientierungspunkt; der Zähler ist eine Statusmeldung,
+ * damit ein Screenreader nach dem Tippen hört, wie viele Einträge noch passen.
+ */
+export function FilterLeiste({ label, zaehler, children }: { label: string; zaehler: string; children: ReactNode }) {
+  return (
+    <div className="filter-leiste" role="search" aria-label={label}>
+      {children}
+      <p className="filter-zaehler" role="status">
+        {zaehler}
+      </p>
+    </div>
+  );
+}
+
+/** Das Suchfeld vorn in der Leiste; der Feldname bleibt für Screenreader, zu sehen ist „Suchen: …“ als Platzhalter */
+export function FilterSuche({
+  label,
+  placeholder,
+  value,
+  onChange,
+  maxLength,
+}: {
+  label: string;
+  placeholder: string;
+  value: string;
+  onChange: (wert: string) => void;
+  maxLength?: number;
+}) {
+  return (
+    <Field label={label} hideLabel className="filter-suche">
+      {(control) => (
+        <input {...control} type="search" value={value} maxLength={maxLength} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />
+      )}
+    </Field>
+  );
+}
+
+/**
+ * Text eines Filters in der Adresse (`suche`, `konto`): Der Router liest `?konto=1200` als Zahl, wenn jemand die
+ * Adresse von Hand schreibt oder ein Link sie so baut; sie gilt dann als Text, statt die Seite scheitern zu lassen.
+ */
+export const textInAdresse = (pruefung: z.ZodMiniString<string>) => z.pipe(z.pipe(z.union([z.string(), z.number()]), z.transform(String)), pruefung);
+
+/** „9 Buchungen“, gefiltert „3 von 9 Buchungen“; nach „von“ der Dativ, wo er anders lautet („3 von 9 Belegen“) */
+export function zaehlerText(gezeigt: number, gesamt: number, [einzahl, mehrzahl, mehrzahlDativ = mehrzahl]: readonly [string, string, string?]): string {
+  const zahl = (n: number) => n.toLocaleString("de-DE");
+  if (gezeigt === gesamt) return `${zahl(gesamt)} ${gesamt === 1 ? einzahl : mehrzahl}`;
+  return `${zahl(gezeigt)} von ${zahl(gesamt)} ${gesamt === 1 ? einzahl : mehrzahlDativ}`;
+}
+
+/**
+ * Satz unter einer Liste, die der Server begrenzt (Belege, Bank): „Angezeigt sind die ersten 500 von 1.234 Umsätzen.“;
+ * ohne bekannte Zahl der Treffer nur die Grenze
+ */
+export function grenzeText(gezeigt: number, treffer: number | null, [, mehrzahl, mehrzahlDativ = mehrzahl]: readonly [string, string, string?]): string {
+  const anzahl = treffer === null ? `${gezeigt} ${mehrzahl}` : `${gezeigt} von ${treffer.toLocaleString("de-DE")} ${mehrzahlDativ}`;
+  return `Angezeigt sind die ersten ${anzahl}. Suche und Filter finden auch die übrigen.`;
+}
+
+/**
+ * Getippter Text, nachdem sich die Adresse geändert hat: Kam der neue Stand vom Feld selbst (`geschrieben`), bleibt
+ * weiter Getipptes stehen; kam er von außen (Zurück, „Filter zurücksetzen“), gilt die Adresse, auch wenn das Feld
+ * gerade noch auf die Pause wartet.
+ */
+export function entwurfNachAdresse(entwurf: string | null, adresse: string, geschrieben: string | null): string | null {
+  return adresse === geschrieben ? offenerEntwurf(entwurf, adresse) : null;
+}
+
+/**
+ * Text eines Filterfelds in der Adresse: Das Feld zeigt das Getippte sofort, die Adresse bekommt es nach einer kurzen
+ * Pause (`schreibe`, mit `replace`, damit nicht jeder Buchstabe ein Schritt zurück ist). Ändert sich die Adresse von
+ * außen, folgt das Feld ihr.
+ */
+export function useTextInAdresse(adresse: string | undefined, schreibe: (wert: string | undefined) => void): [string, (wert: string) => void] {
+  const [entwurf, setEntwurf] = useState<string | null>(null);
+  const schreibeRef = useRef(schreibe);
+  schreibeRef.current = schreibe;
+  const geschrieben = useRef<string | null>(null);
+  const stand = adresse ?? "";
+  const vorher = useRef(stand);
+  useEffect(() => {
+    if (stand === vorher.current) return;
+    vorher.current = stand;
+    setEntwurf((alt) => entwurfNachAdresse(alt, stand, geschrieben.current));
+  }, [stand]);
+  useEffect(() => {
+    const offen = offenerEntwurf(entwurf, stand);
+    if (offen === null) return setEntwurf(null);
+    const timer = setTimeout(() => {
+      geschrieben.current = offen;
+      schreibeRef.current(offen || undefined);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [entwurf, stand]);
+  return [entwurf ?? stand, setEntwurf];
+}

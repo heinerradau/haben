@@ -15,12 +15,15 @@ export interface OutgoingMail {
   /** eine oder mehrere Adressen, durch Komma getrennt */
   to: string;
   bcc?: string;
-  /** Antwortadresse; heute setzt kein Aufrufer sie */
+  /** Antwortadresse (Reply-To) aus den Einstellungen; fehlt sie, gehen Antworten an `from` (RFC 5322, 3.6.2) */
   replyTo?: string;
   subject: string;
   text: string;
   html: string;
   attachments?: { filename: string; content: Buffer | string; contentType: string }[];
+  /** Nur SMTP mit Ablage (#2326): die fertige Nachricht, die nodemailer unverändert schickt, und ihr Umschlag */
+  raw?: Buffer;
+  envelope?: { from: string; to: string[] };
 }
 
 export interface MailTransport {

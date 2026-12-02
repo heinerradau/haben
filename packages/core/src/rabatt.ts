@@ -1,7 +1,8 @@
 import { z } from "zod/mini";
-import type { InvoiceTotals, PriceMode } from "./invoice.ts";
+import { inBasisPoints, inCents } from "./einheit-schema.ts";
+import type { InvoiceTotals, Millis, PriceMode } from "./invoice.ts";
 import { formatEuro, parseEuro, roundHalfAwayFromZero, taxIncluded, type BasisPoints, type Cents } from "./money.ts";
-import { formatPercent } from "./skonto.ts";
+import { formatPercent, parsePercent } from "./skonto.ts";
 
 /*
  * Rabatte auf Rechnung, Angebot und Auftragsbestätigung, nach dem Vorbild von Lexware Office („Rabatte in
@@ -17,9 +18,12 @@ import { formatPercent } from "./skonto.ts";
 /** Rabatt in Prozent (Basispunkte, 1000 = 10 %) oder als fester Betrag in Cent */
 export type Discount = { kind: "prozent"; value: BasisPoints } | { kind: "betrag"; value: Cents };
 
+/** Höchster Rabatt als Betrag, positiv wie negativ (Storno) */
+export const DISCOUNT_AMOUNT_MAX: Cents = 100_000_000_00;
+
 export const discountSchema = z.union([
-  z.object({ kind: z.literal("prozent"), value: z.int().check(z.minimum(1), z.maximum(10_000)) }),
-  z.object({ kind: z.literal("betrag"), value: z.int().check(z.minimum(-100_000_000_00), z.maximum(100_000_000_00)) }),
+  z.object({ kind: z.literal("prozent"), value: inBasisPoints(z.int().check(z.minimum(1), z.maximum(10_000))) }),
+  z.object({ kind: z.literal("betrag"), value: inCents(z.int().check(z.minimum(-DISCOUNT_AMOUNT_MAX), z.maximum(DISCOUNT_AMOUNT_MAX))) }),
 ]);
 
 /**
@@ -30,7 +34,7 @@ export function parseDiscount(input: string): Discount | null | "ungültig" {
   const text = input.trim();
   if (text === "") return null;
   if (text.includes("%")) {
-    const value = parseEuro(text.replace(/%/g, "").trim());
+    const value = parsePercent(text);
     return value === null || value <= 0 || value > 10_000 ? "ungültig" : { kind: "prozent", value };
   }
   const value = parseEuro(text);
@@ -49,14 +53,14 @@ export function discountInput(discount: Discount | null | undefined): string {
 }
 
 /** Aus den Spalten discount_percent und discount_amount; höchstens eine ist gesetzt (Check in der Datenbank) */
-export function discountFromColumns(percent: number | null, amount: number | null): Discount | null {
+export function discountFromColumns(percent: BasisPoints | null, amount: Cents | null): Discount | null {
   if (percent !== null) return { kind: "prozent", value: percent };
   if (amount !== null) return { kind: "betrag", value: amount };
   return null;
 }
 
 /** Für die Spalten discount_percent und discount_amount */
-export function discountColumns(discount: Discount | null | undefined): { discountPercent: number | null; discountAmount: number | null } {
+export function discountColumns(discount: Discount | null | undefined): { discountPercent: BasisPoints | null; discountAmount: Cents | null } {
   return {
     discountPercent: discount?.kind === "prozent" ? discount.value : null,
     discountAmount: discount?.kind === "betrag" ? discount.value : null,
@@ -93,7 +97,7 @@ export function lineDiscountAmount(amount: Cents, discount: Discount | null | un
 }
 
 export interface DiscountableLine {
-  quantity: number;
+  quantity: Millis;
   unitPrice: Cents;
   discount?: Discount | null | undefined;
 }

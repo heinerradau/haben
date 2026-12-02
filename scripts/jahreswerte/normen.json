@@ -13,7 +13,7 @@
       "norm": "§ 14 UStG",
       "url": "https://www.gesetze-im-internet.de/ustg_1980/__14.html",
       "zweck": "Pflichtangaben und Form der Rechnung, E-Rechnung",
-      "stellen": ["packages/einvoice/src/pdf.ts", "packages/einvoice/src/types.ts", "apps/web/src/server/modules/stammdaten/company.ts"],
+      "stellen": ["packages/dokumente/src/pdf.ts", "packages/dokumente/src/types.ts", "apps/web/src/server/modules/stammdaten/company.ts"],
       "sha256": "e8f798659bfc446b367b20f7a82ebe66a1a6974e6252872811bd3855e50ab8d2"
     },
     {
@@ -21,7 +21,12 @@
       "norm": "§ 17 UStG",
       "url": "https://www.gesetze-im-internet.de/ustg_1980/__17.html",
       "zweck": "Berichtigung der Steuer bei Entgeltminderung (Skonto, Forderungsausfall)",
-      "stellen": ["packages/core/src/posting.ts", "apps/web/src/server/modules/umsatzsteuer/vat-figures.ts", "apps/web/src/server/modules/bank/bank.ts"],
+      "stellen": [
+        "packages/core/src/posting.ts",
+        "apps/web/src/server/modules/umsatzsteuer/vat-figures.ts",
+        "apps/web/src/server/modules/umsatzsteuer/umsatz-quellen-rechnungen.ts",
+        "apps/web/src/server/modules/bank/write-offs.ts"
+      ],
       "sha256": "909c2348bab83751ea288d52b0ed56e25a9dd618fe7ca1a84c9808cab053cdbb"
     },
     {
@@ -45,7 +50,7 @@
       "norm": "§ 19 UStG",
       "url": "https://www.gesetze-im-internet.de/ustg_1980/__19.html",
       "zweck": "Kleinunternehmerregelung: Grenzen, Rechnungshinweis, keine Umsatzsteuer",
-      "stellen": ["packages/core/src/treatment.ts", "packages/core/src/posting.ts", "packages/einvoice/src/i18n.ts"],
+      "stellen": ["packages/core/src/treatment.ts", "packages/core/src/posting.ts", "packages/dokumente/src/i18n.ts"],
       "sha256": "9b5383ccfbbb5f1eccc4a6f4483a01bb6690643db2b0adc6f05138adc0d9da0d"
     },
     {
@@ -85,7 +90,7 @@
       "norm": "§ 6 EStG",
       "url": "https://www.gesetze-im-internet.de/estg/__6.html",
       "zweck": "Geringwertige Wirtschaftsgüter (Abs. 2) und Sammelposten (Abs. 2a): Grenzen und Behandlung",
-      "stellen": ["packages/core/src/afa.ts", "packages/elster/src/erklaerung.ts"],
+      "stellen": ["packages/core/src/afa.ts", "packages/elster/src/aveuer.ts"],
       "sha256": "0f2f775eed620acbeb76eb555aa7d1d983d04c848a19a382f546b3cf312c07a9"
     },
     {
@@ -135,10 +140,34 @@
       "zweck": "Anmeldung der Kapitalertragsteuer und Steuerbescheinigung bei Ausschüttungen",
       "stellen": [
         "packages/core/src/steuerbescheinigung.ts",
-        "packages/einvoice/src/steuerbescheinigung.ts",
+        "packages/dokumente/src/steuerbescheinigung.ts",
         "apps/web/src/server/modules/ausschuettung/index.ts"
       ],
       "sha256": "558fd8774dea1d95eb170620e5e60cc3806f5d385ee73e9d93b823eac3fa1d7a"
+    },
+    {
+      "id": "gewstg-8",
+      "norm": "§ 8 GewStG",
+      "url": "https://www.gesetze-im-internet.de/gewstg/__8.html",
+      "zweck": "Hinzurechnung nach § 8 Nr. 1 (Anteile je Gruppe, Freibetrag 200.000 €, halbe Hinzurechnung für Elektrofahrzeuge und Fahrräder): Gewerbesteuer einer GmbH oder UG und Gewerbesteuererklärung",
+      "stellen": ["packages/core/src/koerperschaft.ts", "packages/elster/src/gewst.ts", "docs/gmbh-abschluss.md"],
+      "sha256": "66ca8150ad9bcf47b3a4909dd1a8bf62867935f9f8571e0a4982e33ddc86d36d"
+    },
+    {
+      "id": "gewstg-16",
+      "norm": "§ 16 GewStG",
+      "url": "https://www.gesetze-im-internet.de/gewstg/__16.html",
+      "zweck": "Mindesthebesatz der Gewerbesteuer (200 % bis 2026, 280 % ab 2027): Prüfung und Vorschlag des Hebesatzes einer GmbH oder UG",
+      "stellen": ["packages/core/src/koerperschaft.ts", "apps/web/src/server/modules/koerperschaft/koerperschaft.ts", "docs/gmbh-abschluss.md"],
+      "sha256": "0417e1743f74ad9942502cf736959ee5fd56c037931c6fbfca31b5f6b49e52f9"
+    },
+    {
+      "id": "gewstg-36",
+      "norm": "§ 36 GewStG",
+      "url": "https://www.gesetze-im-internet.de/gewstg/__36.html",
+      "zweck": "Zeitliche Anwendung, darunter die halbe Hinzurechnung für Elektrofahrzeuge und Fahrräder letztmals für 2030 (Abs. 4) und der Mindesthebesatz ab 2027 (Abs. 5b)",
+      "stellen": ["packages/core/src/koerperschaft.ts", "docs/gmbh-abschluss.md"],
+      "sha256": "38499b26399d567a30b339a8fad2242dae9cfa4681008d0e6aabc9af39bc756d"
     },
     {
       "id": "ao-146a",
@@ -161,7 +190,7 @@
       "norm": "§ 264 HGB",
       "url": "https://www.gesetze-im-internet.de/hgb/__264.html",
       "zweck": "Pflicht zum Jahresabschluss der Kapitalgesellschaft, Erleichterungen für Kleinstkapitalgesellschaften",
-      "stellen": ["packages/core/src/hinterlegung.ts", "packages/einvoice/src/hinterlegung.ts"],
+      "stellen": ["packages/core/src/hinterlegung.ts", "packages/dokumente/src/hinterlegung.ts"],
       "sha256": "5610fd2bb1e78ed5ea187c613ab46bbd7ebba8e4f5ee834a5bf555070d94c5f1"
     },
     {
@@ -225,7 +254,7 @@
       "norm": "§ 326 HGB",
       "url": "https://www.gesetze-im-internet.de/hgb/__326.html",
       "zweck": "Erleichterungen bei der Offenlegung, Hinterlegung der Kleinstkapitalgesellschaft",
-      "stellen": ["packages/core/src/hinterlegung.ts", "packages/einvoice/src/hinterlegung.ts"],
+      "stellen": ["packages/core/src/hinterlegung.ts", "packages/dokumente/src/hinterlegung.ts"],
       "sha256": "5a2c60fdad72932e933f1ae4180332a35d852c430817238d362788bd804fe785"
     },
     {
@@ -241,7 +270,7 @@
       "norm": "§ 35a GmbHG",
       "url": "https://www.gesetze-im-internet.de/gmbhg/__35a.html",
       "zweck": "Pflichtangaben auf Geschäftsbriefen und Rechnungen der GmbH",
-      "stellen": ["packages/core/src/geschaeftsbrief.ts", "packages/einvoice/src/pdf.ts"],
+      "stellen": ["packages/core/src/geschaeftsbrief.ts", "packages/dokumente/src/pdf.ts"],
       "sha256": "44fe38be937ec0ea4cc797a66d9ad09e16a5124428fdb9f864d98c61e1097547"
     },
     {

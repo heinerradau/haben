@@ -1,15 +1,26 @@
-import { assetAccount, documentPosting, documentSplitPosting, type ExpenseCategory, type Kontenrahmen, type PostingLine, type Rechtsform } from "@haben/core";
+import {
+  assetAccount,
+  documentPosting,
+  documentSplitPosting,
+  type ExpenseCategory,
+  type Kontenrahmen,
+  type PostingLine,
+  type Rechtsform,
+  buchungstagBeleg,
+  steuerWartetAufAusfuehrung,
+} from "@haben/core";
 import type { schema } from "../../db/index.ts";
-import { splitLines, type DocumentSplit } from "./splits.ts";
+import { belegKategorie, einzigePosition, privatteil, type Belegposition } from "./positionen.ts";
+import { splitLines } from "./splits.ts";
 
 /*
- * Buchungszeilen eines Belegs: beim Buchen und, für Belege aus der Zeit vor dem Stichjahr, beim Storno (Gegenbuchung im
- * heutigen Format, docs/adr/journal-als-quelle.md). Die Beträge kommen je Satz vom Beleg, nicht nachgerechnet: die Steuer
+ * Buchungszeilen eines Belegs: beim Buchen und beim Storno (Gegenbuchung im heutigen Format, wenn es auf jedem Konto
+ * dasselbe ergibt, docs/adr/journal-als-quelle.md). Die Beträge kommen je Satz vom Beleg, nicht nachgerechnet: die Steuer
  * steht auf der Rechnung.
  */
 
 type Document = typeof schema.documents.$inferSelect;
-type Amount = { taxRate: number; net: number; tax: number };
+type Amount = { taxRate: number; net: number; tax: number; vorsteuerAnteil?: number | null };
 
 /** Bei § 13b zahlst du nur netto; die Steuer geht ans Finanzamt, nicht an den Lieferanten */
 export function totalsOf(amounts: Amount[], reverseCharge: string | null = null) {
@@ -21,43 +32,101 @@ export function totalsOf(amounts: Amount[], reverseCharge: string | null = null)
 export function belegSummen(doc: Pick<Document, "reverseCharge">, amounts: Amount[]) {
   return {
     ...totalsOf(amounts, doc.reverseCharge),
-    taxes: [...amounts].sort((a, b) => b.taxRate - a.taxRate).map((a) => ({ rate: a.taxRate, base: a.net, tax: a.tax })),
+    taxes: [...amounts].sort((a, b) => b.taxRate - a.taxRate).map((a) => ({ rate: a.taxRate, base: a.net, tax: a.tax, vorsteuerAnteil: a.vorsteuerAnteil })),
   };
 }
 
-/** Die Zeilen der Belegbuchung; `vorsteuerAbzug` wie am Beleg festgehalten (Kleinunternehmer ziehen keine Vorsteuer ab) */
+/**
+ * Wunschtag der Buchung: der Tag, an dem die Steuer entsteht (buchungstagBeleg: § 13b nach der Leistung, #2137, Erwerb
+ * mit der Rechnung, spätestens im Monat nach der Lieferung, #2139). Bar oder privat bezahlt bucht der Aufrufer die
+ * Zahlung dann getrennt zum Belegdatum (belegzahlung.ts, #2147), damit Kassenbuch und EÜR (Abfluss, § 11 Abs. 2 EStG)
+ * beim Tag der Zahlung bleiben. Eine Gutschrift berichtigt im Zeitraum der Änderung (§ 17 Abs. 1 UStG), also beim
+ * Belegdatum. Lässt sich am Wunschtag nicht buchen (datumGesperrt), nimmt der Aufrufer das Belegdatum.
+ */
+export function belegBuchungstag(doc: Document): string {
+  const belegdatum = doc.documentDate!;
+  if (doc.gross < 0) return belegdatum;
+  return buchungstagBeleg({
+    belegdatum,
+    leistungVon: doc.serviceFrom,
+    leistungBis: doc.serviceTo,
+    reverseCharge: doc.reverseCharge,
+    teilleistungen13b: doc.teilleistungen13b,
+  });
+}
+
+/**
+ * Die Leistung ist beim Buchen noch nicht ausgeführt (#693): Die Vorsteuer kommt auf das Zwischenkonto und wird im Monat
+ * der Ausführung frei, bei Zahlung vorher mit der Zahlung (umsatzsteuer/vorsteuer-freigabe.ts). Bei § 13b Abs. 1 mit
+ * Leistung nach dem Belegmonat wartet ebenso die selbst geschuldete Steuer (#2181), mit Teilleistungen je Monat unabhängig
+ * vom Belegdatum (#2182). Nur über die Bank: bar und privat ist
+ * der Beleg mit der Buchung bezahlt, also vorher gezahlt, da gäbe es kein Ereignis, das sie nachzieht. Welche Belege
+ * überhaupt warten, sagt steuerWartetAufAusfuehrung.
+ */
+export function leistungNochNichtAusgefuehrt(doc: Document, positionen: readonly Belegposition[]): boolean {
+  return (
+    doc.payment === "bank" &&
+    steuerWartetAufAusfuehrung({
+      belegdatum: doc.documentDate,
+      leistungVon: doc.serviceFrom,
+      leistungBis: doc.serviceTo,
+      reverseCharge: doc.reverseCharge,
+      category: belegKategorie(positionen),
+      gross: doc.gross,
+      erstattetBezahltes: doc.erstattetBezahltes,
+      teilleistungen13b: doc.teilleistungen13b,
+    }) !== null
+  );
+}
+
+/**
+ * Die Zeilen der Belegbuchung aus den Positionen (#1975); `vorsteuerAbzug` wie am Beleg festgehalten (Kleinunternehmer
+ * ziehen keine Vorsteuer ab). Eine betriebliche Kontierung neben Entnahmen bucht wie ein Beleg mit einer Kategorie
+ * (documentPosting), auch für Anlagen, Einfuhrumsatzsteuer und Erwerb; mehrere wie eine Aufteilung (documentSplitPosting).
+ */
 export function belegZeilen(
   doc: Document,
   amounts: Amount[],
-  splits: DocumentSplit[],
+  positionen: readonly Belegposition[],
   books: { kontenrahmen: Kontenrahmen; rechtsform: Rechtsform },
-  vorsteuerAbzug: boolean,
+  vorsteuerAbzug: boolean | number,
+  /** Eigene Sachkonten (#270): ID → Nummer; eine Position mit eigenem Konto bucht dort statt auf das Konto der Kategorie */
+  eigene: ReadonlyMap<string, string> = new Map(),
 ): PostingLine[] {
   const totals = belegSummen(doc, amounts);
+  const eine = einzigePosition(positionen);
+  const spaeter = leistungNochNichtAusgefuehrt(doc, positionen);
+  if (!eine) {
+    return documentSplitPosting(
+      totals,
+      splitLines(positionen, eigene),
+      books.kontenrahmen,
+      books.rechtsform,
+      doc.payment,
+      vorsteuerAbzug,
+      // ig_erwerb lehnt splitBookingIssues mit Aufteilung ab; § 13b (#508) bucht je Zeile mit RC13bEU bzw. RC13bDrittland
+      doc.reverseCharge === "eu" || doc.reverseCharge === "drittland" ? doc.reverseCharge : null,
+      // Gutschrift, die bereits Bezahltes erstattet: Vorsteuerminderung erst mit dem Ausgleich (#786)
+      doc.erstattetBezahltes,
+      // Leistung beim Buchen noch nicht ausgeführt: Vorsteuer, bei § 13b auch die Steuer, auf die Parkkonten bis zur
+      // Freigabe oder Zahlung (#693, #2181)
+      spaeter,
+    );
+  }
   // Anlage: auf das Anlagekonto statt in den Aufwand; ohne Vorsteuerabzug gehört die Steuer zu den Anschaffungskosten
-  const asset = doc.category === "anlage" ? doc.asset : null;
-  const assetAccountNo = asset ? assetAccount(asset.kind, asset.method, books.kontenrahmen) : undefined;
-  // Aufgeteilt (#271): eine Buchung mit einer Aufwandszeile je Kategorie; sonst über die Kategorie des Belegs
-  return splits.length > 0
-    ? documentSplitPosting(
-        totals,
-        splitLines(splits),
-        books.kontenrahmen,
-        books.rechtsform,
-        doc.payment,
-        vorsteuerAbzug,
-        // ig_erwerb lehnt splitBookingIssues mit Aufteilung ab; § 13b (#508) bucht je Zeile mit RC13bEU bzw. RC13bDrittland
-        doc.reverseCharge === "eu" || doc.reverseCharge === "drittland" ? doc.reverseCharge : null,
-      )
-    : documentPosting(
-        totals,
-        doc.category as ExpenseCategory,
-        books.kontenrahmen,
-        books.rechtsform,
-        doc.payment,
-        vorsteuerAbzug,
-        assetAccountNo,
-        doc.privateShare,
-        doc.reverseCharge,
-      );
+  const asset = eine.category === "anlage" ? doc.asset : null;
+  const eigenesKonto = eine.ownAccountId ? eigene.get(eine.ownAccountId) : undefined;
+  return documentPosting(
+    totals,
+    eine.category as ExpenseCategory,
+    books.kontenrahmen,
+    books.rechtsform,
+    doc.payment,
+    vorsteuerAbzug,
+    asset ? assetAccount(asset.kind, asset.method, books.kontenrahmen) : eigenesKonto,
+    privatteil(doc, positionen),
+    doc.reverseCharge,
+    doc.erstattetBezahltes,
+    spaeter,
+  );
 }

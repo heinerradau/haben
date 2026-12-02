@@ -3,6 +3,7 @@ import { Link, createFileRoute, notFound, useNavigate, useRouter } from "@tansta
 import { useServerFn } from "@tanstack/react-start";
 import { useId, useState, type FormEvent } from "react";
 import { ElsterSubmit } from "../../../components/ElsterSubmit.tsx";
+import { EricHinweis } from "../../../components/EricHinweis.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { NoticeBanner } from "../../../components/NoticeBanner.tsx";
 import { ELSTER_KIND_LABEL, elsterNotice, type ElsterKind } from "../../../lib/elster.ts";
@@ -10,6 +11,8 @@ import { formatDate, formatLongDate } from "../../../lib/format.ts";
 import { useAction } from "../../../lib/use-action.ts";
 import { getLstb, stornoLstbFn, submitLstbFn, vermerkeLstbFn } from "../../../server/functions/lstb.ts";
 import { Field } from "../../../components/Field.tsx";
+import { JahrAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { jahrSchritt, naheJahre } from "../../../lib/jahre.ts";
 
 /*
  * Personal › Lohnsteuerbescheinigung (§ 41b EStG): je Mitarbeiter und Jahr die Werte aus den festgeschriebenen
@@ -47,8 +50,8 @@ const zahl = (tausendstel: number) => (tausendstel / 1000).toLocaleString("de-DE
 function LstbPage() {
   const data = Route.useLoaderData();
   const navigate = useNavigate();
-  const dieses = Number(data.heute.slice(0, 4));
-  const jahre = [...new Set([data.year, dieses, dieses - 1])].sort((a, b) => b - a);
+  const zurueck = jahrSchritt(data.year, -1);
+  const vor = jahrSchritt(data.year, 1);
   return (
     <>
       <div className="page-head">
@@ -56,19 +59,23 @@ function LstbPage() {
           <div className="eyebrow">Personal › Lohnsteuerbescheinigung</div>
           <h1>Lohnsteuerbescheinigungen {data.year}</h1>
         </div>
-        <Field label="Jahr">
-          {(control) => (
-            <select {...control} value={data.year} onChange={(e) => navigate({ to: "/lohn/bescheinigung/$jahr", params: { jahr: e.target.value } })}>
-              {jahre.map((j) => (
-                <option key={j} value={j}>
-                  {j}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+        <div className="actions">
+          <Zeitraumwahl
+            label="Jahr wählen"
+            fokus="lstb-jahr"
+            zurueck={zurueck ? { label: zurueck.label, link: { to: "/lohn/bescheinigung/$jahr", params: { jahr: String(zurueck.jahr) } } } : null}
+            vor={vor ? { label: vor.label, link: { to: "/lohn/bescheinigung/$jahr", params: { jahr: String(vor.jahr) } } } : null}
+          >
+            <JahrAuswahl
+              jahr={data.year}
+              jahre={naheJahre(data.year, Number(data.heute.slice(0, 4)))}
+              onWahl={(jahr) => void navigate({ to: "/lohn/bescheinigung/$jahr", params: { jahr: String(jahr) } })}
+            />
+          </Zeitraumwahl>
+        </div>
       </div>
       <div className="stack" style={{ gap: 24 }}>
+        {data.mode === "simuliert" && !data.ohneSchnittstelle && <EricHinweis />}
         <p className="muted small" style={{ margin: 0, maxWidth: 760 }}>
           Nach dem Abschluss des Lohnkontos, am Jahresende oder mit dem Austritt, übermittelt der Arbeitgeber je Arbeitnehmer die elektronische
           Lohnsteuerbescheinigung, für {data.year} bis zum {formatLongDate(data.frist)} (§ 41b EStG, § 93c AO), und gibt ihm einen Ausdruck. Haben nimmt die
@@ -87,7 +94,10 @@ function LstbPage() {
           <div className="banner banner-danger" role="note">
             <Icon name="alert" />
             <span>
-              Firmendaten: {data.firmenfehler.join(", ")}. <Link to="/einstellungen">In den Einstellungen ergänzen</Link>
+              Firmendaten: {data.firmenfehler.join(", ")}.{" "}
+              <Link to="/einstellungen" search={{ bereich: "firma" }}>
+                In den Einstellungen ergänzen
+              </Link>
             </span>
           </div>
         )}

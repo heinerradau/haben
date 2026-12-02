@@ -5,6 +5,7 @@
  * Öffentliche Schnittstelle des Moduls: Andere Module, Server Functions und Routen importieren nur von hier
  * (Modulgrenzen, scripts/modulgrenzen/regel.ts).
  */
+export { searchPostfachDocuments, type PostfachDocumentHit } from "./search.ts";
 export {
   activateBerechtigung,
   berechtigungEhegatte,
@@ -26,6 +27,7 @@ export {
 export {
   fristenToIcs,
   listFristen,
+  ueberfaelligeFristen,
   type Frist,
 } from "./fristen.ts";
 export {
@@ -48,4 +50,6 @@ export {
   postfachDocumentFile,
   runDuePostfachFetch,
 } from "./postfach.ts";
+export { erledigtStand, erledigtVermerken, type ErledigtArt, type ErledigtStand } from "./postfach-erledigt.ts";
 export { fetchVastBelege, lastVastRequest, listVastBelege, vastBelegXml } from "./vast.ts";
+export { runDueFristenMails } from "./fristen-mail.ts";

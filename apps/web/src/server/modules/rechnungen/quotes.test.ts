@@ -1,10 +1,11 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
   let quotes: typeof import("./quotes.ts");
-  let invoices: typeof import("./invoices.ts");
+  let invoices: typeof import("./index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let sql: postgres.Sql;
   const actor = "test-user";
@@ -45,7 +46,7 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
       quoteId: invoice.quoteId,
       lines: lines.map((l) => ({ description: l.description, quantity: l.quantity, unit: l.unit as "Psch.", unitPrice: net, taxRate: l.taxRate as 1900 })),
     });
-    return finalize ? invoices.finalizeInvoice(actor, invoice.id) : (await invoices.getInvoice(invoice.id))!.invoice;
+    return finalize ? invoices.finalizeInvoice(actor, invoice.id, kleinunternehmerStand) : (await invoices.getInvoice(invoice.id))!.invoice;
   };
 
   /** Rechnung wie aus dem Editor: Rechnungsart und Angebot gewählt */
@@ -64,7 +65,7 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
   beforeAll(async () => {
     sql = await setupTestDb();
     quotes = await import("./quotes.ts");
-    invoices = await import("./invoices.ts");
+    invoices = await import("./index.ts");
     contacts = await import("../stammdaten/contacts.ts");
   }, 30_000);
 
@@ -128,6 +129,23 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     expect(quotes.quoteStatus((await quotes.getQuote(quote.id))!.quote, "2026-11-01")).toBe("abgelaufen");
   });
 
+  it.each([
+    ["2026-12-10", "2026-12-20"],
+    ["2026-09-01", null],
+  ])("Schlussrechnung übernimmt geplante Angebotsdaten %s bis %s nicht als tatsächliche Schlussleistung (#622)", async (serviceFrom, serviceTo) => {
+    await sql`update company set versteuerung = 'soll', telefon = '0941 1'`;
+    const quote = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft({ serviceFrom, serviceTo }))).id);
+    await abschlag(quote.id, 95_000, "2026-10-05");
+    const final = await quotes.quoteToInvoice(actor, quote.id, "2026-11-10", "schluss");
+    expect(final).toMatchObject({ serviceFrom: "2026-11-10", serviceTo: null });
+    expect(await invoices.finalizeIssues(final.id)).toEqual([]);
+    await invoices.finalizeInvoice(actor, final.id, kleinunternehmerStand);
+    const { computeVatFigures } = await import("../umsatzsteuer/index.ts");
+    expect(await computeVatFigures({ year: 2026, month: 9 })).toMatchObject({ kz81: 0, tax81: 0 });
+    expect(await computeVatFigures({ year: 2026, month: 10 })).toMatchObject({ kz81: 0, tax81: 0 });
+    expect(await computeVatFigures({ year: 2026, month: 11 })).toMatchObject({ kz81: 380_000, tax81: 72_200 });
+  });
+
   it("macht aus dem Angebot einen Rechnungsentwurf, einmal", async () => {
     const quote = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft({ lines: [line(9500), line(2000, 700, 3000)] }))).id);
     const invoice = await quotes.quoteToInvoice(actor, quote.id, "2026-10-20");
@@ -146,6 +164,8 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     const detail = (await quotes.getQuote(quote.id))!;
     expect(detail.quote).toMatchObject({ decision: "angenommen", invoiceId: invoice.id });
     expect(quotes.quoteStatus(detail.quote, "2026-12-01")).toBe("abgerechnet");
+    // Solange die Rechnung Entwurf ist, nennt die Liste noch keine Nummer
+    expect((await quotes.listQuotes("2026-12-01")).find((q) => q.id === quote.id)).toMatchObject({ listStatus: "abgerechnet", invoiceNumber: null });
     await expect(quotes.quoteToInvoice(actor, quote.id, "2026-10-20")).rejects.toThrow(/bereits eine Rechnung/);
     await expect(quotes.setQuoteDecision(actor, quote.id, null)).rejects.toThrow(/bereits eine Rechnung/);
 
@@ -154,6 +174,11 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBeNull();
     const again = await quotes.quoteToInvoice(actor, quote.id, "2026-10-21");
     expect(again.issueDate).toBe("2026-10-21");
+
+    // Festgeschrieben hat die Rechnung eine Nummer; XRechnung verlangt dafür eine Telefonnummer des Verkäufers
+    await sql`update company set telefon = '+49 941 123456'`;
+    const final = await invoices.finalizeInvoice(actor, again.id, kleinunternehmerStand);
+    expect((await quotes.listQuotes("2026-12-01")).find((q) => q.id === quote.id)?.invoiceNumber).toBe(final.number);
   });
 
   it("Abschläge mit Bezug zum Angebot; die Schlussrechnung zieht nur die Abschläge dieses Angebots ab", async () => {
@@ -231,7 +256,7 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     // wie /rechnungen/neu?schluss=<Abschlag> bzw. im Editor: Rechnungsart Schlussrechnung, Angebot gewählt
     const schluss = await invoices.createDraft(actor, editorInvoice({ variant: "schluss", quoteId: quote.id, deducts: [first.id] }));
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBe(schluss.id);
-    await invoices.finalizeInvoice(actor, schluss.id);
+    await invoices.finalizeInvoice(actor, schluss.id, kleinunternehmerStand);
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBe(schluss.id);
 
     for (const variant of [null, "abschlag", "schluss"] as const) {
@@ -265,7 +290,7 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
 
     await invoices.updateDraft(actor, created.id, editorInvoice({ variant: "abschlag", quoteId: quote.id, lines: [line(114_000)] }));
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBeNull();
-    await invoices.finalizeInvoice(actor, created.id);
+    await invoices.finalizeInvoice(actor, created.id, kleinunternehmerStand);
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBeNull();
     // Die Schlussrechnung bleibt möglich
     const schluss = await quotes.quoteToInvoice(actor, quote.id, "2026-12-01", "schluss");
@@ -285,16 +310,16 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     await abschlag(quote.id, 114_000, "2026-10-05");
     const pending = await abschlag(quote.id, 152_000, "2026-11-05", false);
     const schluss = await quotes.quoteToInvoice(actor, quote.id, "2026-12-01", "schluss");
-    const late = await invoices.finalizeInvoice(actor, pending.id);
+    const late = await invoices.finalizeInvoice(actor, pending.id, kleinunternehmerStand);
     expect(await invoices.finalizeIssues(schluss.id)).toContain(`Abschlagsrechnung ${late.number} zum Angebot ist noch nicht abgezogen`);
-    await expect(invoices.finalizeInvoice(actor, schluss.id)).rejects.toThrow(/noch nicht abgezogen/);
+    await expect(invoices.finalizeInvoice(actor, schluss.id, kleinunternehmerStand)).rejects.toThrow(/noch nicht abgezogen/);
 
     // Mit beiden Abzügen: Summe der Rechnungen gleich dem Angebot
     const { lines } = (await invoices.getInvoice(schluss.id))!;
     const deducts = [...new Set([...lines.flatMap((l) => (l.deductionOf ? [l.deductionOf] : [])), late.id])];
     await invoices.updateDraft(actor, schluss.id, { ...editorInvoice({ variant: "schluss", quoteId: quote.id, deducts }), format: "xrechnung-cii" });
     expect(await invoices.finalizeIssues(schluss.id)).toEqual([]);
-    await invoices.finalizeInvoice(actor, schluss.id);
+    await invoices.finalizeInvoice(actor, schluss.id, kleinunternehmerStand);
     const billed = (await quotes.getQuote(quote.id))!.billing.filter((b) => b.status === "final").reduce((s, b) => s + b.gross, 0);
     expect(billed).toBe(quote.gross);
   });
@@ -329,7 +354,10 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
       const quote = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft())).id);
       const a = await invoices.createDraft(actor, editorInvoice({ quoteId: quote.id }));
       const b = await invoices.createDraft(actor, editorInvoice({ quoteId: quote.id }));
-      const results = await Promise.allSettled([invoices.finalizeInvoice(actor, a.id), invoices.finalizeInvoice(actor, b.id)]);
+      const results = await Promise.allSettled([
+        invoices.finalizeInvoice(actor, a.id, kleinunternehmerStand),
+        invoices.finalizeInvoice(actor, b.id, kleinunternehmerStand),
+      ]);
       expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
       expect(String((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason)).toMatch(/schon mit Rechnung/);
       expect(await sql`select id from invoices where quote_id = ${quote.id} and status = 'final'`).toHaveLength(1);
@@ -341,7 +369,10 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
       const pending = await abschlag(quote.id, 152_000, "2026-11-05", false);
       const schluss = await quotes.quoteToInvoice(actor, quote.id, "2026-12-01", "schluss");
       expect((await invoices.getInvoice(schluss.id))!.lines.some((l) => l.deductionOf === first.id)).toBe(true);
-      const results = await Promise.allSettled([invoices.finalizeInvoice(actor, pending.id), invoices.finalizeInvoice(actor, schluss.id)]);
+      const results = await Promise.allSettled([
+        invoices.finalizeInvoice(actor, pending.id, kleinunternehmerStand),
+        invoices.finalizeInvoice(actor, schluss.id, kleinunternehmerStand),
+      ]);
       expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
       const billed = (await quotes.getQuote(quote.id))!.billing.filter((b) => b.status === "final").reduce((sum, b) => sum + b.gross, 0);
       expect(billed).toBeLessThanOrEqual(quote.gross);
@@ -351,7 +382,7 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
   it("ältere Rechnung nur über quotes.invoice_id: nach ihrem Storno ist das Angebot wieder offen", async () => {
     await sql`update company set telefon = '+49 941 123456'`;
     const quote = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft())).id);
-    const legacy = await invoices.finalizeInvoice(actor, (await quotes.quoteToInvoice(actor, quote.id, "2026-10-05")).id);
+    const legacy = await invoices.finalizeInvoice(actor, (await quotes.quoteToInvoice(actor, quote.id, "2026-10-05")).id, kleinunternehmerStand);
     // Bestand vor dem Bezug simulieren: festgeschriebene Rechnung ohne quote_id, nur über quotes.invoice_id verknüpft
     await sql`alter table invoices disable trigger user`;
     await sql`update invoices set quote_id = null where id = ${legacy.id}`;
@@ -364,8 +395,38 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
 
     await invoices.cancelInvoice(actor, legacy.id, "2026-10-06");
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBeNull();
-    const replacement = await invoices.finalizeInvoice(actor, (await invoices.createDraft(actor, editorInvoice({ quoteId: quote.id }))).id);
+    const replacement = await invoices.finalizeInvoice(
+      actor,
+      (await invoices.createDraft(actor, editorInvoice({ quoteId: quote.id }))).id,
+      kleinunternehmerStand,
+    );
     expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBe(replacement.id);
+  });
+
+  it("ein Ersatz behält dasselbe Angebot auch beim Speichern ohne Angebotsfeld", async () => {
+    await sql`update company set telefon = '+49 941 123456'`;
+    const quote = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft())).id);
+    const other = await quotes.finalizeQuote(actor, (await quotes.createQuoteDraft(actor, draft())).id);
+    const originalDraft = await quotes.quoteToInvoice(actor, quote.id, "2026-11-30");
+    const original = await invoices.finalizeInvoice(actor, originalDraft.id, kleinunternehmerStand);
+    await invoices.cancelInvoice(actor, original.id, "2026-12-10");
+    expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBeNull();
+
+    const input = editorInvoice({
+      replacesInvoiceId: original.id,
+      issueDate: "2026-12-15",
+      serviceFrom: original.serviceFrom,
+      serviceTo: original.serviceTo,
+    });
+    await expect(invoices.createDraft(actor, { ...input, quoteId: other.id })).rejects.toThrow(/dasselbe Angebot/);
+    const replacement = await invoices.createDraft(actor, input);
+    expect(replacement.quoteId).toBe(quote.id);
+    await expect(invoices.updateDraft(actor, replacement.id, { ...input, quoteId: other.id })).rejects.toThrow(/dasselbe Angebot/);
+    await expect(invoices.updateDraft(actor, replacement.id, input)).resolves.toMatchObject({ quoteId: quote.id });
+
+    await invoices.finalizeInvoice(actor, replacement.id, kleinunternehmerStand);
+    expect((await quotes.getQuote(quote.id))!.quote.invoiceId).toBe(replacement.id);
+    expect((await quotes.getQuote(other.id))!.quote.invoiceId).toBeNull();
   });
 
   it("Text zur Position: gespeichert, gesperrt und an Rechnung, Schlussrechnung und Kopie weitergegeben", async () => {
@@ -395,5 +456,36 @@ describe.skipIf(!testDatabaseUrl)("Angebote (Postgres)", () => {
     const copy = await quotes.copyQuote(actor, quote.id, "2026-12-01");
     expect(copy).toMatchObject({ status: "draft", issueDate: "2026-12-01", validUntil: "2026-12-31", net: quote.net, serviceFrom: null });
     expect((await quotes.listQuotes("2026-12-01")).map((q) => q.listStatus)).toEqual(["entwurf", "abgelaufen"]);
+  });
+
+  it("kopiert auch einen Entwurf, etwa eine Vorlage, mit Wahlpositionen, Rabatt und Zahlungsplan; die Vorlage bleibt (#1881)", async () => {
+    const vorlage = await quotes.createQuoteDraft(
+      actor,
+      draft({
+        intro: "Wartungspaket",
+        lines: [line(9500, 1900, 40_000), { ...line(8500, 1900, 40_000), kind: "alternative" as const }, { ...line(5000, 700), kind: "optional" as const }],
+        discount: { kind: "prozent", value: 500 },
+        paymentPlan: [
+          { label: "Anzahlung", share: { kind: "prozent", value: 3000 }, due: "Auftragserteilung" },
+          { label: "Rest", share: { kind: "rest" }, due: "Abnahme" },
+        ],
+      }) as never,
+    );
+    const copy = await quotes.copyQuote(actor, vorlage.id, "2026-12-01");
+    expect(copy).toMatchObject({
+      status: "draft",
+      issueDate: "2026-12-01",
+      validUntil: "2026-12-31",
+      intro: "Wartungspaket",
+      net: vorlage.net,
+      discountPercent: 500,
+      paymentPlan: vorlage.paymentPlan,
+    });
+    expect((await quotes.getQuote(copy.id))!.lines.map((l) => [l.kind, l.unitPrice, l.quantity])).toEqual([
+      [null, 9500, 40_000],
+      ["alternative", 8500, 40_000],
+      ["optional", 5000, 1000],
+    ]);
+    expect((await quotes.getQuote(vorlage.id))!.quote).toMatchObject({ status: "draft", issueDate: "2026-10-01", intro: "Wartungspaket" });
   });
 });

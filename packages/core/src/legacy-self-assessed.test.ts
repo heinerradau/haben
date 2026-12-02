@@ -83,9 +83,9 @@ describe("legacyVatByMonth mit selbst geschuldeter Steuer", () => {
 
   it.each(["ist", "soll"] as const)("%s: nach Belegdatum, auch wenn erst später bezahlt; Vorsteuer Kz 66 ohne § 13b", (versteuerung) => {
     const months = legacyVatByMonth(vouchers, versteuerung);
-    expect(months.map((m) => [m.month, m.kz66, m.kz46, m.kz47, m.kz84, m.kz85, m.kz67, m.kz89, m.tax89, m.kz61])).toEqual([
-      ["2026-07", 190, 13100, 2489, 0, 0, 2489, 13530, 2571, 2571],
-      ["2026-08", 0, 0, 0, 1725, 328, 328, 0, 0, 0],
+    expect(months.map((m) => [m.month, m.kz66, m.kz46, m.kz47, m.kz84, m.kz85, m.kz67, m.kz89, m.kz61])).toEqual([
+      ["2026-07", 190, 13100, 2489, 0, 0, 2489, 13530, 2571],
+      ["2026-08", 0, 0, 0, 1725, 328, 328, 0, 0],
     ]);
   });
 

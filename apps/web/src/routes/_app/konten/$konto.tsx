@@ -3,45 +3,63 @@ import { Link, createFileRoute, notFound, useNavigate } from "@tanstack/react-ro
 import { Fragment } from "react";
 import { z } from "zod/mini";
 import { BalanceChart } from "../../../components/BalanceChart.tsx";
-import { JOURNAL_SOURCE, SaldoBetrag, ZEITRAEUME, lastDayBefore, shortDate } from "../../../components/Ledger.tsx";
+import { JOURNAL_SOURCE, SaldoBetrag, VorgangLink, ZEITRAEUME, lastDayBefore, shortDate, vorgangZurHerkunft } from "../../../components/Ledger.tsx";
 import { formatDate } from "../../../lib/format.ts";
+import { useZielzeile, zielzeile } from "../../../lib/use-zielzeile.ts";
 import { getKontenblatt } from "../../../server/functions/ledger.ts";
 import styles from "../../../styles/auswertungen.css?url";
-import { Field } from "../../../components/Field.tsx";
+import { JahrAuswahl, ZeitraumAuswahl, Zeitraumwahl } from "../../../components/Zeitraumwahl.tsx";
+import { artZuCode, codeZuArt, naheJahre, zeitraumSchritt } from "../../../lib/jahre.ts";
 
+const datum = z.string().check(z.regex(/^\d{4}-\d{2}-\d{2}$/));
+
+/*
+ * Zeitraum wie in der Saldenliste (jahr, q1–q4, m1–m12) oder von–bis innerhalb eines Jahres, etwa aus der BWA (#1380); den
+ * Rest prüft die Server-Funktion.
+ */
 export const Route = createFileRoute("/_app/konten/$konto")({
   validateSearch: z.object({
     jahr: z.optional(z.int()),
     zeitraum: z.optional(z.string().check(z.regex(/^(jahr|q[1-4]|m([1-9]|1[0-2]))$/))),
+    von: z.optional(datum),
+    bis: z.optional(datum),
   }),
   loaderDeps: ({ search }) => search,
   loader: ({ params, deps }) => {
     if (!/^\d{4,8}$/.test(params.konto)) throw notFound();
-    return getKontenblatt({ data: { account: params.konto, year: deps.jahr ?? currentYear(), period: deps.zeitraum ?? "jahr" } });
+    const vonBis = deps.von && deps.bis ? { von: deps.von, bis: deps.bis } : undefined;
+    return getKontenblatt({
+      data: { account: params.konto, year: vonBis ? Number(vonBis.von.slice(0, 4)) : (deps.jahr ?? currentYear()), period: deps.zeitraum ?? "jahr", vonBis },
+    });
   },
   head: ({ params }) => ({ meta: [{ title: `Konto ${params.konto} · Haben` }], links: [{ rel: "stylesheet", href: styles }] }),
   component: KontenblattPage,
 });
 
-function SourceLink({ type, id, reversal }: { type: string; id: string; reversal: boolean }) {
+function SourceLink({
+  type,
+  id,
+  reversal,
+  invoiceId,
+  documentId,
+  transactionId,
+  rolle,
+}: {
+  type: string;
+  id: string;
+  reversal: boolean;
+  invoiceId: string | null;
+  documentId: string | null;
+  transactionId: string | null;
+  rolle: string;
+}) {
   const label = reversal ? "Gegenbuchung" : (JOURNAL_SOURCE[type as keyof typeof JOURNAL_SOURCE] ?? type);
-  if (type === "invoice")
+  const vorgang = vorgangZurHerkunft({ sourceType: type, sourceId: id, invoiceId, documentId, transactionId });
+  if (vorgang)
     return (
-      <Link to="/rechnungen/$id" params={{ id }}>
+      <VorgangLink vorgang={vorgang} rolle={rolle}>
         {label}
-      </Link>
-    );
-  if (type === "document")
-    return (
-      <Link to="/belege/$id" params={{ id }}>
-        {label}
-      </Link>
-    );
-  if (type === "asset")
-    return (
-      <Link to="/anlagen/$id" params={{ id }}>
-        {label}
-      </Link>
+      </VorgangLink>
     );
   if (type === "allocation") return <Link to="/bank">{label}</Link>;
   if (type === "pauschale") return <Link to="/pauschalen">{label}</Link>;
@@ -50,17 +68,62 @@ function SourceLink({ type, id, reversal }: { type: string; id: string; reversal
   return <>{label}</>;
 }
 
+/**
+ * Zeitraum und Jahr im Seitenkopf wie in der Saldenliste; die Pfeile blättern um den gewählten Zeitraum. Ein freier
+ * Zeitraum aus der BWA (von–bis) steht als eigene Option da, ohne Pfeile und Jahr; wer einen anderen wählt, verlässt ihn
+ */
+function ZeitraumImKopf({ konto, jahr, zeitraum, vonBis }: { konto: string; jahr: number; zeitraum: string; vonBis: { von: string; bis: string } | null }) {
+  const navigate = useNavigate();
+  const jetzt = { jahr, code: artZuCode(zeitraum) };
+  const zurueck = vonBis ? null : zeitraumSchritt(jetzt, -1);
+  const vor = vonBis ? null : zeitraumSchritt(jetzt, 1);
+  const ziel = (z: { jahr: number; code: number }) => ({ jahr: z.jahr, zeitraum: codeZuArt(z.code) });
+  const optionen = ZEITRAEUME.map(([value, label]) => ({ value, label }));
+  if (vonBis) optionen.push({ value: "frei", label: `${formatDate(vonBis.von)}–${formatDate(vonBis.bis)}` });
+  return (
+    <Zeitraumwahl
+      label="Zeitraum wählen"
+      zurueck={zurueck ? { label: zurueck.label, link: { to: "/konten/$konto", params: { konto }, search: ziel(zurueck.ziel) } } : null}
+      vor={vor ? { label: vor.label, link: { to: "/konten/$konto", params: { konto }, search: ziel(vor.ziel) } } : null}
+    >
+      <ZeitraumAuswahl
+        label="Zeitraum"
+        wert={zeitraum}
+        optionen={optionen}
+        onWahl={(z) => void navigate({ to: "/konten/$konto", params: { konto }, search: { jahr, zeitraum: z } })}
+      />
+      <JahrAuswahl
+        jahr={jahr}
+        jahre={naheJahre(jahr)}
+        disabled={vonBis !== null}
+        onWahl={(j) => void navigate({ to: "/konten/$konto", params: { konto }, search: { jahr: j, zeitraum } })}
+      />
+    </Zeitraumwahl>
+  );
+}
+
 function KontenblattPage() {
+  const rolle = Route.useRouteContext().user.role;
   const data = Route.useLoaderData();
   const { konto } = Route.useParams();
   const deps = Route.useSearch();
-  const navigate = useNavigate();
   const year = Number(data.from.slice(0, 4));
-  const zeitraum = deps.zeitraum ?? "jahr";
+  const vonBis = deps.von && deps.bis ? { von: deps.von, bis: deps.bis } : null;
+  const zeitraum = vonBis ? "frei" : (deps.zeitraum ?? "jahr");
+  // Links auf andere Konten zeigen denselben Zeitraum
+  const suche = vonBis ? { jahr: year, ...vonBis } : { jahr: year, zeitraum };
   const kr: Kontenrahmen = data.kontenrahmen ?? "SKR03";
   // Ertragskonten aus Sicht des Kontos positiv zeigen, wie in der Saldenliste
   const sign = kontoart(kr, konto, data.saldo) === "ertrag" ? -1 : 1;
-  const multiMonth = !zeitraum.startsWith("m");
+  const multiMonth = vonBis ? vonBis.von.slice(0, 7) !== vonBis.bis.slice(0, 7) : !zeitraum.startsWith("m");
+  const ziel = useZielzeile();
+  // Anker nur an der ersten Zeile einer Buchung, falls sie das Konto mehrmals bebucht
+  const verankert = new Set<string>();
+  const anker = (entryId: string) => {
+    if (verankert.has(entryId)) return undefined;
+    verankert.add(entryId);
+    return `buchung-${entryId}`;
+  };
 
   // Zeilen nach Monat gruppieren, mit Zwischensumme je Monat
   const months = new Map<string, typeof data.zeilen>();
@@ -71,7 +134,7 @@ function KontenblattPage() {
       <div className="page-head">
         <div>
           <div className="eyebrow">
-            <Link to="/konten" search={{ jahr: year, zeitraum }}>
+            <Link to="/konten" search={{ jahr: year, zeitraum: deps.zeitraum ?? "jahr" }}>
               Konten {year}
             </Link>{" "}
             · Kontenblatt
@@ -80,23 +143,12 @@ function KontenblattPage() {
             <span className="mono">{konto}</span> {data.name}
           </h1>
         </div>
-        <div className="actions" style={{ alignItems: "end" }}>
-          <Field label="Zeitraum">
-            {(control) => (
-              <select
-                {...control}
-                value={zeitraum}
-                onChange={(e) => navigate({ to: "/konten/$konto", params: { konto }, search: { jahr: year, zeitraum: e.target.value } })}
-              >
-                {ZEITRAEUME.map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            )}
-          </Field>
-          <a className="btn" href={`/api/konten/${year}?zeitraum=${zeitraum}&konto=${konto}`}>
+        <div className="actions">
+          <ZeitraumImKopf konto={konto} jahr={year} zeitraum={zeitraum} vonBis={vonBis} />
+          <a
+            className="btn"
+            href={vonBis ? `/api/konten/${year}?von=${vonBis.von}&bis=${vonBis.bis}&konto=${konto}` : `/api/konten/${year}?zeitraum=${zeitraum}&konto=${konto}`}
+          >
             CSV
           </a>
         </div>
@@ -114,9 +166,9 @@ function KontenblattPage() {
           <div className="kpi-label">Bewegungen im Zeitraum</div>
           <dl className="facts" style={{ gap: "2px 12px", fontSize: 16 }}>
             <dt>Soll</dt>
-            <dd className="mono">{formatEuro(data.soll)}</dd>
+            <dd className="amount">{formatEuro(data.soll)}</dd>
             <dt>Haben</dt>
-            <dd className="mono">{formatEuro(data.haben)}</dd>
+            <dd className="amount">{formatEuro(data.haben)}</dd>
           </dl>
           <div className="small muted">{data.zeilen.length} Buchungen</div>
         </div>
@@ -171,34 +223,45 @@ function KontenblattPage() {
             </tr>
             {[...months.entries()].map(([month, rows]) => (
               <Fragment key={month}>
-                {rows.map((z, i) => (
-                  <tr key={`${z.entryId}-${i}`}>
-                    <td data-label="Datum">{shortDate(z.date)}</td>
-                    <td data-label="Text">{z.description}</td>
-                    <td className="mono small" data-label="Gegenkonto">
-                      {z.gegenkonten.map((g, j) => (
-                        <span key={g}>
-                          {j > 0 && ", "}
-                          <Link to="/konten/$konto" params={{ konto: g }} search={{ jahr: year, zeitraum }}>
-                            {g}
-                          </Link>
-                        </span>
-                      ))}
-                    </td>
-                    <td className="small" data-label="Herkunft">
-                      <SourceLink type={z.sourceType} id={z.sourceId} reversal={z.reversal} />
-                    </td>
-                    <td className="num" data-label="Soll">
-                      {z.soll ? formatEuro(z.soll) : ""}
-                    </td>
-                    <td className="num" data-label="Haben">
-                      {z.haben ? formatEuro(z.haben) : ""}
-                    </td>
-                    <td className="num" data-label="Saldo">
-                      <SaldoBetrag kontenrahmen={kr} account={konto} saldo={z.saldo} />
-                    </td>
-                  </tr>
-                ))}
+                {rows.map((z, i) => {
+                  const id = anker(z.entryId);
+                  return (
+                    <tr key={`${z.entryId}-${i}`} {...zielzeile(id, ziel)}>
+                      <td data-label="Datum">{shortDate(z.date)}</td>
+                      <td data-label="Text">{z.description}</td>
+                      <td className="mono small" data-label="Gegenkonto">
+                        {z.gegenkonten.map((g, j) => (
+                          <span key={g}>
+                            {j > 0 && ", "}
+                            <Link to="/konten/$konto" params={{ konto: g }} search={suche}>
+                              {g}
+                            </Link>
+                          </span>
+                        ))}
+                      </td>
+                      <td className="small" data-label="Herkunft">
+                        <SourceLink
+                          type={z.sourceType}
+                          id={z.sourceId}
+                          reversal={z.reversal}
+                          invoiceId={z.invoiceId}
+                          documentId={z.documentId}
+                          transactionId={z.transactionId}
+                          rolle={rolle}
+                        />
+                      </td>
+                      <td className="num" data-label="Soll">
+                        {z.soll ? formatEuro(z.soll) : ""}
+                      </td>
+                      <td className="num" data-label="Haben">
+                        {z.haben ? formatEuro(z.haben) : ""}
+                      </td>
+                      <td className="num" data-label="Saldo">
+                        <SaldoBetrag kontenrahmen={kr} account={konto} saldo={z.saldo} />
+                      </td>
+                    </tr>
+                  );
+                })}
                 {multiMonth && (
                   <tr className="subtotal-row">
                     <th scope="row" colSpan={4}>

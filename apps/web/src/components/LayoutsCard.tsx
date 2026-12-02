@@ -1,11 +1,17 @@
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
-import { BUILTIN_LAYOUTS, LAYOUT_DOCUMENT_LABELS, LAYOUT_DOCUMENT_TYPES, type LayoutDocumentType, type LayoutRef, type LetterheadDesign } from "@haben/core";
+import type { LetterheadDesign } from "@haben/core";
 import { formatDate } from "../lib/format.ts";
 import { useAction } from "../lib/use-action.ts";
-import { assignLayoutFn, reloadLayoutPackages, removeLayout, renameLayoutFn, replaceLayout, uploadLayout } from "../server/functions/layouts.ts";
+import { fehlendeSchriftenText } from "../lib/schriften-meldungen.ts";
+import { EigeneSchriften, type FontRow } from "./EigeneSchriften.tsx";
+import { EingebauteLayouts } from "./EingebauteLayouts.tsx";
+import { LayoutOptionsSections } from "./LayoutOptionFields.tsx";
+import { LayoutZuordnung } from "./LayoutZuordnung.tsx";
+import { reloadLayoutPackages, removeLayout, renameLayoutFn, replaceLayout, uploadLayout } from "../server/functions/layouts.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { useSubmitCheck } from "../lib/use-submit-check.ts";
 import { Field } from "./Field.tsx";
 import { FilePicker } from "./FilePicker.tsx";
 import { NoticeBanner } from "./NoticeBanner.tsx";
@@ -45,95 +51,32 @@ function PackageDialog({ packages, onConfirm, onClose }: { packages: string[] | 
 }
 
 const ART_LABEL = { beleg: "Belege", mahnung: "Mahnungen" } as const;
-const artFor = (type: LayoutDocumentType) => (type === "mahnung" ? "mahnung" : "beleg");
-const refValue = (ref: LayoutRef) => `${ref.kind}:${ref.id}`;
 const DOWNLOAD = "/api/belegvorlagen";
 export const LAYOUTS_DOCS = "https://haben.app/belegvorlagen.html";
+
+/** Meldung nach dem Prüfen; fehlt eine Schrift, ist sie ein Hinweis statt eines Erfolgs (#1376) */
+const saveNotice = (text: string, missingFonts: string[]) => {
+  const fehlt = fehlendeSchriftenText(missingFonts);
+  return fehlt ? { tone: "info" as const, text: `${text} ${fehlt}` } : { tone: "ok" as const, text };
+};
 
 /** Datei als Text lesen; Typst-Vorlagen sind UTF-8 */
 const readText = (file: File) => file.text();
 
 /** Welches Layout welche Belegart bekommt, die eigenen Layouts und was man zum Schreiben eines Layouts braucht */
-export function LayoutsCard({ design, layouts }: { design: LetterheadDesign; layouts: LayoutRow[] }) {
-  const router = useRouter();
-  const assign = useServerFn(assignLayoutFn);
-  const { busy, notice, run } = useAction();
-
-  const onAssign = (type: LayoutDocumentType, value: string) =>
-    run(async () => {
-      const [kind, id] = value.split(":") as [LayoutRef["kind"], string];
-      await assign({ data: { type, ref: { kind, id } } });
-      await router.invalidate();
-    }, "Gespeichert. Gilt für alles, was ab jetzt erzeugt wird.");
-
+export function LayoutsCard({ design, layouts, fonts }: { design: LetterheadDesign; layouts: LayoutRow[]; fonts: FontRow[] }) {
   return (
     <section className="card" aria-labelledby="layouts-heading">
       <h2 id="layouts-heading">Layouts</h2>
       <p className="small muted" style={{ margin: 0 }}>
-        Jede Belegart hat ihr eigenes Layout, eingebaut oder selbst geschrieben. Ein Wechsel gilt für alles, was ab jetzt erzeugt wird, auch für offene
-        Entwürfe; festgeschriebene Belege behalten ihr PDF.
+        Ein Layout gilt für alle Belegarten; einzelne können ein anderes bekommen, eingebaut oder selbst geschrieben. Ein Wechsel gilt für alles, was ab jetzt
+        erzeugt wird, auch für offene Entwürfe; festgeschriebene Belege behalten ihr PDF.
       </p>
-      <table className="layouts-table">
-        <thead>
-          <tr>
-            <th scope="col">Belegart</th>
-            <th scope="col">Layout</th>
-          </tr>
-        </thead>
-        <tbody>
-          {LAYOUT_DOCUMENT_TYPES.map((type) => (
-            <tr key={type}>
-              <td>{LAYOUT_DOCUMENT_LABELS[type]}</td>
-              <td>
-                <Field label={`Layout für ${LAYOUT_DOCUMENT_LABELS[type]}`} hideLabel>
-                  {(control) => (
-                    <select {...control} value={refValue(design.layouts[type])} disabled={busy} onChange={(event) => void onAssign(type, event.target.value)}>
-                      {BUILTIN_LAYOUTS.map((entry) => (
-                        <option key={entry.id} value={refValue(entry)}>
-                          {entry.name} (eingebaut)
-                        </option>
-                      ))}
-                      {layouts
-                        .filter((layout) => layout.art === artFor(type))
-                        .map((layout) => (
-                          <option key={layout.id} value={`eigen:${layout.id}`}>
-                            {layout.name}
-                          </option>
-                        ))}
-                    </select>
-                  )}
-                </Field>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <NoticeBanner notice={notice} />
-      <section aria-labelledby="eingebaute-layouts-heading">
-        <h3 id="eingebaute-layouts-heading">Eingebaute Layouts</h3>
-        <ul className="own-layouts">
-          {(["beleg", "mahnung"] as const).map((art) => (
-            <li key={art}>
-              <div className="own-layout-name">
-                <strong>{BUILTIN_LAYOUTS[0]!.name}</strong>
-                <span className="small muted">{ART_LABEL[art]} · als Grundlage für ein eigenes Layout</span>
-              </div>
-              <div className="actions">
-                <a
-                  className="btn btn-sm"
-                  href={`${DOWNLOAD}?datei=start&art=${art}`}
-                  download
-                  aria-label={`${BUILTIN_LAYOUTS[0]!.name} für ${ART_LABEL[art]} herunterladen`}
-                >
-                  Herunterladen
-                </a>
-              </div>
-            </li>
-          ))}
-        </ul>
-      </section>
+      <LayoutZuordnung design={design} layouts={layouts} />
+      <LayoutOptionsSections design={design} />
       <OwnLayouts layouts={layouts} />
       <LayoutUpload />
+      <EigeneSchriften fonts={fonts} />
       <section aria-labelledby="layout-hilfe-heading">
         <h3 id="layout-hilfe-heading">Eigenes Layout erstellen</h3>
         <p className="small muted" style={{ margin: "0 0 8px" }}>
@@ -141,6 +84,7 @@ export function LayoutsCard({ design, layouts }: { design: LetterheadDesign; lay
           Aussehen und lade das Ergebnis hier hoch. Haben prüft es mit Beispieldaten, bevor es gilt.
         </p>
         <div className="actions" style={{ flexWrap: "wrap" }}>
+          <EingebauteLayouts design={design} />
           <a className="btn btn-sm" href={LAYOUTS_DOCS} target="_blank" rel="noreferrer">
             Dokumentation
           </a>
@@ -169,19 +113,23 @@ function OwnLayouts({ layouts }: { layouts: LayoutRow[] }) {
   const replace = useServerFn(replaceLayout);
   const remove = useServerFn(removeLayout);
   const reload = useServerFn(reloadLayoutPackages);
-  const { busy, notice, run } = useAction();
+  const { busy, notice, setNotice, run } = useAction();
   const [deleting, setDeleting] = useState<LayoutRow | null>(null);
   const [approving, setApproving] = useState<{ id: string; name: string; source: string; packages: string[] } | null>(null);
 
-  const replaceWith = (layout: { id: string; name: string }, source: string, approve?: string[]) =>
-    run(async () => {
+  const replaceWith = async (layout: { id: string; name: string }, source: string, approve?: string[]) => {
+    let missing: string[] = [];
+    const ok = await run(async () => {
       const result = await replace({ data: { id: layout.id, source, ...(approve ? { approve } : {}) } });
       if ("needsApproval" in result) {
         setApproving({ ...layout, source, packages: result.needsApproval });
         throw new Error("Das Layout braucht Pakete. Bestätige sie, damit Haben es prüfen kann.");
       }
+      missing = result.missingFonts;
       await router.invalidate();
-    }, `„${layout.name}“ geprüft und ersetzt.`);
+    });
+    if (ok) setNotice(saveNotice(`„${layout.name}“ geprüft und ersetzt.`, missing));
+  };
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
 
   if (layouts.length === 0) return <p className="small muted">Noch keine eigenen Layouts.</p>;
@@ -305,33 +253,43 @@ function OwnLayouts({ layouts }: { layouts: LayoutRow[] }) {
 function LayoutUpload() {
   const router = useRouter();
   const upload = useServerFn(uploadLayout);
-  const { busy, notice, run } = useAction();
+  const { busy, notice, setNotice, run } = useAction();
   const [name, setName] = useState("");
   const [art, setArt] = useState<"beleg" | "mahnung">("beleg");
   const [file, setFile] = useState<File | null>(null);
   // Neuer key leert die Dateiauswahl samt Anzeige nach dem Speichern
   const [saved, setSaved] = useState(0);
   const [approving, setApproving] = useState<{ source: string; packages: string[] } | null>(null);
+  const { form, error, check } = useSubmitCheck({
+    name: name.trim() === "" ? "Trag einen Namen für das Layout ein." : null,
+    file: file ? null : "Wähle die Typst-Datei.",
+  });
 
-  const send = (source: string, approve?: string[]) =>
-    run(async () => {
+  const send = async (source: string, approve?: string[]) => {
+    let missing: string[] = [];
+    const ok = await run(async () => {
       const result = await upload({ data: { name, art, source, ...(approve ? { approve } : {}) } });
       if ("needsApproval" in result) {
         setApproving({ source, packages: result.needsApproval });
         throw new Error("Das Layout braucht Pakete. Bestätige sie, damit Haben es prüfen kann.");
       }
+      missing = result.missingFonts;
       setName("");
       setFile(null);
       setSaved((n) => n + 1);
       await router.invalidate();
-    }, "Geprüft und gespeichert. Ordne es oben einer Belegart zu, damit es gilt.");
+    });
+    if (ok) setNotice(saveNotice("Geprüft und gespeichert. Ordne es oben einer Belegart zu, damit es gilt.", missing));
+  };
 
   return (
     <form
+      ref={form}
       aria-labelledby="layout-upload-heading"
+      noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (file) void readText(file).then((source) => send(source));
+        if (check() && file) void readText(file).then((source) => send(source));
       }}
     >
       <h3 id="layout-upload-heading">Layout hochladen</h3>
@@ -342,7 +300,9 @@ function LayoutUpload() {
         </span>
       </div>
       <div className="form-grid">
-        <Field label="Name">{(control) => <input {...control} value={name} maxLength={60} required onChange={(event) => setName(event.target.value)} />}</Field>
+        <Field label="Name" error={error("name")}>
+          {(control) => <input {...control} value={name} maxLength={60} required onChange={(event) => setName(event.target.value)} />}
+        </Field>
         <Field label="Für">
           {(control) => (
             <select {...control} value={art} onChange={(event) => setArt(event.target.value as "beleg" | "mahnung")}>
@@ -351,14 +311,14 @@ function LayoutUpload() {
             </select>
           )}
         </Field>
-        <Field label="Typst-Datei" hint=".typ, bis 256 KB">
+        <Field label="Typst-Datei" hint=".typ, bis 256 KB" error={error("file")}>
           {(control) => (
             <FilePicker key={saved} {...control} accept=".typ,text/plain" required onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
           )}
         </Field>
       </div>
       <div className="actions">
-        <button type="submit" className="btn btn-primary" disabled={busy || !file || !name.trim()}>
+        <button type="submit" className="btn btn-primary" disabled={busy}>
           Prüfen und speichern
         </button>
       </div>

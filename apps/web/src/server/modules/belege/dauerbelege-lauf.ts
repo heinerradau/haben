@@ -4,26 +4,16 @@
  * sperren, Beleg anlegen, nächsten Termin weiterrücken. Je Vorlage und Periode entsteht höchstens ein Beleg (eindeutiger
  * Index documents_recurring_period), auch nach einem Neustart oder bei zwei gleichzeitigen Läufen.
  */
-import {
-  dauerbelegFaellig,
-  dauerbelegPeriode,
-  dauerbelegSummen,
-  documentOpen,
-  folgeTermin,
-  suggestMatches,
-  type MatchTransaction,
-  type OpenItem,
-  type RecurringInterval,
-  type Suggestion,
-} from "@haben/core";
-import { and, eq, isNotNull, lte } from "drizzle-orm";
+import { dauerbelegFaellig, dauerbelegPeriode, dauerbelegPositionen, dauerbelegSummen, documentOpen, folgeTermin } from "@haben/core";
+import { and, eq, lte } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
-import { INTERNAL_ERROR, userMessage } from "../../errors.ts";
+import { reportInternalError, userMessage } from "../../errors.ts";
 import { allocateIn } from "../bank/index.ts";
 import { DauerbelegError, type Dauerbeleg } from "./dauerbelege.ts";
 import { bookDocumentIn } from "./documents.ts";
+import { schreibePositionen } from "./positionen.ts";
 
 /** Wer die Belege eines Laufs im Audit-Log angelegt hat */
 export const DAUERBELEG_ACTOR = "system:dauerbelege";
@@ -36,11 +26,24 @@ export interface DauerbelegLauf {
 /** 2026-11-01 → 01.11.2026 */
 const deutsch = (iso: string) => `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}`;
 
+/** Datei der Vorlage; eine aktive Vorlage hat immer eine (Prüfung recurring_documents_active_file) */
+function contractOf(vorlage: Dauerbeleg) {
+  const { sha256, filename, mimeType, size } = vorlage;
+  if (!sha256 || !filename || !mimeType || size === null)
+    throw new DauerbelegError("Der Dauerbeleg hat keine Datei. Lade den Vertrag oder die Dauerrechnung hoch.");
+  return { sha256, filename, mimeType, size };
+}
+
 /** Notiz am Beleg: woher er stammt und welche Datei ihn belegt */
 function noteFor(vorlage: Dauerbeleg, termin: string): string {
+  const { filename, sha256 } = contractOf(vorlage);
   const lines = [
-    `Aus Dauerbeleg „${vorlage.name}“, Termin ${deutsch(termin)}. Beleg: ${vorlage.filename} (SHA-256 ${vorlage.sha256.slice(0, 12)}…).`,
-    vorlage.taxShown ? "" : "Das Dokument weist keine Umsatzsteuer aus; ohne Steuerausweis keine Vorsteuer.",
+    `Aus Dauerbeleg „${vorlage.name}“, Termin ${deutsch(termin)}. Beleg: ${filename} (SHA-256 ${sha256.slice(0, 12)}…).`,
+    vorlage.kleinbetrag
+      ? "Kleinbetragsrechnung (§ 33 UStDV): Der Vertrag nennt Endbetrag und Steuersatz, mit dem Zahlungsbeleg die Rechnung über diesen Termin; Vorsteuer aus der Aufteilung (§ 35 Abs. 1 UStDV)."
+      : vorlage.taxShown
+        ? ""
+        : "Das Dokument weist keine Umsatzsteuer aus; ohne Steuerausweis keine Vorsteuer.",
     vorlage.note,
   ];
   return lines.filter(Boolean).join("\n");
@@ -52,29 +55,37 @@ async function insertBeleg(tx: Tx, vorlage: Dauerbeleg, termin: string): Promise
   const [created] = await tx
     .insert(schema.documents)
     .values({
-      sha256: vorlage.sha256,
-      filename: vorlage.filename,
-      mimeType: vorlage.mimeType,
-      size: vorlage.size,
+      ...contractOf(vorlage),
       supplierName: vorlage.supplierName,
       supplierUstId: vorlage.supplierUstId,
       supplierContactId: vorlage.supplierContactId,
       invoiceNumber: vorlage.reference,
       documentDate: termin,
       dueDate: dauerbelegFaellig(termin, vorlage.dueDays),
-      category: vorlage.category,
       payment: vorlage.payment,
-      privateShare: vorlage.privateShare,
       note: noteFor(vorlage, termin),
       ...totals,
       recurringDocumentId: vorlage.id,
-      recurringPeriod: dauerbelegPeriode(termin),
+      recurringPeriod: dauerbelegPeriode(termin, vorlage.recurrence),
     })
     .onConflictDoNothing({ target: [schema.documents.recurringDocumentId, schema.documents.recurringPeriod] })
     .returning({ id: schema.documents.id });
   if (!created) return false;
   const rows = vorlage.amounts.filter((a) => a.net !== 0 || a.tax !== 0);
-  if (rows.length > 0) await tx.insert(schema.documentAmounts).values(rows.map((a) => ({ documentId: created.id, ...a })));
+  // `document_amounts` trägt die Summe je Satz (eindeutiger Index); die Positionen teilen sie auf (#1975)
+  const jeSatz = new Map<number, { taxRate: number; net: number; tax: number }>();
+  for (const a of rows) {
+    const seen = jeSatz.get(a.taxRate);
+    jeSatz.set(a.taxRate, seen ? { ...seen, net: seen.net + a.net, tax: seen.tax + a.tax } : { taxRate: a.taxRate, net: a.net, tax: a.tax });
+  }
+  if (jeSatz.size > 0) await tx.insert(schema.documentAmounts).values([...jeSatz.values()].map((a) => ({ documentId: created.id, ...a })));
+  // Die Vorlage trägt ihre Positionen selbst, auch den Privatanteil als Entnahme (#1975)
+  const positionen = dauerbelegPositionen(vorlage);
+  await schreibePositionen(
+    tx,
+    created.id,
+    positionen.map((p) => ({ ...p, ownAccountId: null, originalNet: null })),
+  );
   return true;
 }
 
@@ -92,7 +103,7 @@ async function runTermin(id: string, heute: string): Promise<{ created: boolean 
       return null;
     }
     const created = await insertBeleg(tx, vorlage, termin);
-    const nextDate = folgeTermin(termin, { intervalMonths: vorlage.intervalMonths as RecurringInterval, anchorDay: vorlage.anchorDay });
+    const nextDate = folgeTermin(termin, vorlage);
     const ended = vorlage.endDate !== null && nextDate > vorlage.endDate;
     await tx
       .update(schema.recurringDocuments)
@@ -104,8 +115,7 @@ async function runTermin(id: string, heute: string): Promise<{ created: boolean 
 
 function describe(error: unknown): string {
   const message = userMessage(error);
-  if (message === undefined) console.error("Dauerbeleg:", error);
-  return message ?? INTERNAL_ERROR;
+  return message ?? reportInternalError("Dauerbeleg", error);
 }
 
 /** Legt für alle fälligen Termine Belege an; verpasste Termine mit ihrem Datum */
@@ -134,44 +144,6 @@ export async function runDueDauerbelege(heute: string): Promise<DauerbelegLauf> 
   return result;
 }
 
-/** Ungebuchte Belege aus Dauerbelegen, die über das Geschäftskonto bezahlt werden: Kandidaten für den Bankabgleich */
-export async function pendingDauerbelegItems(): Promise<OpenItem[]> {
-  const rows = await db
-    .select({
-      id: schema.documents.id,
-      invoiceNumber: schema.documents.invoiceNumber,
-      documentDate: schema.documents.documentDate,
-      dueDate: schema.documents.dueDate,
-      gross: schema.documents.gross,
-      supplierName: schema.documents.supplierName,
-      contactIban: schema.contacts.iban,
-    })
-    .from(schema.documents)
-    .leftJoin(schema.contacts, eq(schema.contacts.id, schema.documents.supplierContactId))
-    .where(and(isNotNull(schema.documents.recurringDocumentId), eq(schema.documents.status, "neu"), eq(schema.documents.payment, "bank")));
-  return rows
-    .filter((r) => r.gross !== 0 && r.documentDate)
-    .map((r) => ({
-      type: "document" as const,
-      id: r.id,
-      number: r.invoiceNumber,
-      date: r.documentDate!,
-      dueDate: r.dueDate,
-      open: documentOpen(r.gross, 0),
-      partyName: r.supplierName,
-      partyIbans: r.contactIban ? [r.contactIban] : [],
-    }));
-}
-
-/**
- * Vorschläge aus ungebuchten Dauerbelegen für einen Umsatz: nur Treffer mit passendem Betrag, damit ein Klick nicht
- * einen falschen Beleg bucht
- */
-export async function dauerbelegSuggestions(tx: MatchTransaction): Promise<Suggestion[]> {
-  const items = await pendingDauerbelegItems();
-  return suggestMatches(tx, items).filter((s) => s.amount === s.item.open);
-}
-
 export const bookAndAllocateSchema = z.object({ documentId: z.uuid(), transactionId: z.uuid() });
 
 /**
@@ -184,12 +156,21 @@ export async function bookAndAllocateDauerbeleg(actor: string, input: z.infer<ty
     // Sperren wie bei jeder Zuordnung: erst der Umsatz, dann der Beleg, beides vor dem ersten Schreiben (Audit-Kette)
     await tx.select({ id: schema.bankTransactions.id }).from(schema.bankTransactions).where(eq(schema.bankTransactions.id, input.transactionId)).for("update");
     const [doc] = await tx
-      .select({ status: schema.documents.status, gross: schema.documents.gross, recurringDocumentId: schema.documents.recurringDocumentId })
+      .select({
+        status: schema.documents.status,
+        gross: schema.documents.gross,
+        recurringDocumentId: schema.documents.recurringDocumentId,
+        reverseCharge: schema.documents.reverseCharge,
+      })
       .from(schema.documents)
       .where(eq(schema.documents.id, input.documentId))
       .for("update");
     if (!doc?.recurringDocumentId) throw new DauerbelegError("Der Beleg stammt nicht aus einem Dauerbeleg.");
-    if (doc.status !== "gebucht") await bookDocumentIn(tx, input.documentId);
+    if (doc.status !== "gebucht") {
+      // Selbst geschuldete Steuer nur über die Rückfrage der Belegseite: Nur sie prüft bei § 13b EU und Erwerb die USt-IdNr. beim BZSt (#1568, #1595)
+      if (doc.reverseCharge) throw new DauerbelegError("Belege mit § 13b oder innergemeinschaftlichem Erwerb buchst du auf der Belegseite.");
+      await bookDocumentIn(tx, input.documentId);
+    }
     await allocateIn(tx, { kind: "document", transactionId: input.transactionId, documentId: input.documentId, amount: documentOpen(doc.gross, 0) });
   });
 }

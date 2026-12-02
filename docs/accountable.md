@@ -1,5 +1,5 @@
 ---
-title: "Umzug aus Accountable ohne Datenverlust"
+title: "Umzug aus Accountable mit Abgleich je Jahr"
 description: >-
   Von Accountable zu Haben wechseln: Exporte übernehmen, Buchungen und Belege verknüpfen,
   im unveränderlichen Archiv aufbewahren und das Abo kündigen.
@@ -7,9 +7,9 @@ description: >-
 
 # Umzug aus Accountable
 
-Haben übernimmt deinen Bestand aus Accountable, damit du kündigen kannst, ohne Daten zu verlieren. Der Umzug läuft auf der Seite „Archiv“ unter „Umzug“: Wähle oben „Umzug aus Accountable“. Die Schritte bis zum Abgleich sind dieselben wie beim [Umzug aus Lexoffice](lexoffice.md); diese Seite beschreibt, was bei Accountable anders ist.
+Haben übernimmt deinen Bestand aus Accountable, damit du kündigen kannst; der Abgleich je Jahr zeigt vorher, ob alles da ist. Der Umzug läuft auf der Seite „Archiv“ unter „Umzug“: Wähle unter **Bisherige Buchhaltung** „Accountable“. Die Schritte bis zum Abgleich sind dieselben wie beim [Umzug aus Lexoffice](lexoffice.md).
 
-Accountable hat keinen API-Zugang. Es gibt deshalb keine Verbindungskarte mit Schlüssel oder Token, und Haben liest nichts direkt aus deinem Accountable-Konto. Du lädst die Exportdatei hoch, Haben liest daraus den DATEV-Buchungsstapel, entpackt die Belege und verknüpft beides.
+Accountable bietet keinen API-Zugang an (Stand November 2026). Es gibt deshalb keine Verbindungskarte mit Schlüssel oder Token. Du lädst die Exportdatei hoch, Haben liest daraus den DATEV-Buchungsstapel, entpackt die Belege und verknüpft beides.
 
 Für eine GmbH oder UG gilt dasselbe wie beim [Umzug aus Lexoffice](lexoffice.md#umzug-einer-gmbh-oder-ug): Die Bestände über die offenen Posten hinaus übernimmst du mit einer Eröffnungsbuchung.
 
@@ -41,8 +41,6 @@ Die anderen Exporte desselben Vorgangs (Excel-Export, Originaldokumente, PDF-Exp
 - je Buchung die Verknüpfung zur Belegdatei im Feld „Beleglink“ (`BEDI "<GUID>"`)
 - `Daten.xlsx`: Der Import liest daraus das Sheet „Ausgaben“ mit Buchungscode, Lieferant und Zahlungsstatus (siehe [Kategorie und Zahlungsstatus](#kategorie-und-zahlungsstatus)); die übrigen Sheets bleiben nur im Archiv
 - `Abschreibungstabelle.xlsx`: wird mit der ZIP archiviert, aber nicht eingelesen
-
-Die ZIP ist die einzige Schnittstelle zwischen den beiden Programmen.
 
 Die Zuordnung Buchung zu Beleg läuft über die GUID und nicht über den Dateinamen. Derselbe Beleg heißt in `Belege.zip` anders als im PDF-Ordner (etwa `…_012` gegen `…_Wdn`). Wenn du vor dem Upload Dateien umbenennst, geht die Verknüpfung kaputt. Lade die ZIP unverändert hoch, Haben speichert sie mit Prüfsumme im Archiv.
 
@@ -76,6 +74,10 @@ Im Archiv erscheint jede Ausgabe unter diesem Kennzeichen, du kannst danach such
 | Bankumsätze und übermittelte Voranmeldungen | Voranmeldungen sind nicht im Export; die Bankumsätze stehen nur im Sheet „Kontobewegungen“ von `Daten.xlsx`, das der Import nicht einliest | Kontoauszüge als PDF, Voranmeldungen als Protokolle ablegen |
 | Anlagenverzeichnis | `Abschreibungstabelle.xlsx` wird nur archiviert, nicht eingelesen | [Anlagen übernehmen](anlagen.md) |
 
+## Bankumsätze kommen aus den Kontoauszügen
+
+Das Sheet „Kontobewegungen“ in `Daten.xlsx` enthält dieselben Zahlungen wie die Kontoauszüge, nur mit dem Zahlungsdatum statt dem Buchungsdatum. Der Import liest es nicht ein; die Bankumsätze kommen aus den Kontoauszügen der Bank oder aus dem Abruf (siehe [Bank](bank.md)). Ein Konto bekommt seine Umsätze aus einer Quelle: Wer die Quelle wechselt, etwa vom Abruf zu Dateien, importiert ab dem Tag nach dem letzten vorhandenen Umsatz. Gemischt ergibt das doppelte Umsätze, weil der Dubletten-Hash das Datum enthält; Haben meldet den Fall beim Import (siehe [Bank](bank.md#dubletten)).
+
 ## Kategorie und Zahlungsstatus
 
 Die Kategorie kommt aus dem Buchungscode in `Daten.xlsx` (Sheet „Ausgaben“) und nicht aus dem Gegenkonto, weil der Code feiner ist als der Kontenrahmen. Haben bildet ihn so ab:
@@ -98,28 +100,29 @@ Die Kategorie kommt aus dem Buchungscode in `Daten.xlsx` (Sheet „Ausgaben“) 
 
 Einen unbekannten Code rät der Import nicht. Der Beleg landet unter „Sonstiger Aufwand“ (`sonstiges`), der Code steht als Hinweis am Lauf. Die passende Zeile findet Haben über Belegfeld 1 (`TTMMJJJJ_Cent`), sonst über Datum und Betrag. Passen Datum und Betrag auf mehrere Zeilen, bleibt die Buchung ohne die Angaben aus `Daten.xlsx` und der Fall steht als Hinweis am Lauf.
 
-Der Zahlungsstatus kommt aus den Spalten „Bezahlt“ und „Zahlungsdatum“ derselben Zeile. Nicht bezahlt heißt offener Posten über den Bruttobetrag. Fehlt `Daten.xlsx`, gilt der Beleg wie bisher als bezahlt, weil der Stapel zahlungsbasiert über 1200 bucht.
+Der Zahlungsstatus kommt aus den Spalten „Bezahlt“ und „Zahlungsdatum“ derselben Zeile. Nicht bezahlt heißt offener Posten über den Bruttobetrag. Fehlt `Daten.xlsx`, gilt der Beleg als bezahlt, weil der Stapel zahlungsbasiert über 1200 bucht.
 
-Zwei Konten bleiben anders beschrieben, als Accountable sie meint:
+Belege mit Code 4288 (Arbeitszimmer) landen bei `miete` und in der Anlage EÜR unter „Miete/Pacht für Geschäftsräume und betrieblich genutzte Grundstücke“. Abziehbar ist das Arbeitszimmer nur als Mittelpunkt deiner Arbeit ([§ 4 Abs. 5 Satz 1 Nr. 6b EStG](https://www.gesetze-im-internet.de/estg/__4.html)), sonst gilt die [Tagespauschale](pauschalen.md#homeoffice-tagespauschale); Haben prüft das nicht. Prüfe diese Belege nach dem Import und den Abzug in der EÜR.
 
-- 4288 ist bei Accountable das häusliche Arbeitszimmer. Haben führt 4288 als Homeoffice-Tagespauschale (`Häusliches Arbeitszimmer, Tagespauschale`). Meint eine Buchung die Jahrespauschale oder tatsächliche Zimmerkosten, ändere sie nach dem Import auf die passende Kategorie und prüfe den Abzug in der EÜR.
-- 4985 gibt es in Haben nicht. Buche die betroffenen Belege auf 4980 (Sonstiger Betriebsbedarf) um. Die Kategorie kommt trotzdem aus `Daten.xlsx`, das Konto bleibt nur als Herkunft im Beleg stehen.
+4985 gibt es in Haben nicht. Buche die betroffenen Belege auf 4980 (Sonstiger Betriebsbedarf) um. Die Kategorie kommt trotzdem aus `Daten.xlsx`, das Konto bleibt nur als Herkunft im Beleg stehen.
 
 Private Zeilen (SKR03 Gegenkonto 1800 bis 1899 und 1360; SKR04 2100 bis 2199, 1460) bleiben Zahlungen ohne Beleg; dazu gehören auch die Privatanteile der Arbeitszimmer-Buchungen und der 20-%-Privatanteil einer Geräterechnung.
 
 ## Belegverknüpfung außerhalb des Imports
 
-Die GUID-Verknüpfung aus `document.xml` wertet nur der Import aus. Außerhalb des Imports gibt es dafür keinen Weg, weil die Buchungen, die du in Schritt 4 als DATEV-Buchungsstapel ablegst, keine `document.xml` mitbringen. Der Belegabgleich dort ordnet Buchungen über die Belegnummer zu, und die ist bei Accountable-Ausgaben synthetisch (`TTMMJJJJ_Cent`), siehe oben. Diese Zeilen bleiben deshalb ohne passenden Beleg. Was wirklich verknüpft ist, sagen der Fortschritt des Imports und der Punkt „Jeder Beleg hat eine Datei“.
+Die GUID-Verknüpfung aus `document.xml` wertet nur der Import aus. Der Belegabgleich nach Schritt 4 findet eine Buchung dagegen über den [Beleglink](#was-in-der-datei-steckt), den der Stapel mitbringt; sonst ordnet er über die Belegnummer zu. Fehlt beides, bleibt eine Zeile mit Belegnummer ohne passenden Beleg. Was wirklich verknüpft ist, sagen der Fortschritt des Imports und der Punkt „Jeder Beleg hat eine Datei“.
 
 ## Schritt 2: Export hochladen und übernehmen
 
-Unter „Umzug aus Accountable“ wählst du eine oder mehrere Exportdateien und klickst „Hochladen und übernehmen“. Haben liest den Stapel, entpackt `Belege.zip`, hängt die Dateien über die GUID an und zeigt dasselbe wie bei den anderen Quellen:
+Unter **Bisherige Buchhaltung** „Accountable“ wählst du eine oder mehrere Exportdateien und klickst „Hochladen und übernehmen“. Haben liest den Stapel, entpackt `Belege.zip`, hängt die Dateien über die GUID an und zeigt dasselbe wie bei den anderen Quellen:
 
 - Belege gefunden: wie viele Buchungen mit Belegbezug im Stapel stehen
 - übernommen: wie viele schon im Archiv sind (ein zweiter Upload überspringt, was da ist)
 - Dateien: wie viele Belegdateien angekommen sind
 
 Fehlende Belege (`document.xml` ohne Datei, GUID ohne Eintrag) und private Zeilen stehen als Hinweis am Lauf. Abbrechen geht jederzeit, schon Übernommenes bleibt.
+
+Buchungen ohne Beleg-GUID kommen ohne Datei an und stehen als „Buchung ohne Beleg“ im Archiv. In der Belegansicht lässt sich das bestätigen: wer geprüft hat, dass es keinen Einzelbeleg gibt, hält das mit Zeitpunkt und Benutzer fest. Nicht bestätigen lässt sich eine Buchung mit Beleg-GUID, auch wenn die Datei im Export fehlt: dort kann es einen Einzelbeleg geben. Ebenso eine ohne Beleg-GUID, zu der `Daten.xlsx` „Dokument Vorhanden“ meldet: dort gibt es einen, er hängt an einer anderen Zeile derselben Rechnung ([Rechnungen mit mehreren Buchungscodes](#rechnungen-mit-mehreren-buchungscodes)); der Hinweis über der Buchung sagt das so. Und wer bestätigt, hält nur fest, dass es keinen gibt; für den Vorsteuerabzug braucht es weiter die Rechnung. Für Ausgaben ohne Beleg aus der [Lexoffice-Sicherung](lexoffice.md#buchungen-ohne-beleg) gilt dasselbe; eine Einnahme-Buchung ohne Beleg lässt sich dort nicht bestätigen. Eine Bestätigung lässt sich mit Grund zurücknehmen: Haben hängt eine neue Zeile an, die Bestätigung bleibt im Verlauf stehen, und der Beleg lässt sich erneut bestätigen ([Dateistand](sevdesk-belege.md#dateistand)).
 
 ## Schritt 3 bis 5
 
@@ -128,7 +131,8 @@ Offene Posten, Exporte ablegen und Abgleich je Jahr funktionieren wie beim [Umzu
 - IDEA-Export und Steuererklärungen liefert Accountable nicht mit. Lade sie in Schritt 4 getrennt hoch, sonst fehlt die Prüfung „IDEA-Export archiviert“.
 - Bei Ausgangsrechnungen fehlen Positionen. Sie erscheinen im Import nur als Meldung und zählen im Abgleich deshalb nicht als Rechnung mit Datei.
 - Beim Punkt „Jede Buchung mit Belegnummer findet ihren Beleg“ zählen Privat-, Geldtransit- und Vortragszeilen nie mit, bei jeder Herkunft und je nach Kontenrahmen. Erlösbuchungen zählen nur im Stapel aus dem Accountable-Umzug nicht mit, weil Accountable keine Ausgangsrechnungen exportiert. Aus Lexoffice und sevDesk fehlt die Rechnung zu einer Erlösbuchung dagegen wirklich.
-- Die Buchungen aus dem Accountable-Stapel sind dieselben, die du in Schritt 4 noch einmal als DATEV-Buchungsstapel ablegst. Der Abgleich erkennt sie an ihren Belegnummern, synthetisch bei Ausgaben, echt bei Ausgangsrechnungen.
+- In Zahlungszeilen steht in Belegfeld 1 oft der Name des Zahlungsdienstleisters. Ein gefülltes Feld ohne eine einzige Ziffer ist keine Belegnummer, auch wenn DATEV dort [Buchstabenfolgen zulässt](auswertungen.md#datev-export-für-die-steuerberatung): Trägt kein Beleg das Feld als Nummer und braucht die Zeile einen Beleg, ist sie kein offener Punkt, sondern zählt unter „ohne Belegnummer“. Die Regel steht bei den [DATEV-Buchungen](lexoffice.md#datev-buchungsstapel).
+- Die Buchungen aus dem Accountable-Stapel sind dieselben, die du in Schritt 4 noch einmal als DATEV-Buchungsstapel ablegst. Der Abgleich findet sie an ihren Belegnummern (synthetisch bei Ausgaben, echt bei Ausgangsrechnungen) oder am Beleglink.
 - Die letzte Rechnungsnummer für Schritt 5 steht nicht im Stapel. Trage sie aus Accountable von Hand in den Einstellungen nach.
 
 ## Rechnungen mit mehreren Buchungscodes
@@ -160,7 +164,7 @@ selben Händler am selben Tag genauso aussehen.
 - [ ] IDEA-Export und Steuererklärungen getrennt abgelegt
 - [ ] Kontakte angelegt (CSV-Import oder von Hand)
 - [ ] Ausgangsrechnungen, die du weiter brauchst, in Haben geschrieben oder über die Eröffnungsbuchung geführt
-- [ ] Konten 4288 und 4985 geprüft und bei Bedarf auf Homeoffice-Tagespauschale bzw. 4980 geändert
+- [ ] Belege mit Code 4288 (Arbeitszimmer) und Konto 4985 geprüft, 4985 bei Bedarf auf 4980 geändert
 - [ ] Offene Posten übernommen oder die Gründe geklärt
 - [ ] Einnahmen, Ausgaben, Umsatz- und Vorsteuer je Jahr mit Accountable verglichen
 - [ ] Nächste Rechnungsnummer in Haben gesetzt

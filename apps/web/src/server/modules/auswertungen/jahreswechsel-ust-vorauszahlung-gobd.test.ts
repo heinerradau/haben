@@ -2,6 +2,7 @@ import type { EuerResult } from "@haben/core";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "./test-umsatz-stand.ts";
 
 /*
  * GoBD zur Umsatzsteuer-Vorauszahlung um den Jahreswechsel (#583): Eine übermittelte Anlage EÜR ändert Haben nicht mehr
@@ -35,8 +36,8 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
   let vat: typeof import("../umsatzsteuer/vat.ts");
   let vermerk: typeof import("../umsatzsteuer/vermerk.ts");
   let dauerfrist: typeof import("../umsatzsteuer/dauerfrist.ts");
-  let bank: typeof import("../bank/bank.ts");
-  let invoices: typeof import("../rechnungen/invoices.ts");
+  let bank: typeof import("../bank/index.ts");
+  let invoices: typeof import("../rechnungen/index.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
   let abgleich: typeof import("./abgleich.ts");
   let reports: typeof import("./reports.ts");
@@ -53,8 +54,8 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
     vat = await import("../umsatzsteuer/vat.ts");
     vermerk = await import("../umsatzsteuer/vermerk.ts");
     dauerfrist = await import("../umsatzsteuer/dauerfrist.ts");
-    bank = await import("../bank/bank.ts");
-    invoices = await import("../rechnungen/invoices.ts");
+    bank = await import("../bank/index.ts");
+    invoices = await import("../rechnungen/index.ts");
     contacts = await import("../stammdaten/contacts.ts");
     abgleich = await import("./abgleich.ts");
     reports = await import("./reports.ts");
@@ -71,10 +72,10 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
     await leeren(sql)`truncate annual_submissions, year_closings, vat_return_filings, vat_return_submissions, vat_returns, vat_frequencies,
       vat_extension_submissions, vat_extensions, write_offs, allocations, bank_transactions, bank_imports, bank_accounts, journal_lines, journal_entries,
       document_amounts, documents, invoice_lines, invoices, invoice_number_counters, contact_versions, contacts, company cascade`;
-    await sql`insert into company (id, name, strasse, plz, ort, email, telefon, steuernummer, ust_id, bundesland, iban, versteuerung, kontenrahmen, journal_ab,
+    await sql`insert into company (id, name, strasse, plz, ort, email, telefon, steuernummer, ust_id, bundesland, iban, versteuerung, kontenrahmen,
               einkunftsart, taetigkeit)
       values (1, 'Testfirma', 'Musterstraße 1', '93047', 'Regensburg', 'rechnung@example.com', '+49 941 1', '198/113/10010',
-              'DE123456789', 'BY', 'DE89370400440532013000', 'ist', 'SKR03', 2027, 'selbstaendig', 'Softwareentwicklung')`;
+              'DE123456789', 'BY', 'DE89370400440532013000', 'ist', 'SKR03', 'selbstaendig', 'Softwareentwicklung')`;
   }
 
   async function umsatzVom(date: string, amount: string) {
@@ -111,7 +112,7 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
       exemptionReason: "",
       lines: [{ description: "Leistung", quantity: 1000, unit: "Psch." as const, unitPrice: 100_000, taxRate: 1900 }],
     } as never);
-    const inv = await invoices.finalizeInvoice(actor, d.id);
+    const inv = await invoices.finalizeInvoice(actor, d.id, kleinunternehmerStand);
     const tx = await umsatzVom("15.12.26", "1.190,00");
     await bank.allocate(actor, { kind: "invoice", invoiceId: inv.id, transactionId: tx.id, amount: tx.amount } as never);
     const draft = await vat.saveDraft(actor, DEZ, { mode: "berechnet" });
@@ -145,9 +146,10 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
     gewinn: e.gewinn,
   });
   const euer = async (year: number) => zeilen(await reports.euerForYear(year));
+  /** Die EÜR aus dem Journal ist die von euerForYear, der Abgleich zeigt keine Abweichung */
   async function beideWegeGleich() {
     for (const year of [2026, 2027]) {
-      expect({ year, journal: zeilen(await quelle.euerAusDemJournal(year, db)) }).toEqual({ year, journal: zeilen(await reports.euerAusNebenbuechern(year)) });
+      expect({ year, journal: zeilen(await quelle.euerAusDemJournal(year, db)) }).toEqual({ year, journal: await euer(year) });
       expect({ year, abw: abgleich.abweichungen((await abgleich.euerAbgleich(year)).zeilen) }).toEqual({ year, abw: [] });
     }
   }
@@ -200,16 +202,38 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
     await beideWegeGleich();
   }, 60_000);
 
-  it("Zuordnung nach der Übermittlung der EÜR 2026 aufgehoben: die EÜR 2026 bleibt, beide Wege gleich", async () => {
+  it("Zuordnung nach der Übermittlung der EÜR 2026 aufgehoben: die EÜR 2026 bleibt", async () => {
     await reset();
     const dez = await dezemberMitVoranmeldung();
     await zahlung(dez.id, "08.01.27");
     await uebermittelt(2026, await wieUebermittelt(2026));
     const [a] = await sql`select id from allocations where kind = 'ustVorauszahlung'`;
-    await bank.reverseAllocation(actor, a!.id as string);
+    await bank.reverseAllocation(actor, a!.id as string, "2027-01-20");
     expect(await euer(2026)).toEqual(MIT_DEZEMBER);
-    expect((await euer(2027)).gewinn).toBe(19_000);
+    expect(await euer(2027)).toEqual({ gezahlteUst: -19_000, gewinn: 19_000 });
     await beideWegeGleich();
+  }, 60_000);
+
+  it("Zuordnung nach der Übermittlung der EÜR 2026 aufgehoben: die Anlage EÜR 2027 gliedert die negative Zahlung nach Zeile 18 um (#933)", async () => {
+    await reset();
+    const dez = await dezemberMitVoranmeldung();
+    await zahlung(dez.id, "08.01.27");
+    await uebermittelt(2026, await wieUebermittelt(2026));
+    const [a] = await sql`select id from allocations where kind = 'ustVorauszahlung'`;
+    await bank.reverseAllocation(actor, a!.id as string, "2027-01-20");
+    // Die Auswertung zeigt die Buchung (Zeile 58 negativ); die Anlage EÜR weist den Rückfluss ohne Vorzeichen als Einnahme aus
+    const jahr = await annual.euerYear(2027);
+    expect(jahr.figures.gezahlteUst ?? 0).toBe(0);
+    expect(jahr.figures.erstatteteUst).toBe(19_000);
+    expect({ einnahmen: jahr.einnahmen, ausgaben: jahr.ausgaben, gewinn: jahr.gewinn }).toEqual({ einnahmen: 19_000, ausgaben: 0, gewinn: 19_000 });
+    // Anzeige und Übermittlung zeigen dieselben Werte; der Gewinn ist der der Auswertung
+    const daten = await wieUebermittelt(2027);
+    expect(daten).toMatchObject({ erstatteteUst: 19_000, gewinn: (await reports.euerForYear(2027)).gewinn });
+    expect(daten.gezahlteUst ?? 0).toBe(0);
+    // Hinweis statt Fehler; ab 2026 steht E6005101 in Zeile 59 (Jahresdokumentation E77 2026)
+    const issues = annual.euerIssues(await stammdaten.loadCompany(), jahr).filter((i) => /Kz E6005101/.test(i.text));
+    expect(issues.map((i) => i.tone)).toEqual(["hinweis"]);
+    expect(issues[0]!.text).toMatch(/^In Zeile 59 \(Kz E6005101.*Betriebseinnahme in Zeile 18 \(Kz E6000701/);
   }, 60_000);
 
   it("Zuordnung nach der Übermittlung der EÜR 2026 aufgehoben und neu zugeordnet: die Zahlung zählt schon in 2026, kein Hinweis", async () => {
@@ -219,14 +243,76 @@ describe.skipIf(!testDatabaseUrl)("Jahreswechsel 2026/2027: übermittelte EÜR b
     await zahlung(dez.id, "08.01.27");
     await uebermittelt(2026, await wieUebermittelt(2026));
     const [a] = await sql`select id, transaction_id from allocations where kind = 'ustVorauszahlung'`;
-    await bank.reverseAllocation(actor, a!.id as string);
+    await bank.reverseAllocation(actor, a!.id as string, "2027-01-20");
     await bank.allocate(actor, { kind: "ustva", transactionId: a!.transaction_id as string, vatReturnId: dez.id, amount: -19_000 });
     expect(await euer(2026)).toEqual(MIT_DEZEMBER);
     expect((await euer(2027)).gewinn).toBe(0);
-    expect((await reports.euerAusNebenbuechern(2027)).gewinn).toBe(0);
     expect(abgleich.abweichungen((await abgleich.euerAbgleich(2027)).zeilen)).toEqual([]);
     // Die Zahlung steckt in der übermittelten EÜR 2026; eine Berichtigung würde sie doppelt zählen
     expect(await vorauszahlungVorjahrHinweis(2027)).toBeNull();
+  }, 60_000);
+
+  /** Anlage EÜR 2026 außerhalb von Haben abgegeben und vermerkt (#760) */
+  async function vermerkt(year: number) {
+    const { vermerkeJahresabgabe } = await import("../jahreserklaerung/vermerk.ts");
+    seq++;
+    await vermerkeJahresabgabe(
+      actor,
+      "euer",
+      year,
+      { filedOn: `${year + 1}-02-10`, transferTicket: `TTEUER${year}x${seq}`, amount: 0, note: "Mit WISO abgegeben.", abweichungBestaetigt: true },
+      `${year + 1}-02-10`,
+    );
+  }
+
+  it("Dauerfristverlängerung 2026 nach dem Vermerk der EÜR 2026 eingetragen: die EÜR 2026 bleibt wie abgegeben", async () => {
+    await reset();
+    const dez = await dezemberMitVoranmeldung();
+    await zahlung(dez.id, "08.01.27");
+    expect(await euer(2026)).toEqual(MIT_DEZEMBER);
+    await vermerkt(2026);
+    await dauerfristAendern(true);
+    expect(await euer(2026)).toEqual(MIT_DEZEMBER);
+    expect(await euer(2027)).toEqual({ gewinn: 0 });
+    await beideWegeGleich();
+  }, 60_000);
+
+  it("Einkommensteuererklärung 2026 außerhalb von Haben vermerkt: die vorher zugeordnete Zahlung bleibt in der EÜR 2026 (#1073)", async () => {
+    // Die ESt enthält den Gewinn der EÜR; wie beim Senden (annual.ts) hält auch ihr Vermerk fest, welche Zahlungen er verschiebt
+    const { vermerkeJahresabgabe } = await import("../jahreserklaerung/vermerk.ts");
+    await reset();
+    const dez = await dezemberMitVoranmeldung();
+    await zahlung(dez.id, "08.01.27");
+    expect(await euer(2026)).toEqual(MIT_DEZEMBER);
+    seq++;
+    await vermerkeJahresabgabe(actor, "est", 2026, { filedOn: "2027-02-10", transferTicket: `TTEST2026x${seq}`, note: "Mit WISO abgegeben." }, "2027-02-10");
+    expect(await euer(2026)).toEqual(MIT_DEZEMBER);
+    expect(await euer(2027)).toEqual({ gewinn: 0 });
+    await beideWegeGleich();
+  }, 60_000);
+
+  it("Zuordnung nach dem Vermerk der EÜR 2026 aufgehoben: die EÜR 2026 bleibt wie abgegeben", async () => {
+    await reset();
+    const dez = await dezemberMitVoranmeldung();
+    await zahlung(dez.id, "08.01.27");
+    await vermerkt(2026);
+    const [a] = await sql`select id from allocations where kind = 'ustVorauszahlung'`;
+    await bank.reverseAllocation(actor, a!.id as string, "2027-01-20");
+    expect(await euer(2026)).toEqual(MIT_DEZEMBER);
+    expect(await euer(2027)).toEqual({ gezahlteUst: -19_000, gewinn: 19_000 });
+    await beideWegeGleich();
+  }, 60_000);
+
+  it("Zahlung nach dem Vermerk der EÜR 2026 zugeordnet: sie zählt nicht mehr in der abgegebenen EÜR 2026", async () => {
+    await reset();
+    const dez = await dezemberMitVoranmeldung();
+    const tx = await umsatzVom("08.01.27", "-190,00");
+    expect(await euer(2026)).toEqual(OHNE_DEZEMBER);
+    await vermerkt(2026);
+    await bank.allocate(actor, { kind: "ustva", transactionId: tx.id, vatReturnId: dez.id, amount: tx.amount });
+    expect(await euer(2026)).toEqual(OHNE_DEZEMBER);
+    expect(await euer(2027)).toEqual(NUR_ZAHLUNG);
+    await beideWegeGleich();
   }, 60_000);
 
   it("Teil einer Zahlung nach der Übermittlung der EÜR 2026 zugeordnet: der Hinweis nennt nur diesen Teil", async () => {

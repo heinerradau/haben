@@ -1,13 +1,15 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { leeren, setupTestDb, testDatabaseUrl } from "../../test-db.ts";
+import { kleinunternehmerStand } from "../auswertungen/test-umsatz-stand.ts";
 
 describe.skipIf(!testDatabaseUrl)("Monat im Nummernformat und durchlaufender Zähler (Postgres, #328)", () => {
   let sql: postgres.Sql;
-  let invoices: typeof import("./invoices.ts");
+  let invoices: typeof import("./index.ts");
+  let lastFinalizedByCircle: typeof import("./number-counter.ts").lastFinalizedByCircle;
   let quotes: typeof import("./quotes.ts");
   let contacts: typeof import("../stammdaten/contacts.ts");
-  let formats: typeof import("../stammdaten/number-formats.ts");
+  let formats: typeof import("./number-formats.ts");
   const actor = "test-user";
   let contactId: string;
 
@@ -32,16 +34,17 @@ describe.skipIf(!testDatabaseUrl)("Monat im Nummernformat und durchlaufender Zä
       note: "",
       lines: [{ description: "Beratung", quantity: 1000, unit: "Std.", unitPrice: 10_000, taxRate: 1900 }],
     });
-  const finalizeNew = async (issueDate?: string) => (await invoices.finalizeInvoice(actor, (await invoiceDraft(issueDate)).id)).number;
+  const finalizeNew = async (issueDate?: string) => (await invoices.finalizeInvoice(actor, (await invoiceDraft(issueDate)).id, kleinunternehmerStand)).number;
   const finalizeQuote = async (issueDate?: string) => (await quotes.finalizeQuote(actor, (await quoteDraft(issueDate)).id)).number;
   const QUOTE = "AN-{JJJJ}-{NNN}";
 
   beforeAll(async () => {
     sql = await setupTestDb();
-    invoices = await import("./invoices.ts");
+    invoices = await import("./index.ts");
+    ({ lastFinalizedByCircle } = await import("./number-counter.ts"));
     quotes = await import("./quotes.ts");
     contacts = await import("../stammdaten/contacts.ts");
-    formats = await import("../stammdaten/number-formats.ts");
+    formats = await import("./number-formats.ts");
   }, 30_000);
 
   afterAll(async () => {
@@ -129,7 +132,7 @@ describe.skipIf(!testDatabaseUrl)("Monat im Nummernformat und durchlaufender Zä
 
   it("vergibt auch dem Storno die nächste Nummer des durchlaufenden Kreises", async () => {
     await formats.saveNumberFormats(actor, { invoice: "RE-{JJJJ}-{NNNN}", quote: QUOTE, invoiceRunning: true });
-    const original = await invoices.finalizeInvoice(actor, (await invoiceDraft("2026-12-30")).id);
+    const original = await invoices.finalizeInvoice(actor, (await invoiceDraft("2026-12-30")).id, kleinunternehmerStand);
     const storno = await invoices.cancelInvoice(actor, original.id, "2027-01-04");
     expect([original.number, storno.number]).toEqual(["RE-2026-0001", "RE-2027-0002"]);
   });
@@ -141,5 +144,22 @@ describe.skipIf(!testDatabaseUrl)("Monat im Nummernformat und durchlaufender Zä
     expect(await finalizeNew("2027-01-05")).toBe("RE-2027-0002");
     await formats.saveNumberFormats(actor, { invoice: "RE-{JJJJ}-{NNNN}", quote: QUOTE, invoiceRunning: true });
     expect(await finalizeNew("2027-02-01")).toBe("RE-2027-0003");
+  });
+
+  it("liefert je Nummernkreis die zuletzt festgeschriebene Rechnung für die Datumsprüfung (#713)", async () => {
+    await formats.saveNumberFormats(actor, { invoice: "RE-{JJJJ}-{NNNN}", quote: QUOTE });
+    expect(await lastFinalizedByCircle()).toEqual({});
+    // Entwurf zählt noch nicht
+    await invoiceDraft("2026-12-01");
+    expect(await lastFinalizedByCircle()).toEqual({});
+    const nr1 = await finalizeNew("2026-11-09");
+    expect(await lastFinalizedByCircle()).toEqual({
+      2026: { number: nr1, issueDate: "2026-11-09" },
+    });
+    // Rückdatierte Rechnung wird danach die zuletzt festgeschriebene Rechnung des Kreises
+    const nr2 = await finalizeNew("2026-10-01");
+    expect(await lastFinalizedByCircle()).toEqual({
+      2026: { number: nr2, issueDate: "2026-10-01" },
+    });
   });
 });

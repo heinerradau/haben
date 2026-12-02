@@ -1,18 +1,21 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
+import { footerAction } from "./pick-option.ts";
+import { fristenOeffnen } from "./einrichtung.ts";
 import { ANONYMOUS, chunks, currentYear, fakeEigeneSeite, firstLink, SESSION, USER } from "./daten.ts";
 
 /**
  * Barrierefreiheit und Tastaturbedienung, mit den Daten und der Sitzung aus app.spec.ts (Projekt „mit-daten“ in
- * playwright.config.ts). axe-core prüft jede Seite gegen WCAG 2.2 AA und die Best Practices von axe, die
- * Farbkontraste zusätzlich in allen übrigen Themes. Die Tastaturtests melden sich ohne Maus an, springen mit dem
+ * playwright.config.ts). axe-core prüft jede Seite gegen WCAG 2.2 AA und die Best Practices von axe, nur im
+ * Standard-Theme Wald, die Farbkontraste auch dunkel; die übrigen Farben prüft src/lib/theme-kontrast.test.ts an den Tokens. Die Tastaturtests melden sich ohne Maus an, springen mit dem
  * Sprunglink zum Inhalt und tabben durch die Seiten: Jedes Element mit Fokus muss einen sichtbaren Rahmen haben.
  * Jede Seite ist ein eigener Test, damit sie sich auf die Worker verteilen; geschrieben wird nichts.
  */
 
 test.use({ storageState: SESSION });
 const WCAG = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
-const THEMES = ["wald", "ozean", "pflaume", "graphit", "nacht", "tiefsee"];
+/** Das Standard-Theme hell und dunkel (withTheme) */
+const THEMES = ["wald", "wald:dunkel"];
 
 const YEAR = currentYear();
 
@@ -26,6 +29,7 @@ const PAGES = [
   "/angebote",
   "/angebote/neu",
   "/artikel",
+  "/leistungen",
   "/kontakte",
   "/kontakte/neu",
   "/belege",
@@ -38,18 +42,24 @@ const PAGES = [
   "/anlagen/neu",
   "/csv-import?art=anlagen",
   "/bank",
+  // Geführte Einrichtung eines Zahlungsdienstleisters (#1951), Schritt 1
+  "/bank/verbinden/stripe",
+  "/bank/verbindungen",
   "/kasse",
   "/darlehen",
   "/umsatzsteuer",
   // Quartal, das nicht zum eingestellten Zeitraum passt: mit Hinweis und gesperrtem Senden
   `/umsatzsteuer/${YEAR}-Q1`,
-  // Zusammenfassende Meldung, hier leer; mit der Leistung ins EU-Ausland und der Testübermittlung prüft sie belege-steuern.spec.ts
+  // Zusammenfassende Meldung, hier leer; mit der Leistung ins EU-Ausland und der Testübermittlung prüft sie belege-steuern-erklaerungen.spec.ts
   `/umsatzsteuer/zm/${YEAR + 1}-Q1`,
   `/jahreserklaerung/${YEAR}`,
   "/finanzamt",
   "/fristen",
   "/auswertungen",
   "/geschaeft",
+  "/auswertungen/bwa?zeitraum=jahr&zeile=erloese",
+  "/auswertungen/liquiditaet?horizont=12m",
+  "/auswertungen/bwa?zeitraum=jahr&leer=1",
   "/buchungen",
   "/buchungen/neu",
   `/abschluss/${YEAR - 1}`,
@@ -70,6 +80,8 @@ const PAGES = [
   "/archiv?ansicht=belege&richtung=ausgabe&ohneDatei=true",
   "/textbausteine",
   "/einstellungen",
+  "/einstellungen?bereich=bereiche",
+  "/einrichtung",
   "/einstellungen?bereich=rechnungen",
   "/einstellungen?bereich=gestaltung",
   "/einstellungen?bereich=elster",
@@ -77,27 +89,38 @@ const PAGES = [
   "/einstellungen?bereich=bank",
   "/einstellungen?bereich=ki",
   "/einstellungen?bereich=export",
+  "/einstellungen?bereich=betrieb",
+  "/einstellungen/verfahrensdokumentation",
+  "/einstellungen?bereich=konten",
   "/einstellungen?bereich=seiten",
   "/einstellungen?bereich=sicherheit",
+  "/einstellungen?bereich=persoenlich",
+  "/einstellungen?bereich=waehrung",
   // So sieht die Steuerberatung Haben; ihre eigene Sicht und die Einladung prüft steuerberatung.spec.ts
   "/steuerberatung",
+  // Link für ein neues Passwort, hier ungültig; das Formular prüft passwort.spec.ts (#2300)
+  "/passwort-neu/ungueltig",
 ];
 
-/** Für die übrigen Themes: Seiten, auf denen zusammen jede Art von Link, Knopf, Hinweis und Tabelle vorkommt */
+/** Für den dunklen Modus: Seiten, auf denen zusammen jede Art von Link, Knopf, Hinweis und Tabelle vorkommt */
 const THEME_PAGES = [
   "/",
   "/rechnungen",
   "/rechnungen/neu",
   "/bank",
+  "/bank/verbindungen",
   "/buchungen",
   `/konten/1200?jahr=${YEAR}`,
   "/fristen",
   "/auswertungen",
   "/geschaeft",
+  "/auswertungen/bwa?zeitraum=jahr",
+  "/auswertungen/liquiditaet",
   `/jahreserklaerung/${YEAR}`,
   "/archiv",
   "/einstellungen?bereich=elster",
   "/einstellungen?bereich=export",
+  "/einstellungen?bereich=betrieb",
 ];
 
 /** Anmelden nur mit der Tastatur: Tab, Enter und Tippen */
@@ -130,6 +153,14 @@ async function tabTo(p: Page, name: string, max = 80) {
   throw new Error(`„${name}“ ist mit Tab nicht erreichbar`);
 }
 
+/** Klappt die einklappbaren Abschnitte der Firmendaten auf (#1253); Felder in zugeklappten Abschnitten sind nicht sichtbar */
+async function firmaAufklappen(page: Page) {
+  for (const abschnitt of await page.locator("form[aria-labelledby=company-heading] details").all()) {
+    if (!(await abschnitt.evaluate((d) => (d as HTMLDetailsElement).open))) await abschnitt.locator("summary").click();
+    await expect(abschnitt).toHaveAttribute("open", "");
+  }
+}
+
 async function open(p: Page, path: string) {
   const response = await p.goto(path);
   expect(response?.status(), `${path} lädt`).toBeLessThan(400);
@@ -147,9 +178,13 @@ async function axe(p: Page, rules?: string[]) {
   );
 }
 
-/** Theme vor dem ersten Laden setzen; das Skript im Kopf der Seite liest es aus localStorage */
+/** Farbe und Modus vor dem ersten Laden setzen; das Skript im Kopf der Seite liest sie aus localStorage */
 async function withTheme(p: Page, theme: string) {
-  await p.addInitScript((t) => localStorage.setItem("haben-theme", t), theme);
+  await p.addInitScript((t) => {
+    const [farbe, modus = "hell"] = t.split(":");
+    localStorage.setItem("haben-theme", farbe!);
+    localStorage.setItem("haben-modus", modus);
+  }, theme);
 }
 
 test("Anmeldeseite ohne Verstöße", async ({ browser }) => {
@@ -176,6 +211,8 @@ for (const group of chunks(PAGES, GROUP)) {
     await withTheme(page, "wald");
     for (const path of group) {
       await open(page, path);
+      // axe prüft Zugeklapptes nicht: Zeitraum und Dauerfristverlängerung der Voranmeldung stehen unter „Fristen und Zeitraum ändern“
+      if (/^\/umsatzsteuer\/\d{4}-/.test(path)) await fristenOeffnen(page);
       expect.soft(await axe(page), path).toEqual([]);
     }
   });
@@ -196,26 +233,33 @@ for (const theme of THEMES.filter((t) => t !== "wald")) {
 /** Seiten mit mehrzeiligen Feldern, Auswahlen und Eingaben; in dunklen Themes malt der Browser Felder ohne eigene Farbe grau */
 const FIELD_PAGES = ["/rechnungen/neu", "/dauerbelege/neu", "/anlagen/neu", "/finanzamt", "/einstellungen", "/einstellungen?bereich=email"];
 
-/** Sichtbare Felder, deren Hintergrund nicht die Theme-Fläche ist; berechnete Kennzahlen sind absichtlich transparent */
+/** Sichtbare Felder, deren Hintergrund nicht ihre Theme-Fläche ist: offen `--surface`, gesperrt `--ground` */
 function fieldsOffSurface(p: Page) {
   return p.evaluate(() => {
-    const probe = document.createElement("div");
-    probe.style.backgroundColor = "var(--surface)";
-    document.body.append(probe);
-    const surface = getComputedStyle(probe).backgroundColor;
-    probe.remove();
-    return [...document.querySelectorAll<HTMLElement>("main input, main select, main textarea")]
-      .filter((el) => !["checkbox", "radio", "hidden", "file", "range", "color"].includes((el as HTMLInputElement).type))
-      .filter((el) => el.getClientRects().length > 0 && !el.closest(".search-box") && !el.matches(".kz-row input:read-only"))
-      .filter((el) => getComputedStyle(el).backgroundColor !== surface)
-      .map(
-        (el) =>
-          `${el.tagName.toLowerCase()} ${el.getAttribute("aria-label") ?? el.getAttribute("name") ?? (el as HTMLInputElement).labels?.[0]?.textContent?.trim().slice(0, 40) ?? el.id}: ${getComputedStyle(el).backgroundColor}`,
-      );
+    const farbe = (token: string) => {
+      const probe = document.createElement("div");
+      probe.style.backgroundColor = `var(${token})`;
+      document.body.append(probe);
+      const wert = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return wert;
+    };
+    const [surface, ground] = [farbe("--surface"), farbe("--ground")];
+    return (
+      [...document.querySelectorAll<HTMLElement>("main input, main select, main textarea")]
+        .filter((el) => !["checkbox", "radio", "hidden", "file", "range", "color"].includes((el as HTMLInputElement).type))
+        .filter((el) => el.getClientRects().length > 0 && !el.closest(".search-box"))
+        // Gesperrte Felder liegen auf dem Grund der Seite, offene auf der Fläche der Karte (DESIGN.md › Felder, #2117)
+        .filter((el) => getComputedStyle(el).backgroundColor !== (el.matches(":disabled") ? ground : surface))
+        .map(
+          (el) =>
+            `${el.tagName.toLowerCase()} ${el.getAttribute("aria-label") ?? el.getAttribute("name") ?? (el as HTMLInputElement).labels?.[0]?.textContent?.trim().slice(0, 40) ?? el.id}: ${getComputedStyle(el).backgroundColor}`,
+        )
+    );
   });
 }
 
-for (const theme of THEMES.filter((t) => t === "nacht" || t === "tiefsee")) {
+for (const theme of THEMES.filter((t) => t.endsWith(":dunkel"))) {
   test(`Eingabefelder auf der Theme-Fläche im Theme ${theme}`, async ({ page }) => {
     await withTheme(page, theme);
     for (const path of FIELD_PAGES) {
@@ -227,19 +271,19 @@ for (const theme of THEMES.filter((t) => t === "nacht" || t === "tiefsee")) {
     }
   });
 
-  // Die Kennzahlen der Voranmeldung sind erst nach „Manuell überschreiben“ Eingabefelder (Review #364)
+  // Die Kennzahlen der Voranmeldung sind erst nach „Werte von Hand ändern“ Eingabefelder (Review #364)
   test(`Kennzahlen der Voranmeldung auf der Theme-Fläche im Theme ${theme}`, async ({ page }) => {
     await withTheme(page, theme);
     let path = "";
     for (const candidate of [`/umsatzsteuer/${YEAR}-Q1`, `/umsatzsteuer/${YEAR}-03`, `/umsatzsteuer/${YEAR - 1}-03`, `/umsatzsteuer/${YEAR + 1}-03`]) {
       await open(page, candidate);
-      if (await page.getByRole("button", { name: "Manuell überschreiben" }).count()) {
+      if (await page.getByRole("button", { name: /^Werte von Hand ändern/ }).count()) {
         path = candidate;
         break;
       }
     }
-    expect(path, "Voranmeldung zum manuellen Überschreiben").not.toBe("");
-    await page.getByRole("button", { name: "Manuell überschreiben" }).click();
+    expect(path, "Voranmeldung zum Ändern von Hand").not.toBe("");
+    await page.getByRole("button", { name: /^Werte von Hand ändern/ }).click();
     await expect(page.locator(".kz-row input").first()).toBeVisible();
     expect(await fieldsOffSurface(page), `${path}: Felder ohne Theme-Fläche`).toEqual([]);
   });
@@ -307,7 +351,117 @@ test.describe("Handy", () => {
     await expect(menu).toHaveAttribute("aria-expanded", "false");
     await expect(menu).toBeFocused();
   });
+
+  test("Archiv: Der gewählte Reiter steht im Bild, auch per Link geöffnet", async ({ page }) => {
+    // Die sechs Reiter brechen um; ein hinterer gewählter stünde sonst rechts außerhalb (#2112)
+    for (const ansicht of ["buchungen", "dateien", "umzug"]) {
+      await open(page, ansicht === "umzug" ? "/archiv" : `/archiv?ansicht=${ansicht}`);
+      const gewaehlt = page.getByRole("navigation", { name: "Bereich wählen" }).locator('[aria-current="page"]');
+      // Seitlich ganz im Bild; senkrecht schneidet die Leiste den Unterstrich um 1px (margin-bottom: -1px)
+      await expect(async () => {
+        const box = await gewaehlt.boundingBox();
+        expect(box, ansicht).not.toBeNull();
+        expect(box!.x, ansicht).toBeGreaterThanOrEqual(0);
+        expect(box!.x + box!.width, ansicht).toBeLessThanOrEqual(320);
+      }).toPass();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  });
+
+  test("Reiter brechen um statt seitlich zu rollen: Archiv, CSV-Import und Rechnungen zeigen alle Reiter (#2112)", async ({ page }) => {
+    for (const path of ["/archiv?ansicht=dateien", "/csv-import?art=anlagen", "/rechnungen"]) {
+      await open(page, path);
+      const leiste = page.locator("nav.tabs");
+      const { rollt, ausserhalb } = await leiste.evaluate((nav) => ({
+        rollt: nav.scrollWidth - nav.clientWidth,
+        ausserhalb: [...nav.children]
+          .filter((reiter) => {
+            const { left, right } = reiter.getBoundingClientRect();
+            return left < 0 || right > window.innerWidth;
+          })
+          .map((reiter) => reiter.textContent),
+      }));
+      expect(rollt, `${path}: Leiste rollt seitlich`).toBeLessThanOrEqual(0);
+      expect(ausserhalb, path).toEqual([]);
+    }
+  });
+
+  test.describe("mit Touch", () => {
+    test.use({ hasTouch: true, isMobile: true });
+
+    test("Zeitraumwahl bei 320 px: Monat, Zeitraum und Jahr stehen ganz in der Auswahl, die Pfeile bleiben 44 px breit (#2112)", async ({ page }) => {
+      const jahr = currentYear();
+      // September ist der längste Monatsname, „Ganzes Jahr“ der längste Zeitraum in Konten, Kontenblatt und BWA
+      for (const path of [
+        `/buchungen?jahr=${jahr}&monat=9`,
+        `/lohn?jahr=${jahr}&monat=9`,
+        `/konten?jahr=${jahr}&zeitraum=m9`,
+        `/auswertungen/bwa?jahr=${jahr}&zeitraum=m9`,
+        `/konten?jahr=${jahr}&zeitraum=jahr`,
+        `/konten/1200?jahr=${jahr}&zeitraum=jahr`,
+        `/auswertungen/bwa?jahr=${jahr}&zeitraum=jahr`,
+      ]) {
+        await open(page, path);
+        await page.evaluate(() => document.fonts.ready);
+        const wahl = page.locator(".page-head .zeitraum-wahl");
+        // Breite des gewählten Texts gegen den Platz zwischen den Innenabständen (rechts liegt der Pfeil der Auswahl)
+        const zuKnapp = await wahl.locator("select").evaluateAll((felder) =>
+          (felder as HTMLSelectElement[]).flatMap((feld) => {
+            const stil = getComputedStyle(feld);
+            const kontext = document.createElement("canvas").getContext("2d")!;
+            kontext.font = stil.font;
+            const text = feld.options[feld.selectedIndex]!.text;
+            const breite = Math.ceil(kontext.measureText(text).width);
+            const platz = feld.clientWidth - parseFloat(stil.paddingLeft) - parseFloat(stil.paddingRight);
+            return breite > platz ? [`${text}: ${breite} px Text, ${platz} px Platz`] : [];
+          }),
+        );
+        expect(zuKnapp, path).toEqual([]);
+        for (const pfeil of await wahl.getByRole("link").all()) expect((await pfeil.boundingBox())?.width, path).toBeGreaterThanOrEqual(44);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBeLessThanOrEqual(320);
+      }
+    });
+
+    test("Zeitraumwahl bei 320 px: Das Jahr weicht auch neben einem langen freien Zeitraum im Kontenblatt nicht (#2112)", async ({ page }) => {
+      const jahr = currentYear();
+      // Von–bis aus der BWA ist die längste Option; ohne Pfeile bleibt ihr Platz, das gesperrte Jahr muss trotzdem ganz stehen
+      await open(page, `/konten/1200?von=${jahr}-03-01&bis=${jahr}-05-15`);
+      await page.evaluate(() => document.fonts.ready);
+      const feld = page.locator(".page-head .zeitraum-wahl").getByRole("combobox", { name: "Jahr", exact: true });
+      await expect(feld).toBeDisabled();
+      const { breite, platz } = await feld.evaluate((element) => {
+        const auswahl = element as HTMLSelectElement;
+        const stil = getComputedStyle(auswahl);
+        const kontext = document.createElement("canvas").getContext("2d")!;
+        kontext.font = stil.font;
+        return {
+          breite: Math.ceil(kontext.measureText(auswahl.options[auswahl.selectedIndex]!.text).width),
+          platz: auswahl.clientWidth - parseFloat(stil.paddingLeft) - parseFloat(stil.paddingRight),
+        };
+      });
+      expect(platz, `${jahr}: ${breite} px Text`).toBeGreaterThanOrEqual(breite);
+    });
+  });
 });
+
+// Über 520 px reicht die Breite für die sechs Reiter des Archivs noch nicht überall: bis gut 760 px ohne und bis gut 1050 px mit
+// Seitenleiste. Ohne Nachrücken (#2112) muss die Leiste auch dort alle zeigen
+for (const breite of [600, 1024]) {
+  test(`Archiv bei ${breite} px: Die Reiter rollen nicht seitlich, der gewählte steht im Bild (#2112)`, async ({ page }) => {
+    await page.setViewportSize({ width: breite, height: 800 });
+    for (const ansicht of ["dateien", "buchungen"]) {
+      await open(page, `/archiv?ansicht=${ansicht}`);
+      const leiste = page.getByRole("navigation", { name: "Bereich wählen" });
+      const { rollt, gewaehlt } = await leiste.evaluate((nav) => {
+        const rahmen = nav.getBoundingClientRect();
+        const { left, right } = nav.querySelector('[aria-current="page"]')!.getBoundingClientRect();
+        return { rollt: nav.scrollWidth - nav.clientWidth, gewaehlt: left >= rahmen.left && right <= rahmen.right };
+      });
+      expect(rollt, `${ansicht}: Leiste rollt seitlich`).toBeLessThanOrEqual(0);
+      expect(gewaehlt, `${ansicht}: gewählter Reiter im Bild`).toBe(true);
+    }
+  });
+}
 
 test("Sprunglink führt zum Inhalt, Seitenwechsel per Tastatur setzt den Fokus auf den Inhalt", async ({ page }) => {
   await open(page, "/");
@@ -341,6 +495,7 @@ const FOCUS_PAGES = [
   "/fristen",
   "/einstellungen",
   "/einstellungen?bereich=export",
+  "/einstellungen?bereich=betrieb",
 ];
 
 for (const group of chunks(FOCUS_PAGES, GROUP)) {
@@ -466,8 +621,12 @@ test("Felder mit zustandsabhängigem Hinweis verweisen auf vorhandene Ziele: Zah
   await expect(zahlungsart).toHaveAccessibleDescription(/Jede Rechnung nimmt das jüngste Mandat/);
 });
 
-/** Kontrollkästchen und Optionsfelder, deren Hinweis im umschließenden `<label>` steht und damit zum Namen zählt */
-function hintsInCheckboxLabel(p: Page) {
+/**
+ * Kontrollkästchen und Optionsfelder mit Hinweis: Er steht nie im umschließenden `<label>` (sonst zählt er zum Namen) und
+ * folgt dem Label als `.field-hint`, auf den die Eingabe per `aria-describedby` zeigt (DESIGN.md, Felder). Ein Absatz oder
+ * `span` gleich hinter dem Label ohne diese Verknüpfung gilt als Hinweis, der es nicht ist.
+ */
+function checkboxHintProblems(p: Page) {
   return p.evaluate(() => {
     const where = (el: Element) =>
       `${el.tagName.toLowerCase()}[name=${el.getAttribute("name")}] „${(el.parentElement?.textContent ?? "").trim().slice(0, 40)}“`;
@@ -476,22 +635,34 @@ function hintsInCheckboxLabel(p: Page) {
       const ids = (input.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
       const inLabel = ids.filter((id) => labels.some((label) => label.contains(document.getElementById(id))));
       const hint = labels.some((label) => label.querySelector(".field-hint"));
-      return inLabel.length || hint ? [`${where(input)} trägt den Hinweis im Label (${inLabel.join(", ") || ".field-hint"})`] : [];
+      if (inLabel.length || hint) return [`${where(input)} trägt den Hinweis im Label (${inLabel.join(", ") || ".field-hint"})`];
+      return labels.flatMap((label) => {
+        const next = label.nextElementSibling;
+        if (!next || !["P", "SPAN"].includes(next.tagName) || next.classList.contains("banner") || !(next.textContent ?? "").trim()) return [];
+        const linked = next.id !== "" && ids.includes(next.id);
+        const text = (next.textContent ?? "").trim().slice(0, 40);
+        if (!next.classList.contains("field-hint") || !linked) {
+          return [`${where(input)}: Hinweis „${text}“ neben dem Label ist ${linked ? "kein .field-hint" : "nicht per aria-describedby verknüpft"}`];
+        }
+        // Einzug und Zeilenhöhe kommen aus .checkbox-hinted (styles.css)
+        return label.parentElement?.classList.contains("checkbox-hinted") ? [] : [`${where(input)}: Hinweis „${text}“ steht nicht in .checkbox-hinted`];
+      });
     });
   });
 }
 
 for (const group of chunks(PAGES, GROUP)) {
-  test(`Kein Hinweis im Label eines Kontrollkästchens: ${group.join(", ")}`, async ({ page }) => {
+  test(`Hinweis eines Kontrollkästchens: außerhalb des Labels, als .field-hint in .checkbox-hinted, verknüpft: ${group.join(", ")}`, async ({ page }) => {
     for (const path of group) {
       await open(page, path);
-      expect.soft(await hintsInCheckboxLabel(page), path).toEqual([]);
+      expect.soft(await checkboxHintProblems(page), path).toEqual([]);
     }
   });
 }
 
 test("Kontrollkästchen mit Hinweis: Der Name ist nur die Beschriftung, der Hinweis die Beschreibung, der Text schaltet um", async ({ page }) => {
   await open(page, "/einstellungen");
+  await firmaAufklappen(page);
   const faelle = [
     { name: "Kleinunternehmer nach § 19 UStG", hinweis: /^Rechnungen ohne Umsatzsteuer, keine Voranmeldung/ },
     { name: "Tageskurs statt USt-Umrechnungskurs (vom Finanzamt gestattet)", hinweis: /^Ohne Gestattung rechnet Haben Fremdwährung/ },
@@ -517,7 +688,9 @@ test.describe("Kontrollkästchen mit Hinweis am Handy", () => {
 
   // Auf Touchgeräten sind Felder und Zeilen mit Kästchen 44px hoch (DESIGN.md); der Hinweis darunter nimmt davon nichts weg
   test("Die Zeile mit dem Kästchen ist mindestens 44px hoch", async ({ page }) => {
-    await open(page, "/einstellungen");
+    // Am Handy zeigt /einstellungen nur die Liste der Bereiche
+    await open(page, "/einstellungen?bereich=firma");
+    await firmaAufklappen(page);
     for (const name of [
       "Kleinunternehmer nach § 19 UStG",
       "Tageskurs statt USt-Umrechnungskurs (vom Finanzamt gestattet)",
@@ -530,8 +703,75 @@ test.describe("Kontrollkästchen mit Hinweis am Handy", () => {
   });
 });
 
+test.describe("Touch-Ziele und Dialoge am Handy", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  // Jedes Kontrollkästchen und Optionsfeld mit Beschriftung ist ein label.checkbox mit 44px hoher Zeile (DESIGN.md, #2111);
+  // Markierfelder in Listen (.row-check) stehen ohne Label in ihrer Spalte und zählen nicht
+  for (const [i, gruppe] of chunks(PAGES, 12).entries()) {
+    test(`Kästchen und Optionsfelder sind 44px hoch, Teil ${i + 1}`, async ({ page }) => {
+      const zuKlein: string[] = [];
+      for (const path of gruppe) {
+        await open(page, path);
+        const funde = await page.evaluate(() =>
+          [...document.querySelectorAll("label")]
+            .filter((l) => l.querySelector("input[type=checkbox], input[type=radio]") && l.getClientRects().length > 0)
+            .map((l) => ({ hoehe: l.getBoundingClientRect().height, text: (l.textContent ?? "").trim().slice(0, 40) }))
+            .filter(({ hoehe }) => hoehe < 44),
+        );
+        zuKlein.push(...funde.map(({ hoehe, text }) => `${path}: „${text}“ ${Math.round(hoehe)}px`));
+      }
+      expect(zuKlein).toEqual([]);
+    });
+  }
+
+  /** Rollt mit dem Mausrad über dem sichtbaren Teil des Elements weit nach unten, mehr als es selbst rollen kann */
+  async function rollen(page: Page, ziel: Locator) {
+    const box = (await ziel.boundingBox())!;
+    const oben = Math.max(box.y, 0);
+    const unten = Math.min(box.y + box.height, page.viewportSize()!.height);
+    await page.mouse.move(box.x + box.width / 2, (oben + unten) / 2);
+    for (let i = 0; i < 8; i++) await page.mouse.wheel(0, 800);
+    // Chromium rollt erst in späteren Frames (navigation-rollen.spec.ts)
+    await page.evaluate(() => new Promise((fertig) => setTimeout(fertig, 500)));
+  }
+
+  /** Gegenprobe ohne Dialog: Dasselbe Rollen bewegt die Seite, sonst bewiese 0 danach nichts; dann zurück nach oben */
+  async function rollenGeht(page: Page) {
+    await rollen(page, page.locator("main"));
+    await expect.poll(() => page.evaluate(() => window.scrollY), { message: "Rollen bewegt die Seite ohne Dialog" }).toBeGreaterThan(0);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(0);
+  }
+
+  // Am Ende der Liste gibt der Inhalt eines Dialogs das Rollen nicht an die Seite dahinter weiter (overscroll-behavior, #2111)
+  test("Kontaktdialog: Rollen bis ans Ende bewegt die Seite dahinter nicht", async ({ page }) => {
+    await open(page, "/rechnungen/neu");
+    await rollenGeht(page);
+    await page.getByRole("combobox", { name: "Kunde", exact: true }).click();
+    await footerAction(page, "Neuen Kunden anlegen").click();
+    const dialog = page.getByRole("dialog", { name: "Neuen Kunden anlegen" });
+    await expect(dialog).toBeVisible();
+    const formular = dialog.locator("form");
+    await rollen(page, formular);
+    await expect.poll(() => formular.evaluate((f) => f.scrollTop)).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  });
+
+  test("Schnellsuche: Rollen über der Liste bewegt die Seite dahinter nicht", async ({ page }) => {
+    await open(page, "/rechnungen/neu");
+    await rollenGeht(page);
+    await page.getByRole("button", { name: "Suche", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Befehlspalette" });
+    await expect(dialog).toBeVisible();
+    await rollen(page, dialog.locator(".cmd-list"));
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  });
+});
+
 test("Kontrollkästchen mit Hinweis: Der Hinweis fluchtet mit dem Text der Beschriftung", async ({ page }) => {
   await open(page, "/einstellungen");
+  await firmaAufklappen(page);
   for (const name of [
     "Kleinunternehmer nach § 19 UStG",
     "Tageskurs statt USt-Umrechnungskurs (vom Finanzamt gestattet)",
@@ -550,6 +790,7 @@ test("Kontrollkästchen mit Hinweis: Der Hinweis fluchtet mit dem Text der Besch
 
 test("Kontrollkästchen mit Hinweis am Desktop: Die Zeile ist nur so hoch wie der Text", async ({ page }) => {
   await open(page, "/einstellungen");
+  await firmaAufklappen(page);
   for (const name of [
     "Kleinunternehmer nach § 19 UStG",
     "Tageskurs statt USt-Umrechnungskurs (vom Finanzamt gestattet)",
@@ -563,6 +804,7 @@ test("Kontrollkästchen mit Hinweis am Desktop: Die Zeile ist nur so hoch wie de
 
 test("Kontrollkästchen mit Hinweis: Ein Klick auf den Hinweis schaltet nicht um", async ({ page }) => {
   await open(page, "/einstellungen");
+  await firmaAufklappen(page);
   const name = "Tageskurs statt USt-Umrechnungskurs (vom Finanzamt gestattet)";
   const kasten = page.getByRole("checkbox", { name, exact: true });
   const vorher = await kasten.isChecked();
@@ -580,28 +822,34 @@ test("Rechnungsart: Der Hinweis erscheint nur bei Abschlags- und Schlussrechnung
   await expect(art).toHaveValue("");
   await expect(art).toHaveAccessibleDescription("");
   await art.selectOption("abschlag");
-  await expect(art).toHaveAccessibleDescription(/^Über einen Teil der Leistung/);
+  await expect(art).toHaveAccessibleDescription("Anzahlung vor Leistung oder Rechnung über eine bereits erbrachte Teilleistung.");
+  const teilleistung = page.getByRole("checkbox", { name: "Teilleistung bereits erbracht", exact: true });
+  await expect(teilleistung).not.toBeChecked();
+  await expect(teilleistung).toHaveAccessibleDescription(
+    "Umsatzsteuer entsteht bei Zahlungseingang; bei Soll-Versteuerung spätestens mit der Schlussleistung.",
+  );
+  await teilleistung.check();
+  await expect(teilleistung).toHaveAccessibleDescription("Bei Soll-Versteuerung entsteht die Umsatzsteuer mit der Teilleistung.");
   await art.selectOption("schluss");
+  await expect(teilleistung).toBeHidden();
   await expect(art).toHaveAccessibleDescription(/^Über die gesamte Leistung/);
   await art.selectOption("");
   await expect(art).toHaveAccessibleDescription("");
 });
 
-test("Feld in einer Zeile: „Konto“ steht links neben der Auswahl, nicht darüber", async ({ page }) => {
-  await open(page, "/bank");
-  const feld = page.locator(".field-inline", { has: page.getByLabel("Konto", { exact: true }) });
-  const name = await feld.locator(".field-label").boundingBox();
-  const auswahl = await feld.locator("select").boundingBox();
-  if (!name || !auswahl) throw new Error("Feld „Konto“ ohne Fläche");
-  expect(name.x + name.width, "Name links vom Feld").toBeLessThanOrEqual(auswahl.x);
-  expect(Math.abs(name.y + name.height / 2 - (auswahl.y + auswahl.height / 2)), "auf einer Höhe").toBeLessThan(12);
-});
+/** Eingeklappte Abschnitte aufklappen, etwa „Google Play und App Store“ auf der Seite Verbindungen (#1951); ein offener fällt aus der Auswahl */
+async function alleAufklappen(page: Page) {
+  const zu = page.locator("details:not([open]) > summary");
+  while ((await zu.count()) > 0) await zu.first().click();
+}
 
 /** Seiten mit dem Dateiwähler `FilePicker`; der Knopf daneben ist nur ein `span`, der Klick muss den Dialog selbst öffnen */
 const FILE_PICKER_PAGES = [
   "/dauerbelege/neu",
   "/csv-import?art=kontakte",
   "/einstellungen?bereich=bank",
+  // Google Play und App Store (#1951 aus den Einstellungen hierher)
+  "/bank/verbindungen",
   "/einstellungen?bereich=elster",
   "/archiv",
   "/archiv/auftrag/723bf34b-f8ab-48f0-b391-656af4b72a96",
@@ -610,6 +858,7 @@ const FILE_PICKER_PAGES = [
 test("Dateiwähler: Ein Klick auf „Datei wählen“ öffnet an jeder Stelle den Dialog und der Feldname benennt das Feld", async ({ page }) => {
   for (const path of FILE_PICKER_PAGES) {
     await open(page, path);
+    await alleAufklappen(page);
     const pickers = page.locator(".file-picker");
     expect(await pickers.count(), `${path} hat einen Dateiwähler`).toBeGreaterThan(0);
     for (let i = 0; i < (await pickers.count()); i++) {
@@ -619,6 +868,30 @@ test("Dateiwähler: Ein Klick auf „Datei wählen“ öffnet an jeder Stelle de
       expect(await input.evaluate((el: HTMLInputElement) => el.labels?.length ?? 0), `${path} Nr. ${i + 1}: Feldname`).toBeGreaterThan(0);
     }
   }
+});
+
+test("Dateiwähler: Der zugängliche Name enthält den sichtbaren Feldnamen (Label in Name, WCAG 2.5.3)", async ({ page }) => {
+  const pruefen = async (stelle: string) => {
+    const pickers = page.locator(".file-picker");
+    expect(await pickers.count(), `${stelle} hat einen Dateiwähler`).toBeGreaterThan(0);
+    for (let i = 0; i < (await pickers.count()); i++) {
+      const feld = pickers.nth(i).locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' field ')][1]");
+      const sichtbar = ((await feld.locator(".field-label").first().textContent()) ?? "").trim();
+      const maskiert = sichtbar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      await expect(pickers.nth(i).locator("input[type=file]"), `${stelle} Nr. ${i + 1}: „${sichtbar}“`).toHaveAccessibleName(new RegExp(maskiert, "i"));
+    }
+  };
+  for (const path of FILE_PICKER_PAGES) {
+    await open(page, path);
+    await alleAufklappen(page);
+    await pruefen(path);
+  }
+  // Accountable hat einen eigenen Upload, den die Seite erst nach der Wahl der Quelle zeigt
+  await open(page, "/archiv");
+  await page.getByRole("radio", { name: "Accountable", exact: true }).check();
+  // Der Upload dieser Quelle muss da sein; der andere Dateiwähler der Seite (Archiv) stünde sonst für ihn
+  await expect(page.getByLabel("Exportdatei (ZIP)")).toBeAttached();
+  await pruefen("/archiv (Accountable)");
 });
 
 test("Dateiwähler im Graph-Versand: Klick öffnet den Dialog, Hinweis gehört zum Eingabefeld", async ({ page }) => {
@@ -638,17 +911,17 @@ test("Dateiwähler im Graph-Versand: Klick öffnet den Dialog, Hinweis gehört z
 // Steuer nebeneinander; nichts läuft unter ein Feld, keine Zeile wird zehnmal so hoch wie am Desktop
 test("Kennzahlen der Voranmeldung am Handy: Bezeichnung über die volle Breite, nichts unter einem Feld", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await withTheme(page, "nacht");
+  await withTheme(page, "wald:dunkel");
   let gefunden = false;
   for (const candidate of [`/umsatzsteuer/${YEAR}-Q1`, `/umsatzsteuer/${YEAR}-03`, `/umsatzsteuer/${YEAR - 1}-03`, `/umsatzsteuer/${YEAR + 1}-03`]) {
     await open(page, candidate);
-    if (await page.getByRole("button", { name: "Manuell überschreiben" }).count()) {
+    if (await page.getByRole("button", { name: /^Werte von Hand ändern/ }).count()) {
       gefunden = true;
       break;
     }
   }
-  expect(gefunden, "Voranmeldung zum manuellen Überschreiben").toBe(true);
-  await page.getByRole("button", { name: "Manuell überschreiben" }).click();
+  expect(gefunden, "Voranmeldung zum Ändern von Hand").toBe(true);
+  await page.getByRole("button", { name: /^Werte von Hand ändern/ }).click();
   await expect(page.locator(".kz-row input").first()).toBeVisible();
 
   const probleme = await page.evaluate(() => {
@@ -679,4 +952,96 @@ test("Kennzahlen der Voranmeldung am Handy: Bezeichnung über die volle Breite, 
   expect(probleme).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   expect(await axe(page), "axe am Handy").toEqual([]);
+});
+
+test("Befehlspalette: Strg+K, Tastatursteuerung, Fokus-Rückgabe und axe hell, dunkel und am Handy", async ({ page }) => {
+  await withTheme(page, "wald");
+  await open(page, "/");
+
+  const uebersicht = page.getByRole("navigation", { name: "Hauptnavigation" }).getByRole("link", { name: "Übersicht" });
+  await uebersicht.focus();
+  await page.keyboard.press("Control+k");
+
+  const dialog = page.getByRole("dialog", { name: "Befehlspalette" });
+  await expect(dialog).toBeVisible();
+  const input = dialog.getByRole("combobox");
+  await expect(input).toBeFocused();
+
+  await input.fill("Rheinpixel");
+  const alle = dialog.getByRole("link", { name: "Alle anzeigen: Rechnungen" });
+  await expect(alle).toBeVisible();
+
+  const davor = await input.getAttribute("aria-activedescendant");
+  await page.keyboard.press("ArrowDown");
+  const danach = await input.getAttribute("aria-activedescendant");
+  expect(danach).toBeTruthy();
+  expect(danach).not.toBe(davor);
+
+  await page.keyboard.press("ArrowUp");
+  expect(await input.getAttribute("aria-activedescendant")).toBe(davor);
+
+  await page.keyboard.press("End");
+  const amEnde = await input.getAttribute("aria-activedescendant");
+  expect(amEnde).toBeTruthy();
+  expect(amEnde).not.toBe(davor);
+
+  await page.keyboard.press("Home");
+  expect(await input.getAttribute("aria-activedescendant")).toBe(davor);
+
+  // Aktionen (#1052) mit derselben Trefferzeile wie Seiten und Daten
+  await input.fill("neu");
+  await expect(dialog.getByRole("group", { name: "Aktionen" }).getByRole("option")).toHaveCount(3);
+  expect(await axe(page), "Befehlspalette mit Aktionen").toEqual([]);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(uebersicht).toBeFocused();
+
+  for (const theme of THEMES) {
+    await withTheme(page, theme);
+    await open(page, "/");
+    await page.keyboard.press("Control+k");
+    await expect(dialog).toBeVisible();
+    await input.fill("Rheinpixel");
+    await expect(alle).toBeVisible();
+    expect.soft(await axe(page), `Befehlspalette im Theme ${theme}`).toEqual([]);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await withTheme(page, "wald:dunkel");
+  await open(page, "/");
+  await page.keyboard.press("Control+k");
+  await expect(dialog).toBeVisible();
+  await input.fill("Rheinpixel");
+  await expect(alle).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await axe(page), "Befehlspalette am Handy").toEqual([]);
+  await input.fill("neu");
+  await expect(dialog.getByRole("group", { name: "Aktionen" }).getByRole("option")).toHaveCount(3);
+  expect(await axe(page), "Befehlspalette mit Aktionen am Handy").toEqual([]);
+});
+
+/* Review #1470: Die Aufklappköpfe (`.est-block > summary`) der Jahreserklärung am Handy: Titel und Kurztext überlappen nicht und ragen nicht aus ihrer Box */
+test("Jahreserklärung am Handy: Titel und Kurztext im Aufklappkopf überlappen nicht", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`/jahreserklaerung/${YEAR}`);
+  await page.waitForLoadState("networkidle");
+  const fehler = await page.evaluate(() =>
+    [...document.querySelectorAll(".est-block > summary")].flatMap((summary) => {
+      const kinder = [...summary.children] as HTMLElement[];
+      const probleme: string[] = [];
+      for (const kind of kinder)
+        if (kind.scrollWidth > kind.clientWidth + 1) probleme.push(`${kind.textContent}: Text ragt aus der Box (${kind.scrollWidth} > ${kind.clientWidth})`);
+      const boxen = kinder.map((k) => k.getBoundingClientRect());
+      for (let i = 0; i < boxen.length; i++)
+        for (let j = i + 1; j < boxen.length; j++) {
+          const a = boxen[i];
+          const b = boxen[j];
+          if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)
+            probleme.push(`${kinder[i].textContent} überlappt ${kinder[j].textContent}`);
+        }
+      return probleme;
+    }),
+  );
+  expect(fehler).toEqual([]);
 });
