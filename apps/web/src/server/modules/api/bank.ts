@@ -7,7 +7,7 @@ import { requestSchemas, responseSchemas } from "./schemas.ts";
 /*
  * Bank über die REST-API: Werkzeuge und KI-Assistenten lesen Konten und Umsätze (bank:lesen), lesen einen Kontoauszug
  * oder den Export eines Zahlungsdienstleisters ein (bank:einlesen) und ordnen einen Umsatz einem gebuchten Beleg, einer
- * Rechnung oder einer einfachen Direktbuchung zu (bank:zuordnen). Eingelesen wird über `importStatement` wie unter „CSV /
+ * Rechnung, einer einfachen Direktbuchung oder als Erlöse mit 19 % oder 7 % zu (bank:zuordnen). Eingelesen wird über `importStatement` wie unter „CSV /
  * CAMT importieren“, zugeordnet über `allocate` wie im Bankabgleich: dieselben Prüfungen, dieselbe Buchung. Aufteilen,
  * Skonto, Steuerzahlungen und das Aufheben einer Zuordnung bleiben in Haben.
  */
@@ -63,6 +63,15 @@ const transactionQuery = z
 
 const amount = z.number().int().optional().describe(`Betrag ${CENT}; ohne Angabe der ganze offene Teil des Umsatzes`);
 
+/*
+ * Erlöse ohne Rechnung, etwa die Zahlung eines Shop-Kunden, über die API nur mit 19 % oder 7 % im Inland. Steuerfreie und
+ * nicht steuerbare Umsätze (Ausfuhr, Reverse Charge, innergemeinschaftliche Lieferung), Gutscheine und Ausgaben ohne Beleg
+ * lehnt die API ab: Ein Werkzeug soll sie melden, nicht buchen; geklärt wird in Haben.
+ */
+const NUR_ERLOESE = "Über die API nur Erlöse (kategorie: erloese). Ausgaben ohne Beleg und andere Kategorien bitte in Haben buchen.";
+const NUR_INLAND =
+  "Über die API nur Erlöse mit 19 % (1900) oder 7 % (700). Ohne Umsatzsteuer (Ausland, Reverse Charge), Gutscheine und andere Sätze bitte in Haben klären.";
+
 /** Einfache Direktbuchungen ohne weitere Angaben; alle anderen Arten bleiben dem Bankabgleich in Haben vorbehalten */
 const DIREKT = ["privat", "geldtransit", "gebuehren"] as const;
 
@@ -73,6 +82,16 @@ const allocationIn = z
     z
       .object({
         kind: z.enum(DIREKT).describe("privat = Entnahme oder Einlage, geldtransit = Umbuchung zwischen eigenen Konten, gebuehren = Bankgebühr"),
+        amount,
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("kategorie").describe("Einnahme ohne Rechnung, wie „Direkt buchen › Einnahme oder Ausgabe“ in Haben"),
+        kategorie: z.literal("erloese", { error: NUR_ERLOESE }).describe("Über die API nur erloese (Erlöse aus Lieferungen und Leistungen)"),
+        steuersatz: z
+          .union([z.literal(1900), z.literal(700)], { error: NUR_INLAND })
+          .describe("1900 = 19 %, 700 = 7 %; im Betrag enthalten (brutto), Haben rechnet Netto und Umsatzsteuer"),
         amount,
       })
       .strict(),
@@ -192,7 +211,10 @@ async function allocateHandler(request: ApiRequest): Promise<ApiResult> {
   const vorher = await detailOut(transactionId);
   if (!vorher) return notFound(TRANSACTION_NOT_FOUND);
   const { amount: betrag, ...ziel } = input.data;
-  await allocate(request.actor, { ...ziel, transactionId, amount: betrag ?? vorher.open });
+  const amount = betrag ?? vorher.open;
+  // Erlöse wie „Direkt buchen“ in Haben: Kategorie und Steuersatz an der Zuordnung, Prüfung auf Kleinunternehmer im Monat
+  const target = ziel.kind === "kategorie" ? { kind: ziel.kind, kategorie: { kategorie: ziel.kategorie, steuersatz: ziel.steuersatz } } : ziel;
+  await allocate(request.actor, { ...target, transactionId, amount });
   return ok(await detailOut(transactionId));
 }
 
@@ -253,7 +275,9 @@ export const BANK_ROUTES: ApiRoute[] = [
     tag: "Bank",
     summary: "Umsatz zuordnen",
     description:
-      "Ordnet den Umsatz einem gebuchten Beleg, einer Rechnung oder einer einfachen Direktbuchung zu, wie der Bankabgleich in Haben; die Zuordnung " +
+      "Ordnet den Umsatz einem gebuchten Beleg, einer Rechnung, einer einfachen Direktbuchung oder als Erlöse 19 % oder 7 % (kind kategorie) zu, " +
+      "wie der Bankabgleich in Haben; ein negativer Betrag (Erstattung) mindert Erlöse und Umsatzsteuer. Andere Kategorien und Steuersätze lehnt " +
+      "die API mit 400 ab. Die Zuordnung " +
       "bucht sofort und fest. Das Recht bank:zuordnen ist nie vorbelegt. 422, wenn Betrag oder Vorzeichen nicht zum offenen Teil passen, der Beleg " +
       "nicht gebucht oder schon bezahlt ist. Aufheben, Aufteilen, Skonto und Steuerzahlungen bleiben in Haben.",
     requestBody: "BankAllocation",

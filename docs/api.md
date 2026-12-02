@@ -332,10 +332,20 @@ Mit `bank:zuordnen` ordnet es einen Umsatz zu, wie du im [Bankabgleich](bank.md)
 curl -s -X POST "$HABEN/bank/umsaetze/7f3e…/zuordnung" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{ "kind": "document", "documentId": "0c9a…" }'
 ```
 
-- `kind` ist `document` (gebuchter Beleg mit Zahlungsweg Bank), `invoice` (festgeschriebene Rechnung) oder eine einfache Direktbuchung: `privat` (Entnahme oder Einlage), `geldtransit` (Umbuchung zwischen eigenen Konten), `gebuehren`.
+- `kind` ist `document` (gebuchter Beleg mit Zahlungsweg Bank), `invoice` (festgeschriebene Rechnung), eine einfache Direktbuchung: `privat` (Entnahme oder Einlage), `geldtransit` (Umbuchung zwischen eigenen Konten), `gebuehren`, oder `kategorie` für Erlöse ohne Rechnung (siehe unten).
 - Ohne `amount` gilt der ganze offene Teil des Umsatzes; Beträge stehen in Cent mit dem Vorzeichen des Kontos.
 - Die Zuordnung bucht sofort und fest, mit dem Token als Akteur im Änderungsprotokoll. Das Recht ist bei keinem neuen Token vorbelegt.
 - Aufteilen, Skonto, Steuerzahlungen, Darlehen und das Aufheben einer Zuordnung bleiben in Haben.
+
+Erlöse ohne Rechnung, etwa die Zahlung eines Shop-Kunden im Konto von Shopify Payments oder PayPal, bucht ein Werkzeug wie [Direkt buchen › Einnahme oder Ausgabe](bank.md#auf-eine-kategorie-buchen) in Haben:
+
+```sh
+curl -s -X POST "$HABEN/bank/umsaetze/7f3e…/zuordnung" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{ "kind": "kategorie", "kategorie": "erloese", "steuersatz": 1900 }'
+```
+
+- Nur `kategorie` `erloese` mit `steuersatz` `1900` (19 %) oder `700` (7 %). Der Betrag ist brutto; Haben rechnet Netto und Umsatzsteuer und bucht sie im Monat der Zahlung, bei Ist und Soll, genau wie der Klick in Haben.
+- Ein negativer Umsatz (Erstattung an einen Kunden) mit demselben `kind` mindert Erlöse und Umsatzsteuer im Monat der Erstattung.
+- Alles andere lehnt die API mit `400` ab: `0` (Ausland, Reverse Charge, steuerfrei), andere Sätze, Ausgabekategorien. Solche Fälle, Gutscheine und Rückbuchungen soll das Werkzeug melden, nicht buchen; geklärt wird in Haben. Als Kleinunternehmer antwortet Haben mit `422`, weil es dann keine Umsatzsteuer gibt.
 
 ### Paperless-ngx
 

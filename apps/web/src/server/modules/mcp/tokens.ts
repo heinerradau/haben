@@ -59,7 +59,7 @@ export const TOKEN_SCOPE_LABELS: Record<TokenScope, string> = {
   "bank:lesen": "API: Konten und Bankumsätze lesen",
   "bank:einlesen":
     "API: Konten lesen, Kontoauszüge und Exporte von Zahlungsdienstleistern einlesen wie „CSV / CAMT importieren“ (ordnet nichts zu, bucht nichts)",
-  "bank:zuordnen": "API: Bankumsätze lesen und Belegen, Rechnungen oder Direktbuchungen zuordnen (bucht fest, ohne Klick in Haben)",
+  "bank:zuordnen": "API: Bankumsätze lesen und Belegen, Rechnungen, Direktbuchungen oder Erlösen 19 % / 7 % zuordnen (bucht fest, ohne Klick in Haben)",
 };
 
 /** Ein Recht schließt ein anderes mit ein: wer schreiben darf, darf auch lesen */
