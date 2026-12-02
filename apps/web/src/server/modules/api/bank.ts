@@ -1,14 +1,15 @@
 import { z } from "zod";
-import { allocate, listAccounts, listTransactions, transactionDetail } from "../bank/index.ts";
-import { notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
+import { allocate, importStatement, listAccounts, listTransactions, MAX_STATEMENT_SIZE, transactionDetail } from "../bank/index.ts";
+import { fail, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
 import type { ApiRoute } from "./routes.ts";
 import { requestSchemas, responseSchemas } from "./schemas.ts";
 
 /*
- * Bank über die REST-API: Werkzeuge und KI-Assistenten lesen Konten und Umsätze (bank:lesen) und ordnen einen Umsatz
- * einem gebuchten Beleg, einer Rechnung oder einer einfachen Direktbuchung zu (bank:zuordnen). Zugeordnet wird über
- * `allocate`, also mit denselben Prüfungen und derselben Buchung wie im Bankabgleich. Importieren, Aufteilen, Skonto,
- * Steuerzahlungen und das Aufheben einer Zuordnung bleiben in Haben.
+ * Bank über die REST-API: Werkzeuge und KI-Assistenten lesen Konten und Umsätze (bank:lesen), lesen einen Kontoauszug
+ * oder den Export eines Zahlungsdienstleisters ein (bank:einlesen) und ordnen einen Umsatz einem gebuchten Beleg, einer
+ * Rechnung oder einer einfachen Direktbuchung zu (bank:zuordnen). Eingelesen wird über `importStatement` wie unter „CSV /
+ * CAMT importieren“, zugeordnet über `allocate` wie im Bankabgleich: dieselben Prüfungen, dieselbe Buchung. Aufteilen,
+ * Skonto, Steuerzahlungen und das Aufheben einer Zuordnung bleiben in Haben.
  */
 
 const CENT = "in Cent, Vorzeichen wie auf dem Konto (Ausgang negativ)";
@@ -77,6 +78,58 @@ const allocationIn = z
       .strict(),
   ])
   .register(requestSchemas, { id: "BankAllocation" });
+
+const STATEMENT_MB = MAX_STATEMENT_SIZE / 1024 / 1024;
+
+/** Kontoauszug oder Export als multipart/form-data; das Konto ist Pflicht, ein Konto legt die API nie an */
+const statementIn = z
+  .object({
+    datei: z
+      .file()
+      .optional()
+      .describe(
+        `Kontoauszug (CSV der Bank, CAMT.053) oder Export eines Zahlungsdienstleisters (PayPal, Stripe, Shopify Payments, eBay, Etsy), höchstens ${STATEMENT_MB} MB; statt dessen auch im Feld file`,
+      ),
+    file: z.file().optional().describe("Wie datei, für Werkzeuge mit festem Feldnamen; nur eines von beiden"),
+    konto: z.uuid().describe("Konto aus GET /bank/konten, in das eingelesen wird; beim Export eines Zahlungsdienstleisters dessen Konto"),
+  })
+  .strict()
+  .refine((d) => d.datei !== undefined || d.file !== undefined, { message: "Die Datei fehlt: bitte im Feld datei (oder file) mitschicken.", path: ["datei"] })
+  .refine((d) => d.datei === undefined || d.file === undefined, {
+    message: "Eine Datei je Anfrage: bitte im Feld datei oder file, nicht beide.",
+    path: ["file"],
+  })
+  .register(requestSchemas, { id: "BankStatementUpload" });
+
+export const bankImportSchema = z
+  .object({
+    accountId: z.uuid(),
+    accountName: z.string(),
+    added: z.number().int().describe("Neu übernommene Umsätze"),
+    skipped: z.number().int().describe("Schon vorhandene Umsätze, nicht noch einmal angelegt (Dublettenprüfung wie in Haben)"),
+    warnings: z.array(z.string()).describe("Hinweise zur Datei, z. B. übersprungene ausstehende Zahlungen; wie in Haben nach dem Import"),
+    gap: z.string().nullable().describe("Lücke oder Abweichung zum Kontostand des vorigen Imports; null, wenn alles anschließt"),
+  })
+  .register(responseSchemas, { id: "BankImport" });
+
+/** Liest die Datei ein wie „CSV / CAMT importieren“ in Haben; was schon da ist, wird übersprungen */
+async function importHandler(request: ApiRequest): Promise<ApiResult> {
+  const input = validate(statementIn, request.body);
+  if ("failure" in input) return input.failure;
+  const datei = (input.data.datei ?? input.data.file)!;
+  const filename = datei.name || "import";
+  if (datei.size > MAX_STATEMENT_SIZE) return fail("payload_too_large", `${filename}: größer als ${STATEMENT_MB} MB.`);
+  if (!(await listAccounts()).some((a) => a.id === input.data.konto)) return notFound("Konto nicht gefunden.");
+  const result = await importStatement(request.actor, { bytes: new Uint8Array(await datei.arrayBuffer()), filename }, input.data.konto);
+  return ok({
+    accountId: result.accountId,
+    accountName: result.accountName,
+    added: result.added,
+    skipped: result.skipped,
+    warnings: result.warnings,
+    gap: result.gap,
+  });
+}
 
 async function listAccountsHandler(): Promise<ApiResult> {
   const accounts = await listAccounts();
@@ -152,6 +205,25 @@ export const BANK_ROUTES: ApiRoute[] = [
     summary: "Konten auflisten",
     responses: { 200: { schema: "BankAccountList", description: "Bankkonten und Konten von Zahlungsdienstleistern" } },
     handler: listAccountsHandler,
+  },
+  {
+    method: "POST",
+    path: "/bank/importe",
+    scope: "bank:einlesen",
+    tag: "Bank",
+    summary: "Kontoauszug oder Export einlesen",
+    description:
+      "Liest eine Datei ein wie „CSV / CAMT importieren“ in Haben: dieselben Formate, dieselbe Dublettenprüfung, dieselben Hinweise. Umsätze, die " +
+      "es im Konto schon gibt, werden übersprungen; dieselbe Datei zweimal legt nichts doppelt an. Ordnet nichts zu und bucht nichts. 422, wenn die " +
+      "Datei nicht zum Konto passt (andere IBAN, Export eines anderen Zahlungsdienstleisters, Kontoauszug in ein Konto eines Dienstleisters) oder " +
+      "Haben das Format nicht kennt.",
+    requestBody: "BankStatementUpload",
+    // Platz für die Felder und Grenzen des Formulars neben der größten Datei
+    multipartLimit: MAX_STATEMENT_SIZE + 1024 * 1024,
+    fileTypes: { mediaTypes: ["text/csv", "application/xml", "text/xml"], label: "keine CSV- oder CAMT-Datei" },
+    responses: { 200: { schema: "BankImport", description: "Eingelesen; was neu ist, was schon da war und was Haben dazu meldet" } },
+    errors: { 404: "Konto nicht gefunden" },
+    handler: importHandler,
   },
   {
     method: "GET",

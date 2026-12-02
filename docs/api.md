@@ -41,6 +41,7 @@ Es sind dieselben Tokens wie für die [KI-Assistenten](ki-assistenten.md); was e
 | `belege:aendern` | `GET /belege`, `GET /belege/{id}` und `PATCH /belege/{id}` |
 | `belege:buchen` | `GET /belege`, `GET /belege/{id}`, `POST /belege/{id}/buchung` und `POST /belege/{id}/storno` |
 | `bank:lesen` | `GET /bank/konten`, `GET /bank/umsaetze`, `GET /bank/umsaetze/{id}` |
+| `bank:einlesen` | dazu `POST /bank/importe` |
 | `bank:zuordnen` | dazu `POST /bank/umsaetze/{id}/zuordnung` |
 | `haben:lesen` | die Werkzeuge über [MCP](ki-assistenten.md) und in der REST-API nur `GET /geschaeft`, `GET /geschaeft/bereiche/{id}` |
 
@@ -50,7 +51,7 @@ Schreiben und anlegen schließen lesen ein. Ein Token ohne das nötige Recht bek
 
 - **Adresse:** `https://<deine Adresse>/api/v1`. Die Version steht im Pfad. Innerhalb von `v1` kommen höchstens Felder und Endpunkte dazu; ein Client sollte unbekannte Felder in Antworten deshalb übergehen. Was nicht mehr dazu passt, kommt als `v2`.
 - **Anmeldung:** Header `Authorization: Bearer hb_…`. Die Sitzung aus dem Browser reicht der API nicht, das Cookie zählt dort nicht.
-- **Format:** JSON mit `Content-Type: application/json`, höchstens 1 MB je Anfrage. Nur das Hochladen von Belegen nimmt `multipart/form-data`, mit der Grenze des Uploads unter Belege (20 MB je Datei).
+- **Format:** JSON mit `Content-Type: application/json`, höchstens 1 MB je Anfrage. Nur das Hochladen von Belegen und das Einlesen von Kontoauszügen nehmen `multipart/form-data`, mit der Grenze aus Haben (20 MB je Datei).
 - **Einheiten wie überall in Haben:** Beträge in ganzen Cent (`5712` = 57,12 €), Steuersätze in Basispunkten (`1900` = 19 %, `700` = 7 %, `0`), Mengen in Tausendsteln (`1000` = 1 Stück, `1500` = 1,5 Stunden), Datum als `JJJJ-MM-TT`. Bei Fremdwährung sind `net`, `tax` und `gross` in Euro umgerechnet, die Einzelpreise stehen in der Währung der Rechnung.
 - **Listen** haben `limit` (1 bis 500, Vorgabe 100) und `offset` und antworten mit `{ "data": […], "total": …, "limit": …, "offset": … }`.
 - **Grenze:** 120 Anfragen je Minute und Token, darüber `429` mit `Retry-After: 60`. Werkzeuge über MCP und die API zählen zusammen.
@@ -314,6 +315,17 @@ Der Storno ist eine Gegenbuchung; der Beleg bleibt gesperrt stehen, gelöscht wi
 
 Mit `bank:lesen` liest ein Werkzeug Konten und Umsätze. `GET /bank/umsaetze` zeigt ohne Angabe die noch offenen, die jüngsten zuerst (`status=offen|zugeordnet|alle`, `konto`, `suche`). `GET /bank/umsaetze/{id}` nennt dazu die bestehenden Zuordnungen und Habens Vorschläge für den offenen Teil, mit Begründung.
 
+Mit `bank:einlesen` liest es einen Kontoauszug oder den Export eines Zahlungsdienstleisters ein, wie du unter **CSV / CAMT importieren**:
+
+```sh
+curl -s -X POST "$HABEN/bank/importe" -H "Authorization: Bearer $TOKEN" -F konto=3a71… -F datei=@shopify-transaktionen.csv
+```
+
+- `konto` ist Pflicht, die ID aus `GET /bank/konten`; die API legt kein Konto an. Beim Export eines Zahlungsdienstleisters ist es das Konto dieses Dienstleisters.
+- Dieselben Formate, dieselbe [Dublettenprüfung](bank.md#dubletten) und dieselben Hinweise wie in Haben. Die Antwort nennt `added` (neu übernommen), `skipped` (schon vorhanden), `warnings` (z. B. übersprungene ausstehende PayPal-Zahlungen) und `gap` (Lücke zum vorigen Kontostand, sonst `null`). Dieselbe Datei zweimal legt nichts doppelt an.
+- Passt die Datei nicht zum Konto (andere IBAN, Export eines anderen Dienstleisters, Kontoauszug im Konto eines Dienstleisters) oder kennt Haben das Format nicht, antwortet die API mit `422` und der Meldung aus Haben; angelegt wird dann nichts.
+- Eine Vorschau ohne Übernahme gibt es nicht, auch nicht in Haben. Eingelesene Umsätze lassen sich nicht löschen; einlesen ordnet aber nichts zu und bucht nichts.
+
 Mit `bank:zuordnen` ordnet es einen Umsatz zu, wie du im [Bankabgleich](bank.md):
 
 ```sh
@@ -323,7 +335,7 @@ curl -s -X POST "$HABEN/bank/umsaetze/7f3e…/zuordnung" -H "Authorization: Bear
 - `kind` ist `document` (gebuchter Beleg mit Zahlungsweg Bank), `invoice` (festgeschriebene Rechnung) oder eine einfache Direktbuchung: `privat` (Entnahme oder Einlage), `geldtransit` (Umbuchung zwischen eigenen Konten), `gebuehren`.
 - Ohne `amount` gilt der ganze offene Teil des Umsatzes; Beträge stehen in Cent mit dem Vorzeichen des Kontos.
 - Die Zuordnung bucht sofort und fest, mit dem Token als Akteur im Änderungsprotokoll. Das Recht ist bei keinem neuen Token vorbelegt.
-- Importieren, Aufteilen, Skonto, Steuerzahlungen, Darlehen und das Aufheben einer Zuordnung bleiben in Haben.
+- Aufteilen, Skonto, Steuerzahlungen, Darlehen und das Aufheben einer Zuordnung bleiben in Haben.
 
 ### Paperless-ngx
 

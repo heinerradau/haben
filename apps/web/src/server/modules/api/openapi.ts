@@ -56,7 +56,7 @@ function errorResponses(route: ApiRoute): Record<string, unknown> {
   const bodyErrors = multipart
     ? {
         413: errorResponse(`Datei größer als ${MAX_DOCUMENT_MB} MB`),
-        415: errorResponse("Body nicht als multipart/form-data, oder die Datei ist kein PDF, Bild oder E-Rechnungs-XML"),
+        415: errorResponse(`Body nicht als multipart/form-data, oder die Datei ist ${route.fileTypes?.label ?? "kein PDF, Bild oder E-Rechnungs-XML"}`),
       }
     : { 413: errorResponse("Body größer als 1 MB"), 415: errorResponse("Body nicht als application/json") };
   const invalid = multipart ? "kein gültiges multipart/form-data (invalid_multipart)" : "kein JSON (invalid_json)";
@@ -86,7 +86,7 @@ function parameters(route: ApiRoute) {
 function requestBody(route: ApiRoute, schema: string) {
   if (!route.multipartLimit) return { required: true, content: { "application/json": { schema: { $ref: REF(schema) } } } };
   // Welche Dateien Haben annimmt; erkannt wird am Inhalt, der angegebene Typ ist nur ein Hinweis
-  const contentType = DOCUMENT_MEDIA_TYPES.join(", ");
+  const contentType = (route.fileTypes?.mediaTypes ?? DOCUMENT_MEDIA_TYPES).join(", ");
   const encoding = { datei: { contentType }, file: { contentType } };
   return { required: true, content: { "multipart/form-data": { schema: { $ref: REF(schema) }, encoding } } };
 }

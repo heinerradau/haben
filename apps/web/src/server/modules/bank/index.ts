@@ -33,6 +33,7 @@ export {
   createProviderAccount,
   providerAccountSchema,
   importStatement,
+  MAX_STATEMENT_SIZE,
   storeStatement,
   type ImportResult,
   invoiceLosses,

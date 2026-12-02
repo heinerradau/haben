@@ -33,6 +33,7 @@ import {
   createProviderAccount,
   providerAccountSchema,
   importStatement,
+  MAX_STATEMENT_SIZE,
   listAccounts,
   excludeAccount,
   excludeBlocker,
@@ -155,7 +156,7 @@ export const importStatements = createServerFn({ method: "POST" })
     const files = data.getAll("files").filter((f): f is File => f instanceof File);
     if (files.length === 0) throw new UserError("Keine Datei ausgewählt.");
     if (files.length > 50) throw new UserError("Höchstens 50 Dateien auf einmal.");
-    if (files.some((f) => f.size > 20 * 1024 * 1024)) throw new UserError("Eine Datei ist größer als 20 MB.");
+    if (files.some((f) => f.size > MAX_STATEMENT_SIZE)) throw new UserError(`Eine Datei ist größer als ${MAX_STATEMENT_SIZE / 1024 / 1024} MB.`);
     const accountId = z
       .uuid()
       .nullable()

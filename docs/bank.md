@@ -76,6 +76,8 @@ Beim Lesen gilt außerdem:
 3. Haben meldet je Datei „… neue Umsätze für …“ und wie viele schon vorhanden waren, dazu Hinweise und eine eventuelle Lücke.
 4. Links die offenen Umsätze durchgehen, rechts zuordnen.
 
+Ein eigenes Werkzeug oder ein KI-Agent liest dieselben Dateien über die [REST-API](api.md#bank) ein (`POST /bank/importe`, Recht `bank:einlesen`), mit derselben Dublettenprüfung und denselben Hinweisen; das Konto gibt es dabei immer ausdrücklich an.
+
 ### Konto
 
 Nennt die Datei eine IBAN (DKB, CAMT), legt Haben das Konto beim ersten Import automatisch an und ordnet spätere Importe darüber zu. Als Name dient der Kontoname aus der Datei oder „Konto …“ mit den letzten vier Ziffern der IBAN.

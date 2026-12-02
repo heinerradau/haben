@@ -103,6 +103,23 @@ describe("OpenAPI-Beschreibung der REST-API", () => {
     expect(status.description).toMatch(/Zu prüfen/);
   });
 
+  it("beschreibt das Einlesen von Kontoauszügen als multipart/form-data mit Konto und CSV oder CAMT", () => {
+    type Post = {
+      requestBody: { content: Record<string, { schema: { $ref: string }; encoding: Record<string, { contentType: string }> }> };
+      responses: object;
+    };
+    const post = (doc.paths["/bank/importe"] as Record<string, Post>).post!;
+    const form = post.requestBody.content["multipart/form-data"]!;
+    expect(form.schema.$ref).toBe("#/components/schemas/BankStatementUpload");
+    expect(form.encoding.datei!.contentType).toBe("text/csv, application/xml, text/xml");
+    expect(post).toMatchObject({ security: [{ token: ["bank:einlesen"] }] });
+    expect(Object.keys(post.responses)).toEqual(expect.arrayContaining(["200", "404", "413", "415", "422"]));
+    expect((post.responses as Record<string, { description: string }>)["415"]!.description).toMatch(/keine CSV- oder CAMT-Datei/);
+    const upload = doc.components.schemas.BankStatementUpload as { required?: string[]; properties: Record<string, unknown> };
+    expect(upload.required).toEqual(["konto"]);
+    expect(Object.keys(upload.properties).sort()).toEqual(["datei", "file", "konto"]);
+  });
+
   it("Listen haben Query-Parameter mit Grenzen", () => {
     const list = (doc.paths["/rechnungen"] as { get: { parameters: { name: string; in: string; schema: Record<string, unknown> }[] } }).get;
     const names = list.parameters.map((p) => p.name);

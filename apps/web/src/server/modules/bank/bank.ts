@@ -206,6 +206,9 @@ export interface ImportResult {
  * Importiert eine Kontoauszugsdatei. Bereits vorhandene Umsätze (gleicher Hash) werden übersprungen,
  * eine Lücke zum vorigen Import wird gemeldet.
  */
+/** Größte Datei beim Import, in der Oberfläche wie über die REST-API */
+export const MAX_STATEMENT_SIZE = 20 * 1024 * 1024;
+
 export async function importStatement(actor: string, file: { bytes: Uint8Array; filename: string }, accountId: string | null): Promise<ImportResult> {
   let statement;
   try {

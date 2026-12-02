@@ -39,6 +39,8 @@ export interface ApiRoute {
   requestBody?: string;
   /** Body als multipart/form-data statt JSON, höchstens so viele Bytes */
   multipartLimit?: number;
+  /** Bei multipart: welche Dateien der Endpunkt nimmt, für die OpenAPI-Beschreibung; ohne Angabe die eines Belegs */
+  fileTypes?: { mediaTypes: readonly string[]; label: string };
   /** Status → Name in responseSchemas (null: ohne Inhalt) und Beschreibung */
   responses: Record<number, { schema: string | null; description: string }>;
   /** Fehler, die nur dieser Endpunkt kennt: Status → Beschreibung */

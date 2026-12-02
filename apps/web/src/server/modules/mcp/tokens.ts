@@ -39,6 +39,7 @@ export const TOKEN_SCOPES = [
   "belege:aendern",
   "belege:buchen",
   "bank:lesen",
+  "bank:einlesen",
   "bank:zuordnen",
 ] as const;
 export type TokenScope = (typeof TOKEN_SCOPES)[number];
@@ -56,6 +57,8 @@ export const TOKEN_SCOPE_LABELS: Record<TokenScope, string> = {
   "belege:aendern": "API: Belege lesen und Belege ändern, die noch „Zu prüfen“ sind (Kategorie, Beträge, § 13b)",
   "belege:buchen": "API: Belege lesen, fertig geprüfte Belege buchen und gebuchte stornieren (schreibt fest, ohne Klick in Haben)",
   "bank:lesen": "API: Konten und Bankumsätze lesen",
+  "bank:einlesen":
+    "API: Konten lesen, Kontoauszüge und Exporte von Zahlungsdienstleistern einlesen wie „CSV / CAMT importieren“ (ordnet nichts zu, bucht nichts)",
   "bank:zuordnen": "API: Bankumsätze lesen und Belegen, Rechnungen oder Direktbuchungen zuordnen (bucht fest, ohne Klick in Haben)",
 };
 
@@ -67,6 +70,7 @@ const IMPLIED: Partial<Record<TokenScope, TokenScope>> = {
   "belege:auslesen": "belege:lesen",
   "belege:aendern": "belege:lesen",
   "belege:buchen": "belege:lesen",
+  "bank:einlesen": "bank:lesen",
   "bank:zuordnen": "bank:lesen",
 };
 
