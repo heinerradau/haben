@@ -632,6 +632,12 @@ test("Beleg am Handy: Beträge sind auch mit 16 px Schrift ganz zu lesen", async
         (felder as HTMLInputElement[]).filter((f) => f.scrollWidth > f.clientWidth + 1).map((f) => `${f.value}: ${f.scrollWidth} > ${f.clientWidth}`),
       );
 
+  // Untereinander scrollt das Belegbild mit; blieb es oben stehen, deckte es die Felder zu und fing den Klick ab
+  await handy.locator(".amount-row").getByLabel("Netto", { exact: true }).click();
+  await handy.evaluate(() => window.scrollBy(0, 400));
+  const bild = await handy.locator(".doc-editor > .doc-image").boundingBox();
+  expect(bild?.y ?? 0, "Belegbild scrollt mit der Seite nach oben").toBeLessThan(0);
+
   await handy.getByLabel("Kategorie").selectOption("wareneinkauf");
   await handy.locator(".amount-row").getByLabel("Netto", { exact: true }).fill("500,00");
   await handy.locator(".amount-row").getByLabel("Vorsteuer", { exact: true }).fill("95,00");

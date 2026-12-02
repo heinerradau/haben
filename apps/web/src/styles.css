@@ -486,11 +486,15 @@ a.table-row:hover { background: var(--ground); color: var(--ink); }
 }
 
 /* Rechnungseditor */
-/* Belegansicht so hoch wie das Fenster unter dem stehenden Seitenkopf; bleibt beim Scrollen des Formulars darunter stehen */
+/* Belegansicht so hoch wie das Fenster unter dem stehenden Seitenkopf; neben dem Formular bleibt sie beim Scrollen stehen */
 :root { --viewer-height: calc(100dvh - var(--below-head) - 32px); }
-.editor-grid > .doc-preview, .editor-grid > .doc-image { position: sticky; top: calc(var(--below-head) + 16px); }
 .editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (max-width: 1200px) { .editor-grid { grid-template-columns: minmax(0, 1fr); } }
+/* Der Beleg bleibt nur neben dem Formular stehen; darüber (Handy, Fenster bis 1200 px) deckte er beim Scrollen das
+   Formular zu und fing die Klicks ab. Wie upstream 0eef6c35 (firsttris/haben#1118) */
+@media (min-width: 1201px) {
+  .editor-grid > .doc-preview, .editor-grid > .doc-image { position: sticky; top: calc(var(--below-head) + 16px); }
+}
 /* Vorschau der Belegeditoren (#357): angeheftet als zweite Spalte, sonst hat das Formular die volle Breite. Die
    Mindestbreiten sind FORM_MIN_WIDTH und PREVIEW_MIN_WIDTH aus lib/vorschau.ts; darunter bietet der Editor kein Anheften an */
 /* clip statt hidden: kein Scrollbereich, die Vorschau bleibt sticky; die Fahrt von rechts zieht die Seite nicht in die Breite */
