@@ -553,10 +553,20 @@ export async function reconciliation() {
   const businessRows = figures.filter((v) => !v.neutral);
   // Ohne Einzelzahlungen können selbst bereits vollständig bezahlte sevDesk-Rechnungen mehrere Monate betreffen.
   // Gesperrt ist jedes Jahr, in das eine solche Zahlung fallen kann: bis zum Ausgleich, ohne Ausgleichsdatum alle.
+  // Altbelege aus dem Belegimport, datiert vor dem ersten Beleg einer abgerufenen Buchhaltung (Lexware Office, sevDesk …):
+  // Ab dem Wechsel ordnet diese jeden Zahlungseingang einem Beleg zu, auch zu einer alten Rechnung. Ein Altbeleg ohne
+  // Zahlungsangabe sperrt deshalb nur bis zum Jahr des Wechsels, nicht jedes spätere Jahr.
+  const successorStart = classified.filter((v) => v.source !== "import").reduce<string | null>((min, v) => (min === null || v.date < min ? v.date : min), null);
+  const coveredBySuccessor = (v: { source: LegacySource; date: string }, year: number) =>
+    v.source === "import" && successorStart !== null && v.date < successorStart && year > Number(successorStart.slice(0, 4));
   const vatIssueOf = (year: number) => {
     if (versteuerung !== "ist") return null;
-    if (businessRows.some((v) => v.direction === "einnahme" && unclearFrom(v, String(year)))) {
+    const unclear = businessRows.filter((v) => v.direction === "einnahme" && unclearFrom(v, String(year)) && !coveredBySuccessor(v, year));
+    if (unclear.some((v) => v.source !== "import")) {
       return "sevDesk-Zahlungshistorie unvollständig: Der Ist-Monatsabgleich ist bis zur Klärung der Einzelzahlungen gesperrt.";
+    }
+    if (unclear.length > 0) {
+      return "Zahlungshistorie der übernommenen Altbelege unvollständig: Der Ist-Monatsabgleich ist bis zur Klärung der Zahlungen gesperrt.";
     }
     return null;
   };
