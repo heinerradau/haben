@@ -2857,6 +2857,20 @@
       "when": 1796240924584,
       "tag": "0407_geschaeftsbereiche_fork_trigger",
       "breakpoints": true
+    },
+    {
+      "idx": 408,
+      "version": "7",
+      "when": 1797381500196,
+      "tag": "0408_laufende_kosten_von_hand",
+      "breakpoints": true
+    },
+    {
+      "idx": 409,
+      "version": "7",
+      "when": 1797381505871,
+      "tag": "0409_laufende_kosten_von_hand_trigger",
+      "breakpoints": true
     }
   ]
 }

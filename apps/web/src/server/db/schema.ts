@@ -5441,6 +5441,24 @@ export const businessContactNames = pgTable("business_contact_names", {
 });
 
 /**
+ * Laufende Kosten von Hand für die Auswertung „Geschäftsbereiche“: Posten ohne Beleg (etwa die feste Überweisung aufs
+ * Privatkonto oder geschätzter Sprit) und Korrekturen an Posten aus den Belegen (neuer Preis, 0 = gekündigt). Der Name
+ * ersetzt einen Posten gleichen Namens aus den Belegen. Einstellung der Auswertung: frei änderbar, jede Änderung steht
+ * im Änderungsprotokoll.
+ */
+export const businessFixedItems = pgTable("business_fixed_items", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  name: text("name").notNull().unique(),
+  /** Monatsbetrag brutto in Cent, so wie er abgeht; 0 = läuft nicht mehr */
+  monatlichCent: integer("monatlich_cent").notNull(),
+  /** Kurz, warum der Betrag von Hand kommt, etwa „Schätzung“ oder „gekündigt“ */
+  hinweis: text("hinweis"),
+  /** Reihenfolge der Liste */
+  position: integer("position").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
  * Warenbestand der Auswertung „Geschäftsbereiche“: was auf Lager liegt, was es gekostet hat und zu welchem Preis es
  * realistisch verkauft wird. Eine selbst gepflegte Schätzung, keine Inventur: frei änderbar, jede Änderung steht im
  * Änderungsprotokoll.

@@ -43,7 +43,9 @@ export function BereichslisteCard({ liste, offen }: { liste: Bereichsliste; offe
           Jeder Bereich hat einen Namen, einen Zweig ({BEREICH_ZWEIGE.join(", ")}) und Regeln. Eine Regel passt, wenn das Feld (
           {BEREICH_REGEL_FELDER.join(", ")}) das Muster enthält; Groß- und Kleinschreibung sind egal. „richtung“ beschränkt eine Regel auf „einnahme“ oder
           „ausgabe“, ein höherer „rang“ gewinnt, sonst das längere Muster. Mit „laufend“: true zählt ein Bereich zu den laufenden Kosten (Abos, Internet,
-          Versicherungen). Ein Bereich, der aus der Liste verschwindet, verliert seine Regeln und Zuordnungen von Hand.
+          Versicherungen). Unter „laufendVonHand“ stehen laufende Kosten ohne Beleg oder mit neuem Preis: „name“, „monatlichCent“ und ein „hinweis“; ein Name
+          wie bei einem Anbieter aus den Belegen ersetzt dessen Monatsbetrag, 0 heißt gekündigt. Ein Bereich, der aus der Liste verschwindet, verliert seine
+          Regeln und Zuordnungen von Hand.
         </p>
         <Field label="Liste (JSON)">
           {(control) => (
