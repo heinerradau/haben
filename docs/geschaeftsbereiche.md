@@ -73,9 +73,9 @@ Manches geht jeden Monat ab, ohne dass es einen Beleg gibt, etwa die feste Über
 ```json
 {
   "laufendVonHand": [
-    { "name": "Überweisung an mich", "monatlichCent": 30000, "hinweis": "fest" },
-    { "name": "Claude (KI)", "monatlichCent": 9000, "hinweis": "neuer Preis" },
-    { "name": "ClawBox (KI-Abo)", "monatlichCent": 0, "hinweis": "gekündigt" }
+    { "name": "Überweisung aufs Privatkonto", "monatlichCent": 30000, "hinweis": "fest" },
+    { "name": "Zeichenprogramm", "monatlichCent": 2400, "hinweis": "neuer Preis" },
+    { "name": "Cloud-Speicher", "monatlichCent": 0, "hinweis": "gekündigt" }
   ]
 }
 ```

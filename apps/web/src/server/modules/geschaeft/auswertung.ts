@@ -204,10 +204,15 @@ function fixkostenAusBelegen(
  */
 function mitPostenVonHand(ausBelegen: readonly FixkostenPosten[], vonHand: readonly FesterPosten[]): FixkostenPosten[] {
   const handNachName = new Map(vonHand.map((h) => [h.name.toLowerCase(), h]));
+  // Steht ein Name in mehreren laufenden Bereichen, gilt der Betrag von Hand nur einmal: beim ersten Posten
+  const schonErsetzt = new Set<string>();
   const ersetzt = ausBelegen.flatMap((p): FixkostenPosten[] => {
-    const hand = handNachName.get(p.kontakt.toLowerCase());
+    const name = p.kontakt.toLowerCase();
+    const hand = handNachName.get(name);
     if (!hand) return [p];
-    return hand.monatlichCent === 0 ? [] : [{ ...p, monatlich: hand.monatlichCent, quelle: "hand", hinweis: hand.hinweis }];
+    if (hand.monatlichCent === 0 || schonErsetzt.has(name)) return [];
+    schonErsetzt.add(name);
+    return [{ ...p, monatlich: hand.monatlichCent, quelle: "hand", hinweis: hand.hinweis }];
   });
   const ausBelegenNamen = new Set(ausBelegen.map((p) => p.kontakt.toLowerCase()));
   const neu = vonHand

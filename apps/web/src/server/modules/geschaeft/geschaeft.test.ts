@@ -265,6 +265,28 @@ describe.skipIf(!testDatabaseUrl)("Geschäftsbereiche (Postgres)", () => {
     ).rejects.toThrow(/„Sprit“ steht doppelt/);
     await expect(geschaeft.speichereBereichsliste(actor, { bereiche: [], laufendVonHand: [{ name: "Sprit", monatlichCent: -1 }] })).rejects.toThrow();
 
+    // Derselbe Name in zwei laufenden Bereichen: der Betrag von Hand zählt nur einmal
+    await geschaeft.speichereBereichsliste(actor, {
+      bereiche: [
+        ...liste.bereiche,
+        { name: "Abos", zweig: "gemeinsam", laufend: true, regeln: [{ feld: "kategorie", muster: "Lizenzen", richtung: "ausgabe" }] },
+        { name: "Speicher", zweig: "gemeinsam", laufend: true, regeln: [{ feld: "text", muster: "Speicher", richtung: "ausgabe", rang: 10 }] },
+      ],
+      laufendVonHand: [{ name: "Zeichenprogramm", monatlichCent: 20_00 }],
+    });
+    await beleg({
+      direction: "ausgabe",
+      type: "purchaseinvoice",
+      date: "2026-02-15",
+      net: 5_00,
+      contact: "Zeichenprogramm",
+      items: ["Speicher"],
+      categories: [{ name: "Lizenzen und Konzessionen", net: 5_00 }],
+    });
+    const zweiBereiche = (await geschaeft.geschaeftUebersicht()).fixkosten!;
+    expect(zweiBereiche.posten.filter((p) => p.kontakt === "Zeichenprogramm")).toHaveLength(1);
+    expect(zweiBereiche.monatlich).toBe(20_00 + 33);
+
     // Ohne laufende Bereiche zählen die Posten von Hand allein
     await geschaeft.speichereBereichsliste(actor, { ...liste, laufendVonHand: [{ name: "Überweisung an mich", monatlichCent: 300_00 }] });
     expect((await geschaeft.geschaeftUebersicht()).fixkosten).toMatchObject({ monatlich: 300_00, summe: 0 });

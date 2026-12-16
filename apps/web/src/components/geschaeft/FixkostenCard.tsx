@@ -33,7 +33,10 @@ export function FixkostenCard({ uebersicht }: { uebersicht: GeschaeftUebersicht 
       name: p.kontakt || "Ohne Namen",
       cents: p.monatlich,
       hinweis: hinweisZu(p),
-      titel: `${p.kontakt}: ${euro(p.monatlich)} im Monat, ${euro(p.summe)} in zwölf Monaten`,
+      titel:
+        p.monate > 0
+          ? `${p.kontakt}: ${euro(p.monatlich)} im Monat, ${euro(p.summe)} in zwölf Monaten`
+          : `${p.kontakt}: ${euro(p.monatlich)} im Monat, ohne Beleg`,
     })),
     ...(klein.length > 0
       ? [

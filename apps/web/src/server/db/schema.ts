@@ -5442,7 +5442,7 @@ export const businessContactNames = pgTable("business_contact_names", {
 
 /**
  * Laufende Kosten von Hand für die Auswertung „Geschäftsbereiche“: Posten ohne Beleg (etwa die feste Überweisung aufs
- * Privatkonto oder geschätzter Sprit) und Korrekturen an Posten aus den Belegen (neuer Preis, 0 = gekündigt). Der Name
+ * Privatkonto) und Korrekturen an Posten aus den Belegen (neuer Preis, 0 = gekündigt). Der Name
  * ersetzt einen Posten gleichen Namens aus den Belegen. Einstellung der Auswertung: frei änderbar, jede Änderung steht
  * im Änderungsprotokoll.
  */

@@ -69,7 +69,7 @@ export const geschaeftSchema = z
         ),
       })
       .nullable()
-      .describe("Abos und laufende Verträge der letzten zwölf vollen Monate und Posten von Hand; null ohne beides"),
+      .describe("Abos und laufende Verträge der letzten zwölf vollen Monate und Posten von Hand; null ohne laufende Bereiche und ohne Posten von Hand"),
     waren: z.object({
       stand: z.string().nullable().describe("Wann die Warenliste zuletzt gespeichert wurde; null ohne Liste"),
       summe: wareOut.omit({ name: true }),

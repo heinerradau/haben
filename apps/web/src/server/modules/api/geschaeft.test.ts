@@ -61,6 +61,7 @@ describe.skipIf(!testDatabaseUrl)("REST-API /api/v1/geschaeft (Postgres)", () =>
         { name: "Online-Shop", zweig: "eigenes", regeln: [{ feld: "nummer", muster: "SHOP", richtung: "einnahme" }] },
         { name: "Werbung", zweig: "gemeinsam", regeln: [{ feld: "kontakt", muster: "Meta Platforms", richtung: "ausgabe" }] },
       ],
+      laufendVonHand: [{ name: "Überweisung aufs Privatkonto", monatlichCent: 300_00, hinweis: "fest" }],
     });
     await geschaeft.speichereWarenliste(actor, {
       waren: [{ name: "Poster", stueck: 10, einkaufCent: 200, preisCent: 900, ladenpreisCent: 2500, verkauft: 4 }],
@@ -82,6 +83,13 @@ describe.skipIf(!testDatabaseUrl)("REST-API /api/v1/geschaeft (Postgres)", () =>
     expect(g.kunden.fremdes).toEqual([{ kontakt: "Theater Musterstadt", einnahmen: 100_000, posten: 1 }]);
     expect(g.waren.summe).toEqual({ stueck: 10, verkauft: 4, einkauf: 2_000, wert: 9_000, wertDirekt: 25_000 });
     expect(g.waren.waren[0]).toMatchObject({ name: "Poster", stueck: 10 });
+    expect(g.laufendeKosten).toEqual({
+      von: "2025-05",
+      bis: "2026-04",
+      summe: 0,
+      monatlich: 300_00,
+      posten: [{ name: "Überweisung aufs Privatkonto", bereichId: null, summe: 0, monate: 0, monatlich: 300_00, quelle: "hand", hinweis: "fest" }],
+    });
 
     // Ein Bereich: Kontakte unter Klartext-Namen, auf Wunsch nur eines Jahres
     const werbung = g.bereiche.find((b) => b.name === "Werbung")!;
