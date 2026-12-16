@@ -226,10 +226,70 @@ describe.skipIf(!testDatabaseUrl)("Geschäftsbereiche (Postgres)", () => {
       // Zeichenprogramm: der mittlere der drei Monate; Wolkenspeicher einmal im Jahr: ein Zwölftel
       monatlich: 10_00 + 33,
       posten: [
-        { kontakt: "Zeichenprogramm", bereichId: abos.id, summe: 32_00, monate: 3, monatlich: 10_00 },
-        { kontakt: "Wolkenspeicher", bereichId: abos.id, summe: 4_00, monate: 1, monatlich: 33 },
+        { kontakt: "Zeichenprogramm", bereichId: abos.id, summe: 32_00, monate: 3, monatlich: 10_00, quelle: "belege", hinweis: null },
+        { kontakt: "Wolkenspeicher", bereichId: abos.id, summe: 4_00, monate: 1, monatlich: 33, quelle: "belege", hinweis: null },
       ],
     });
+
+    // Von Hand: neuer Preis, gekündigt, Zahlung ohne Beleg
+    await geschaeft.speichereBereichsliste(actor, {
+      ...(await geschaeft.exportiereBereichsliste()),
+      laufendVonHand: [
+        { name: "zeichenprogramm", monatlichCent: 90_00, hinweis: "neuer Preis" },
+        { name: "Wolkenspeicher", monatlichCent: 0 },
+        { name: "Überweisung an mich", monatlichCent: 300_00, hinweis: "fest" },
+      ],
+    });
+    expect((await geschaeft.exportiereBereichsliste()).laufendVonHand).toEqual([
+      { name: "zeichenprogramm", monatlichCent: 90_00, hinweis: "neuer Preis" },
+      { name: "Wolkenspeicher", monatlichCent: 0 },
+      { name: "Überweisung an mich", monatlichCent: 300_00, hinweis: "fest" },
+    ]);
+    const vonHand = (await geschaeft.geschaeftUebersicht()).fixkosten!;
+    expect(vonHand.monatlich).toBe(390_00);
+    expect(vonHand.summe).toBe(32_00);
+    expect(vonHand.posten).toEqual([
+      { kontakt: "Überweisung an mich", bereichId: null, summe: 0, monate: 0, monatlich: 300_00, quelle: "hand", hinweis: "fest" },
+      { kontakt: "Zeichenprogramm", bereichId: abos.id, summe: 32_00, monate: 3, monatlich: 90_00, quelle: "hand", hinweis: "neuer Preis" },
+    ]);
+    const [protokoll] = await sql`select count(*)::int as n from audit_log where table_name = 'business_fixed_items' and actor = ${actor}`;
+    expect(protokoll!.n).toBe(3);
+    await expect(
+      geschaeft.speichereBereichsliste(actor, {
+        bereiche: [],
+        laufendVonHand: [
+          { name: "Sprit", monatlichCent: 1 },
+          { name: "sprit", monatlichCent: 2 },
+        ],
+      }),
+    ).rejects.toThrow(/„Sprit“ steht doppelt/);
+    await expect(geschaeft.speichereBereichsliste(actor, { bereiche: [], laufendVonHand: [{ name: "Sprit", monatlichCent: -1 }] })).rejects.toThrow();
+
+    // Derselbe Name in zwei laufenden Bereichen: der Betrag von Hand zählt nur einmal
+    await geschaeft.speichereBereichsliste(actor, {
+      bereiche: [
+        ...liste.bereiche,
+        { name: "Abos", zweig: "gemeinsam", laufend: true, regeln: [{ feld: "kategorie", muster: "Lizenzen", richtung: "ausgabe" }] },
+        { name: "Speicher", zweig: "gemeinsam", laufend: true, regeln: [{ feld: "text", muster: "Speicher", richtung: "ausgabe", rang: 10 }] },
+      ],
+      laufendVonHand: [{ name: "Zeichenprogramm", monatlichCent: 20_00 }],
+    });
+    await beleg({
+      direction: "ausgabe",
+      type: "purchaseinvoice",
+      date: "2026-02-15",
+      net: 5_00,
+      contact: "Zeichenprogramm",
+      items: ["Speicher"],
+      categories: [{ name: "Lizenzen und Konzessionen", net: 5_00 }],
+    });
+    const zweiBereiche = (await geschaeft.geschaeftUebersicht()).fixkosten!;
+    expect(zweiBereiche.posten.filter((p) => p.kontakt === "Zeichenprogramm")).toHaveLength(1);
+    expect(zweiBereiche.monatlich).toBe(20_00 + 33);
+
+    // Ohne laufende Bereiche zählen die Posten von Hand allein
+    await geschaeft.speichereBereichsliste(actor, { ...liste, laufendVonHand: [{ name: "Überweisung an mich", monatlichCent: 300_00 }] });
+    expect((await geschaeft.geschaeftUebersicht()).fixkosten).toMatchObject({ monatlich: 300_00, summe: 0 });
 
     await geschaeft.speichereBereichsliste(actor, liste);
     expect((await geschaeft.geschaeftUebersicht()).fixkosten).toBeNull();

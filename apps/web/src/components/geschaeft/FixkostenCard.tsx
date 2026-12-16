@@ -1,5 +1,5 @@
 import { kacheln } from "@haben/core";
-import type { GeschaeftUebersicht } from "../../server/modules/geschaeft/index.ts";
+import type { Fixkosten, GeschaeftUebersicht } from "../../server/modules/geschaeft/index.ts";
 import { euro } from "./euro.ts";
 
 /*
@@ -17,6 +17,12 @@ const HOEHE = 46;
 /** Kleinere Anteile stehen zusammen in einer Kachel, sonst passt kein Text hinein */
 const KLEIN = 0.03;
 
+/** Wie der Monatsbetrag zustande kommt, in ein paar Worten */
+function hinweisZu(p: Fixkosten["posten"][number]): string {
+  if (p.quelle === "hand") return p.hinweis || "von Hand";
+  return p.monate >= 9 ? "jeden Monat" : p.monate >= 3 ? `seit ${p.monate} Monaten` : "aufs Jahr verteilt";
+}
+
 export function FixkostenCard({ uebersicht }: { uebersicht: GeschaeftUebersicht }) {
   const { fixkosten } = uebersicht;
   if (!fixkosten || fixkosten.monatlich <= 0) return null;
@@ -26,8 +32,11 @@ export function FixkostenCard({ uebersicht }: { uebersicht: GeschaeftUebersicht 
     ...gross.map((p) => ({
       name: p.kontakt || "Ohne Namen",
       cents: p.monatlich,
-      hinweis: p.monate >= 9 ? "jeden Monat" : p.monate >= 3 ? `seit ${p.monate} Monaten` : "aufs Jahr verteilt",
-      titel: `${p.kontakt}: ${euro(p.monatlich)} im Monat, ${euro(p.summe)} in zwölf Monaten`,
+      hinweis: hinweisZu(p),
+      titel:
+        p.monate > 0
+          ? `${p.kontakt}: ${euro(p.monatlich)} im Monat, ${euro(p.summe)} in zwölf Monaten`
+          : `${p.kontakt}: ${euro(p.monatlich)} im Monat, ohne Beleg`,
     })),
     ...(klein.length > 0
       ? [
@@ -77,7 +86,8 @@ export function FixkostenCard({ uebersicht }: { uebersicht: GeschaeftUebersicht 
       </div>
       <p className="small muted" style={{ margin: 0 }}>
         Je größer die Fläche, desto mehr kostet der Anbieter im Monat. Beträge mit Umsatzsteuer, so wie sie abgebucht werden, aus den Belegen von{" "}
-        {monatName(fixkosten.von)} bis {monatName(fixkosten.bis)}. Was jährlich abgerechnet wird, ist auf zwölf Monate verteilt.
+        {monatName(fixkosten.von)} bis {monatName(fixkosten.bis)}. Was jährlich abgerechnet wird, ist auf zwölf Monate verteilt. Posten ohne Beleg und neue
+        Preise stehen in der Liste der Bereiche unter „laufendVonHand“.
       </p>
     </section>
   );

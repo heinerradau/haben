@@ -743,6 +743,20 @@
       "function": "public.haben_reject_truncate()"
     },
     {
+      "table": "public.business_fixed_items",
+      "name": "business_fixed_items_audit",
+      "enabled": "O",
+      "definition": "CREATE TRIGGER business_fixed_items_audit AFTER INSERT OR DELETE OR UPDATE ON public.business_fixed_items FOR EACH ROW EXECUTE FUNCTION public.haben_audit()",
+      "function": "public.haben_audit()"
+    },
+    {
+      "table": "public.business_fixed_items",
+      "name": "business_fixed_items_no_truncate",
+      "enabled": "O",
+      "definition": "CREATE TRIGGER business_fixed_items_no_truncate BEFORE TRUNCATE ON public.business_fixed_items FOR EACH STATEMENT EXECUTE FUNCTION public.haben_reject_truncate()",
+      "function": "public.haben_reject_truncate()"
+    },
+    {
       "table": "public.business_stock_items",
       "name": "business_stock_items_audit",
       "enabled": "O",

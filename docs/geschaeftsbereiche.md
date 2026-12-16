@@ -29,7 +29,7 @@ Oben steht der **Geldfluss**: links die Bereiche, die Geld gebracht haben, recht
 
 Darunter folgen:
 
-- **Was jeden Monat abgeht:** die laufenden Kosten im Monatsschnitt der letzten zwölf vollen Monate, je Bereich und Kontakt. Gezählt werden Bereiche, die in der Liste `"laufend": true` tragen, etwa Abos, Internet und Versicherungen.
+- **Was jeden Monat abgeht:** die laufenden Kosten im Monatsschnitt der letzten zwölf vollen Monate, je Bereich und Kontakt. Gezählt werden Bereiche, die in der Liste `"laufend": true` tragen, etwa Abos, Internet und Versicherungen, dazu die [laufenden Kosten von Hand](#laufende-kosten-von-hand).
 - **Dein eigenes Geschäft:** was du über die Jahre hineingesteckt und zurückbekommen hast, als zwei aufsteigende Linien, dazu der Wert der Ware auf Lager.
 - **Wer bezahlt hat:** die größten Kontakte nach Einnahmen, getrennt nach eigenem Geschäft und Arbeit für andere.
 - **Alle Zahlen als Tabellen:** Zweige und Bereiche je Jahr zum Nachschlagen.
@@ -65,6 +65,22 @@ Bereiche und Regeln bearbeitest du unter **Bereiche und Regeln bearbeiten** als 
   ]
 }
 ```
+
+## Laufende Kosten von Hand
+
+Manches geht jeden Monat ab, ohne dass es einen Beleg gibt, etwa die feste Überweisung aufs Privatkonto. Und ein Abo kann teurer werden oder gekündigt sein, bevor die Belege es zeigen. Dafür gibt es in der Liste `laufendVonHand`:
+
+```json
+{
+  "laufendVonHand": [
+    { "name": "Überweisung aufs Privatkonto", "monatlichCent": 30000, "hinweis": "fest" },
+    { "name": "Zeichenprogramm", "monatlichCent": 2400, "hinweis": "neuer Preis" },
+    { "name": "Cloud-Speicher", "monatlichCent": 0, "hinweis": "gekündigt" }
+  ]
+}
+```
+
+Der Betrag steht in Cent, mit Umsatzsteuer, so wie er abgeht. Heißt ein Posten wie ein Anbieter unter „Was jeden Monat abgeht“, ersetzt er dessen Monatsbetrag; `0` nimmt ihn heraus. Andere Namen kommen als eigene Posten dazu. Der Hinweis steht in der Kachel.
 
 Die Liste wird als Ganzes gespeichert. Ein Bereich mit gleichem Namen bleibt derselbe; ein Bereich, der aus der Liste verschwindet, verliert seine Regeln und seine Zuordnungen von Hand. Jede Änderung steht im Änderungsprotokoll.
 

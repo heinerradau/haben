@@ -13,7 +13,7 @@ import {
 } from "@haben/core";
 import { asc, ne, sql } from "drizzle-orm";
 import { db, schema } from "../../db/index.ts";
-import { ladeBereiche, ladeKontaktNamen, ladeZuordnungen } from "./bereiche.ts";
+import { type FesterPosten, ladeBereiche, ladeFestePosten, ladeKontaktNamen, ladeZuordnungen } from "./bereiche.ts";
 
 /*
  * Auswertung nach Geschäftsbereichen über den archivierten Altbestand (lexoffice_vouchers): Nettobeträge nach
@@ -90,7 +90,7 @@ export interface GeschaeftUebersicht {
   fixkosten: Fixkosten | null;
 }
 
-/** Laufende Kosten der letzten zwölf vollen Monate, aus den Bereichen mit `laufend` */
+/** Laufende Kosten der letzten zwölf vollen Monate, aus den Bereichen mit `laufend` und den Posten von Hand */
 export interface Fixkosten {
   /** Erster und letzter Monat des Zeitraums, JJJJ-MM */
   von: string;
@@ -105,7 +105,8 @@ export interface Fixkosten {
 
 export interface FixkostenPosten {
   kontakt: string;
-  bereichId: string;
+  /** null bei einem Posten von Hand ohne Beleg */
+  bereichId: string | null;
   /** Gezahlt in den zwölf Monaten, brutto */
   summe: number;
   /** In so vielen der zwölf Monate wurde gezahlt */
@@ -115,6 +116,9 @@ export interface FixkostenPosten {
    * Nachzahlung und ein Abo, das erst seit Kurzem läuft, den Betrag nicht verzerren; sonst ein Zwölftel der Jahressumme.
    */
   monatlich: number;
+  /** „hand“: Monatsbetrag aus „laufendVonHand“ statt aus den Belegen */
+  quelle: "belege" | "hand";
+  hinweis: string | null;
 }
 
 /** Name eines Postens in der Auswertung: der Klartext-Name des Kontakts, bei Sammelkontakten die Kategorie */
@@ -136,18 +140,38 @@ function monatDavor(monat: string, n: number): string {
 
 /**
  * Was regelmäßig abgeht: Ausgaben der Bereiche mit `laufend` in den zwölf vollen Monaten vor dem Monat des jüngsten
- * Belegs, je Kontakt. null ohne solche Bereiche oder ohne Belege.
+ * Belegs, je Kontakt, dazu die Posten von Hand. null ohne beides. `heute` (JJJJ-MM-TT) setzt den Zeitraum, wenn es
+ * keine Belege gibt.
  */
-function fixkosten(posten: readonly ZugeordneterPosten[], bereiche: readonly Geschaeftsbereich[], namen: readonly KontaktName[]): Fixkosten | null {
+function fixkosten(
+  posten: readonly ZugeordneterPosten[],
+  bereiche: readonly Geschaeftsbereich[],
+  namen: readonly KontaktName[],
+  vonHand: readonly FesterPosten[],
+  heute: string,
+): Fixkosten | null {
   const laufend = new Set(bereiche.filter((b) => b.laufend).map((b) => b.id));
   const juengster =
     posten
       .map((p) => p.datum)
       .sort()
       .at(-1) ?? "";
-  if (laufend.size === 0 || !juengster) return null;
-  const bis = monatDavor(juengster.slice(0, 7), 1);
+  if ((laufend.size === 0 || !juengster) && vonHand.length === 0) return null;
+  const bis = monatDavor((juengster || heute).slice(0, 7), 1);
   const von = monatDavor(bis, 11);
+  const ausBelegen = laufend.size > 0 ? fixkostenAusBelegen(posten, laufend, namen, von, bis) : [];
+  const liste = mitPostenVonHand(ausBelegen, vonHand).sort((a, b) => b.monatlich - a.monatlich || a.kontakt.localeCompare(b.kontakt, "de"));
+  return { von, bis, summe: liste.reduce((s, e) => s + e.summe, 0), monatlich: liste.reduce((s, e) => s + e.monatlich, 0), posten: liste };
+}
+
+/** Je Kontakt der laufenden Bereiche: gezahlt im Zeitraum und der übliche Monatsbetrag */
+function fixkostenAusBelegen(
+  posten: readonly ZugeordneterPosten[],
+  laufend: ReadonlySet<string>,
+  namen: readonly KontaktName[],
+  von: string,
+  bis: string,
+): FixkostenPosten[] {
   const jeKontakt = new Map<string, { kontakt: string; bereichId: string; jeMonat: Map<string, number> }>();
   for (const p of posten) {
     const monat = p.datum.slice(0, 7);
@@ -158,20 +182,43 @@ function fixkosten(posten: readonly ZugeordneterPosten[], bereiche: readonly Ges
     eintrag.jeMonat.set(monat, (eintrag.jeMonat.get(monat) ?? 0) + (p.brutto ?? p.netto));
     jeKontakt.set(key, eintrag);
   }
-  const liste = [...jeKontakt.values()]
-    .map((e): FixkostenPosten => {
-      const betraege = [...e.jeMonat.values()];
-      const summe = betraege.reduce((s, b) => s + b, 0);
-      return {
-        kontakt: e.kontakt,
-        bereichId: e.bereichId,
-        summe,
-        monate: betraege.length,
-        monatlich: betraege.length >= 3 ? median(betraege) : Math.round(summe / 12),
-      };
-    })
-    .sort((a, b) => b.monatlich - a.monatlich || a.kontakt.localeCompare(b.kontakt, "de"));
-  return { von, bis, summe: liste.reduce((s, e) => s + e.summe, 0), monatlich: liste.reduce((s, e) => s + e.monatlich, 0), posten: liste };
+  return [...jeKontakt.values()].map((e) => {
+    const betraege = [...e.jeMonat.values()];
+    const summe = betraege.reduce((s, b) => s + b, 0);
+    return {
+      kontakt: e.kontakt,
+      bereichId: e.bereichId,
+      summe,
+      monate: betraege.length,
+      monatlich: betraege.length >= 3 ? median(betraege) : Math.round(summe / 12),
+      quelle: "belege",
+      hinweis: null,
+    };
+  });
+}
+
+/**
+ * Posten von Hand: Ein gleichnamiger Posten aus den Belegen (Groß- und Kleinschreibung egal) bekommt den Monatsbetrag
+ * von Hand oder fällt bei 0 weg; die übrigen kommen als eigene Posten dazu. Für Abos, deren Preis sich geändert hat
+ * oder die gekündigt sind, bevor die Belege es zeigen, und für Zahlungen ohne Beleg.
+ */
+function mitPostenVonHand(ausBelegen: readonly FixkostenPosten[], vonHand: readonly FesterPosten[]): FixkostenPosten[] {
+  const handNachName = new Map(vonHand.map((h) => [h.name.toLowerCase(), h]));
+  // Steht ein Name in mehreren laufenden Bereichen, gilt der Betrag von Hand nur einmal: beim ersten Posten
+  const schonErsetzt = new Set<string>();
+  const ersetzt = ausBelegen.flatMap((p): FixkostenPosten[] => {
+    const name = p.kontakt.toLowerCase();
+    const hand = handNachName.get(name);
+    if (!hand) return [p];
+    if (hand.monatlichCent === 0 || schonErsetzt.has(name)) return [];
+    schonErsetzt.add(name);
+    return [{ ...p, monatlich: hand.monatlichCent, quelle: "hand", hinweis: hand.hinweis }];
+  });
+  const ausBelegenNamen = new Set(ausBelegen.map((p) => p.kontakt.toLowerCase()));
+  const neu = vonHand
+    .filter((h) => h.monatlichCent > 0 && !ausBelegenNamen.has(h.name.toLowerCase()))
+    .map((h): FixkostenPosten => ({ kontakt: h.name, bereichId: null, summe: 0, monate: 0, monatlich: h.monatlichCent, quelle: "hand", hinweis: h.hinweis }));
+  return [...ersetzt, ...neu];
 }
 
 export interface Kunde {
@@ -204,16 +251,23 @@ async function zugeordnetePosten(): Promise<{
   bereiche: Geschaeftsbereich[];
   regelnJeBereich: Map<string, number>;
   namen: KontaktName[];
+  festePosten: FesterPosten[];
 }> {
-  const [{ bereiche, regeln }, vonHand, posten, namen] = await Promise.all([ladeBereiche(), ladeZuordnungen(), ladePosten(), ladeKontaktNamen()]);
+  const [{ bereiche, regeln }, vonHand, posten, namen, festePosten] = await Promise.all([
+    ladeBereiche(),
+    ladeZuordnungen(),
+    ladePosten(),
+    ladeKontaktNamen(),
+    ladeFestePosten(),
+  ]);
   const regelnJeBereich = new Map<string, number>();
   for (const regel of regeln) regelnJeBereich.set(regel.bereichId, (regelnJeBereich.get(regel.bereichId) ?? 0) + 1);
-  return { posten: postenZuordnen(posten, bereiche, regeln, vonHand), bereiche, regelnJeBereich, namen };
+  return { posten: postenZuordnen(posten, bereiche, regeln, vonHand), bereiche, regelnJeBereich, namen, festePosten };
 }
 
 /** Summen je Jahr für alle Bereiche und Zweige */
 export async function geschaeftUebersicht(): Promise<GeschaeftUebersicht> {
-  const { posten, bereiche, regelnJeBereich, namen } = await zugeordnetePosten();
+  const { posten, bereiche, regelnJeBereich, namen, festePosten } = await zugeordnetePosten();
   const auswertung = bereicheAuswerten(posten, bereiche);
   const zweigVon = new Map(bereiche.map((b) => [b.id, b.zweig]));
   const quellen = { hand: 0, regel: 0, offen: 0 };
@@ -230,7 +284,7 @@ export async function geschaeftUebersicht(): Promise<GeschaeftUebersicht> {
     gesamt: auswertung.gesamt,
     quellen,
     kunden: { eigenes: groessteKunden(posten, zweigVon, "eigenes", namen), fremdes: groessteKunden(posten, zweigVon, "fremdes", namen) },
-    fixkosten: fixkosten(posten, bereiche, namen),
+    fixkosten: fixkosten(posten, bereiche, namen, festePosten, new Date().toISOString()),
   };
 }
 

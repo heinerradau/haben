@@ -41,10 +41,36 @@ export const bereichslisteSchema = z.object({
     )
     .max(500, "Höchstens 500 Klartext-Namen.")
     .default([]),
+  /**
+   * Laufende Kosten von Hand: Posten ohne Beleg (etwa die feste Überweisung aufs Privatkonto) und Korrekturen an
+   * Posten aus den Belegen. Ein Name, der einem Posten aus den Belegen gleicht, ersetzt dessen Monatsbetrag; 0 heißt,
+   * er läuft nicht mehr.
+   */
+  laufendVonHand: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1, "Ein Posten von Hand braucht einen Namen.").max(80, "Der Name eines Postens darf höchstens 80 Zeichen lang sein."),
+        monatlichCent: z
+          .number({ error: "Der Monatsbetrag ist eine Zahl in Cent." })
+          .int("Der Monatsbetrag ist eine ganze Zahl in Cent.")
+          .min(0, "Der Monatsbetrag ist nicht negativ.")
+          .max(10_000_000, "Der Monatsbetrag ist zu groß."),
+        hinweis: z.string().trim().max(120, "Ein Hinweis darf höchstens 120 Zeichen lang sein.").nullish(),
+      }),
+    )
+    .max(100, "Höchstens 100 Posten von Hand.")
+    .default([]),
 });
 
 export type Bereichsliste = z.output<typeof bereichslisteSchema>;
 export type BereichslisteInput = z.input<typeof bereichslisteSchema>;
+
+/** Ein laufender Posten von Hand, wie ihn die Auswertung liest */
+export interface FesterPosten {
+  name: string;
+  monatlichCent: number;
+  hinweis: string | null;
+}
 
 export interface GeladeneBereiche {
   bereiche: Geschaeftsbereich[];
@@ -72,11 +98,18 @@ export async function ladeKontaktNamen(): Promise<KontaktName[]> {
   return zeilen.map((z) => ({ muster: z.muster, name: z.name }));
 }
 
+/** Laufende Posten von Hand, in der Reihenfolge der Liste */
+export async function ladeFestePosten(): Promise<FesterPosten[]> {
+  const zeilen = await db.select().from(schema.businessFixedItems).orderBy(asc(schema.businessFixedItems.position), asc(schema.businessFixedItems.createdAt));
+  return zeilen.map((z) => ({ name: z.name, monatlichCent: z.monatlichCent, hinweis: z.hinweis }));
+}
+
 /** Die gespeicherte Liste in der Form von `bereichslisteSchema`, zum Sichern und Bearbeiten */
 export async function exportiereBereichsliste(): Promise<Bereichsliste> {
-  const [{ bereiche, regeln }, namen] = await Promise.all([ladeBereiche(), ladeKontaktNamen()]);
+  const [{ bereiche, regeln }, namen, festePosten] = await Promise.all([ladeBereiche(), ladeKontaktNamen(), ladeFestePosten()]);
   return {
     namen,
+    laufendVonHand: festePosten.map((p) => ({ name: p.name, monatlichCent: p.monatlichCent, ...(p.hinweis ? { hinweis: p.hinweis } : {}) })),
     bereiche: bereiche.map((b) => ({
       name: b.name,
       zweig: b.zweig,
@@ -92,9 +125,10 @@ export async function exportiereBereichsliste(): Promise<Bereichsliste> {
  */
 export async function speichereBereichsliste(actor: string, input: BereichslisteInput): Promise<{ bereiche: number; regeln: number }> {
   const liste = bereichslisteSchema.parse(input);
-  const namen = liste.bereiche.map((b) => b.name.toLowerCase());
-  const doppelt = namen.find((name, index) => namen.indexOf(name) !== index);
-  if (doppelt) throw new GeschaeftsbereichError(`Der Bereich „${liste.bereiche[namen.indexOf(doppelt)]!.name}“ steht doppelt in der Liste.`);
+  const doppelterBereich = ersterDoppelterName(liste.bereiche.map((b) => b.name));
+  if (doppelterBereich) throw new GeschaeftsbereichError(`Der Bereich „${doppelterBereich}“ steht doppelt in der Liste.`);
+  const doppelterPosten = ersterDoppelterName(liste.laufendVonHand.map((p) => p.name));
+  if (doppelterPosten) throw new GeschaeftsbereichError(`Der Posten „${doppelterPosten}“ steht doppelt unter „laufendVonHand“.`);
 
   return withActor(actor, async (tx) => {
     const vorhandene = await tx.select().from(schema.businessAreas);
@@ -129,10 +163,22 @@ export async function speichereBereichsliste(actor: string, input: Bereichsliste
     }
     await tx.delete(schema.businessContactNames);
     if (liste.namen.length > 0) await tx.insert(schema.businessContactNames).values(liste.namen.map((n, position) => ({ ...n, position })));
+    await tx.delete(schema.businessFixedItems);
+    if (liste.laufendVonHand.length > 0)
+      await tx
+        .insert(schema.businessFixedItems)
+        .values(liste.laufendVonHand.map((p, position) => ({ name: p.name, monatlichCent: p.monatlichCent, hinweis: p.hinweis ?? null, position })));
     if (behalten.length > 0) await tx.delete(schema.businessAreas).where(notInArray(schema.businessAreas.id, behalten));
     else await tx.delete(schema.businessAreas);
     return { bereiche: behalten.length, regeln };
   });
+}
+
+/** Der erste Name, der (ohne Groß- und Kleinschreibung) doppelt vorkommt, in der Schreibweise seines ersten Auftretens */
+function ersterDoppelterName(namen: readonly string[]): string | undefined {
+  const klein = namen.map((n) => n.toLowerCase());
+  const index = klein.findIndex((n, i) => klein.indexOf(n) !== i);
+  return index < 0 ? undefined : namen[klein.indexOf(klein[index]!)];
 }
 
 /** Ordnet einen archivierten Beleg von Hand einem Bereich zu; `bereichId` null hebt die Zuordnung auf (die Regeln gelten wieder) */

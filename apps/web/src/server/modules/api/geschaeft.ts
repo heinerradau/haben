@@ -59,15 +59,17 @@ export const geschaeftSchema = z
         posten: z.array(
           z.object({
             name: z.string().describe("Klartext-Name des Anbieters"),
-            bereichId: z.uuid(),
+            bereichId: z.uuid().nullable().describe("null bei einem Posten von Hand ohne Beleg"),
             summe: z.number().int(),
             monate: z.number().int().describe("In so vielen der zwölf Monate wurde gezahlt"),
             monatlich: z.number().int().describe("Üblicher Monatsbetrag, brutto in Cent"),
+            quelle: z.enum(["belege", "hand"]).describe("hand: Monatsbetrag von Hand eingetragen (laufendVonHand)"),
+            hinweis: z.string().nullable().describe("Hinweis zum Posten von Hand"),
           }),
         ),
       })
       .nullable()
-      .describe("Abos und laufende Verträge der letzten zwölf vollen Monate; null ohne solche Bereiche"),
+      .describe("Abos und laufende Verträge der letzten zwölf vollen Monate und Posten von Hand; null ohne laufende Bereiche und ohne Posten von Hand"),
     waren: z.object({
       stand: z.string().nullable().describe("Wann die Warenliste zuletzt gespeichert wurde; null ohne Liste"),
       summe: wareOut.omit({ name: true }),
@@ -124,7 +126,15 @@ async function geschaeftHandler(): Promise<ApiResult> {
       bis: u.fixkosten.bis,
       summe: u.fixkosten.summe,
       monatlich: u.fixkosten.monatlich,
-      posten: u.fixkosten.posten.map((p) => ({ name: p.kontakt, bereichId: p.bereichId, summe: p.summe, monate: p.monate, monatlich: p.monatlich })),
+      posten: u.fixkosten.posten.map((p) => ({
+        name: p.kontakt,
+        bereichId: p.bereichId,
+        summe: p.summe,
+        monate: p.monate,
+        monatlich: p.monatlich,
+        quelle: p.quelle,
+        hinweis: p.hinweis,
+      })),
     },
     waren: { stand: lager.stand, summe, waren: lager.waren.map((w) => ware(w.name, wareSumme(w))) },
   });
