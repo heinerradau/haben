@@ -544,6 +544,7 @@ curl -s -X POST "$HABEN/bank/umsaetze/7f3e…/zuordnung" -H "Authorization: Bear
 
 - Nur `kategorie` `erloese` mit `steuersatz` `1900` (19 %) oder `700` (7 %). Der Betrag ist brutto; Haben rechnet Netto und Umsatzsteuer und bucht sie im Monat der Zahlung, bei Ist und Soll, genau wie der Klick in Haben.
 - Ein negativer Umsatz (Erstattung an einen Kunden) mit demselben `kind` mindert Erlöse und Umsatzsteuer im Monat der Erstattung.
+- Gutschriften ohne Rechnung und ohne Umsatzsteuer, etwa den Cashback der Bank, ordnet `{ "kind": "sonstigeEinnahme" }` zu (ohne `kategorie` und `steuersatz`): Bank an „Sonstige betriebliche Erträge“ (SKR04 4830, SKR03 8603), ohne Umsatzsteuer, wie die gleichnamige Kategorie unter [Direkt buchen](bank.md#auf-eine-kategorie-buchen). Als Kleinunternehmer antwortet Haben mit `422`.
 - Alles andere lehnt die API mit `400` ab: `0` (Ausland, Reverse Charge, steuerfrei), andere Sätze, Ausgabekategorien. Solche Fälle, Gutscheine und Rückbuchungen soll das Werkzeug melden, nicht buchen; geklärt wird in Haben. Als Kleinunternehmer antwortet Haben mit `422`, weil es dann keine Umsatzsteuer gibt.
 
 ## Bankumsätze

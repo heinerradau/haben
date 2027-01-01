@@ -37,6 +37,9 @@ export function kategorieAngabe(wahl: KategorieWahl, accounts: readonly OwnAccou
 }
 
 // Erlöse mit 19 % vorbelegt, als Kleinunternehmer ohne; nicht steuerbare Einnahme und Ausgaben immer ohne (#1131)
+/** Einnahmekategorien ohne Umsatzsteuer und ohne Steuersatzfeld */
+const ohneUmsatzsteuer = (kategorie: DirektKategorie) => kategorie === "nichtSteuerbar" || kategorie === "sonstigeEinnahme";
+
 const steuersatzFuer = (options: KategorieOptionen, kategorie: DirektKategorie) => (kategorie === "erloese" && !options.kleinunternehmer ? 1900 : 0);
 
 /** Vorbelegung nach Richtung: ein Eingang ist meist eine Einnahme, ein Ausgang eine Ausgabe */
@@ -47,11 +50,11 @@ export function kategorieWahlFuer(options: KategorieOptionen, amount: number): K
 
 /**
  * Die Kategorien zur Auswahl: erst die Einnahmen, dann die Ausgaben in ihren Gruppen. Kleinunternehmer bekommen die nicht
- * steuerbare Einnahme nicht angeboten; eine schon gewählte (gelernter Vorschlag) bleibt sichtbar, sonst zeigte das Feld
+ * steuerbare und die sonstige betriebliche Einnahme nicht angeboten; eine schon gewählte (gelernter Vorschlag) bleibt sichtbar, sonst zeigte das Feld
  * „Erlöse“ (#1131). Den Stand am Tag der Zahlung prüft der Server.
  */
 export function kategorieAngebot(options: KategorieOptionen, gewaehlt: DirektKategorie): { value: string; label: string }[] {
-  const angeboten = options.kategorien.filter((k) => !(options.kleinunternehmer && k.value === "nichtSteuerbar" && gewaehlt !== "nichtSteuerbar"));
+  const angeboten = options.kategorien.filter((k) => !(options.kleinunternehmer && ohneUmsatzsteuer(k.value as DirektKategorie) && gewaehlt !== k.value));
   const ausgaben = angeboten.filter((k) => k.art === "ausgabe").sort((a, b) => kategorieRang(a.value) - kategorieRang(b.value));
   return [...angeboten.filter((k) => k.art === "einnahme"), ...ausgaben];
 }
@@ -72,7 +75,7 @@ export function KategorieFelder({
   onChange: (wahl: KategorieWahl) => void;
 }) {
   const einnahme = options.kategorien.find((k) => k.value === value.kategorie)?.art === "einnahme";
-  const nichtSteuerbar = value.kategorie === "nichtSteuerbar";
+  const nichtSteuerbar = ohneUmsatzsteuer(value.kategorie);
   const anteil = amount !== null && einnahme && value.steuersatz !== 0 ? kategorieAnteil(value, amount) : null;
   // Auswahl und Hinweis nach dem gewählten Satz, nicht nach dem Stand von heute: Ein gelernter Vorschlag (#295) kann aus
   // einem Monat mit anderem Kleinunternehmer-Stand stammen; gebucht wird, was hier steht (Stand am Tag der Zahlung prüft der Server)
@@ -128,6 +131,8 @@ export function KategorieFelder({
           <>
             Gebucht brutto als Ausgabe, ohne Vorsteuer: Die gibt es nur mit Rechnung. Mit Rechnung den Beleg unter <Link to="/belege">Belege</Link> buchen.
           </>
+        ) : value.kategorie === "sonstigeEinnahme" ? (
+          "Gebucht als sonstige betriebliche Einnahme ohne Umsatzsteuer, nicht in der Voranmeldung, z. B. der Cashback deiner Bank."
         ) : nichtSteuerbar ? (
           "Gebucht als Einnahme ohne Umsatzsteuer, nicht in der Voranmeldung. Ob echter Schadenersatz vorliegt, entscheidest du bzw. deine Steuerberatung."
         ) : ohneSteuer ? (

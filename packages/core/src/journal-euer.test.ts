@@ -169,10 +169,17 @@ describe.each(KONTENRAHMEN)("EÜR-Zeilen aus dem Journal wie computeEuer (%s)", 
       ["telefon", 0, -2_000],
       ["nichtSteuerbar", 0, 1_250],
       ["nichtSteuerbar", 0, -420],
+      ["sonstigeEinnahme", 0, 71],
+      ["sonstigeEinnahme", 0, -71],
     ] as const)("Direktbuchung %s %i (%i)", (kategorie, steuersatz, amount) => {
       expect(ausJournal(kr, kategoriePosting({ kategorie, steuersatz }, amount, kr))).toEqual(
         erwartet([{ kind: "kategorie", date: DATUM, amount, kategorie, steuersatz }]),
       );
+    });
+
+    it("Konto der sonstigen betrieblichen Einnahme (Cashback): wie der Schadenersatz Zeile 16, bei KU Zeile 12", () => {
+      expect(euerZuordnung(kr, ACCOUNTS[kr].sonstigeErtraege)).toBe("einnahmenSteuerfrei");
+      expect(euerZuordnung(kr, ACCOUNTS[kr].sonstigeErtraege, "sonst", true)).toBe("einnahmenKleinunternehmer");
     });
 
     it("Konto der nicht steuerbaren Einnahme (#1131): Zeile 16, bei KU Zeile 12; SKR03-4970 bleibt Bankgebühr", () => {

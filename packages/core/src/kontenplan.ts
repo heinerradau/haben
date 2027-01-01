@@ -104,6 +104,12 @@ export const ACCOUNTS = {
      * Kontenrahmen 2026, SKR03 2742 „Versicherungsentschädigungen und Schadenersatzleistungen“ (S. 17), kein Automatikkonto
      */
     schadenersatz: "2742",
+    /**
+     * Sonstige Erträge aus dem Betrieb ohne Leistungsaustausch mit Umsatzsteuer, etwa die monatliche Gutschrift „N26 Cashback“:
+     * DATEV-Kontenrahmen 2026, SKR03 8603 „Sonstige Erträge betrieblich und regelmäßig“ (S. 27), SKR04 4830 (S. 17), wie
+     * in bwa-kostenart.ts gepaart; Lexware Office bucht diese Gutschriften im SKR04 auf 4830 ohne Steuer
+     */
+    sonstigeErtraege: "8603",
     /** Ausbuchungen (§ 17 UStG): gewährte und erhaltene Skonti, Forderungsverluste */
     skontiGewaehrt: "8730",
     skontiErhalten: "3730",
@@ -169,6 +175,8 @@ export const ACCOUNTS = {
     zinsertraege: "7100",
     /** Wie SKR03 2742; DATEV-Kontenrahmen 2026, SKR04 4970 „Versicherungsentschädigungen und Schadenersatzleistungen“ (S. 18) */
     schadenersatz: "4970",
+    /** Wie SKR03 8603; DATEV-Kontenrahmen 2026, SKR04 4830 „Sonstige betriebliche Erträge“ (S. 17) */
+    sonstigeErtraege: "4830",
     skontiGewaehrt: "4730",
     skontiErhalten: "5730",
     forderungsverluste: "6930",

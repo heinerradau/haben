@@ -95,6 +95,14 @@ const allocationIn = z
         amount,
       })
       .strict(),
+    z
+      .object({
+        kind: z
+          .literal("sonstigeEinnahme")
+          .describe("Gutschrift ohne Rechnung und ohne Umsatzsteuer, z. B. Cashback der Bank; Sonstige betriebliche Erträge (SKR04 4830, SKR03 8603)"),
+        amount,
+      })
+      .strict(),
   ])
   .register(requestSchemas, { id: "BankAllocation" });
 
@@ -214,7 +222,12 @@ async function allocateHandler(request: ApiRequest): Promise<ApiResult> {
   const { amount: betrag, ...ziel } = input.data;
   const amount = betrag ?? vorher.open;
   // Erlöse wie „Direkt buchen“ in Haben: Kategorie und Steuersatz an der Zuordnung, Prüfung auf Kleinunternehmer im Monat
-  const target = ziel.kind === "kategorie" ? { kind: ziel.kind, kategorie: { kategorie: ziel.kategorie, steuersatz: ziel.steuersatz } } : ziel;
+  const target =
+    ziel.kind === "kategorie"
+      ? { kind: ziel.kind, kategorie: { kategorie: ziel.kategorie, steuersatz: ziel.steuersatz } }
+      : ziel.kind === "sonstigeEinnahme"
+        ? { kind: "kategorie" as const, kategorie: { kategorie: "sonstigeEinnahme" as const, steuersatz: 0 } }
+        : ziel;
   await allocate(request.actor, { ...target, transactionId, amount });
   return ok(await detailOut(transactionId));
 }
@@ -280,7 +293,7 @@ export const BANK_ROUTES: ApiRoute[] = [
     tag: "Bank",
     summary: "Umsatz zuordnen",
     description:
-      "Ordnet den Umsatz einem gebuchten Beleg, einer Rechnung, einer einfachen Direktbuchung oder als Erlöse 19 % oder 7 % (kind kategorie) zu, " +
+      "Ordnet den Umsatz einem gebuchten Beleg, einer Rechnung, einer einfachen Direktbuchung als Erlöse 19 % oder 7 % (kind kategorie) oder als sonstige betriebliche Einnahme ohne Umsatzsteuer (kind sonstigeEinnahme, z. B. Cashback) zu, " +
       "wie der Bankabgleich in Haben; ein negativer Betrag (Erstattung) mindert Erlöse und Umsatzsteuer. Andere Kategorien und Steuersätze lehnt " +
       "die API mit 400 ab. Die Zuordnung " +
       "bucht sofort und fest. Das Recht bank:zuordnen ist nie vorbelegt. 422, wenn Betrag oder Vorzeichen nicht zum offenen Teil passen, der Beleg " +
