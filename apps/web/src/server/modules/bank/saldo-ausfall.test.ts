@@ -19,6 +19,7 @@ describe.skipIf(!testDatabaseUrl)("Kontostand bei fehlgeschlagenem Abruf (Postgr
   let bank: typeof import("./index.ts");
   let sql: postgres.Sql;
   let id: string;
+  let fabrik: Parameters<typeof sync.setEnableBankingClientFactory>[0];
   const t0 = today();
   /** HTTP-Status je Konto und Abfrage; fehlt er, antwortet die Bank */
   let stoerung: Record<string, number> = {};
@@ -56,7 +57,8 @@ describe.skipIf(!testDatabaseUrl)("Kontostand bei fehlgeschlagenem Abruf (Postgr
       if (art === "transactions") return json({ transactions: [], continuation_key: null });
       return json({ message: "unbekannt" }, 404);
     }) as typeof fetch;
-    sync.setEnableBankingClientFactory((o) => new EnableBankingClient({ ...o, fetch: fetchFn, sleep: async () => undefined }));
+    fabrik = (o) => new EnableBankingClient({ ...o, fetch: fetchFn, sleep: async () => undefined });
+    sync.setEnableBankingClientFactory(fabrik);
     await sync.startConnection("test", { aspspName: "Testbank", country: "DE", psuType: "business", fetchFrom: t0 });
     const [pending] = await sql`select state from bank_connections where status = 'wartet'`;
     expect((await sync.completeConnection("test", { state: pending!.state, code: "c" })).ok).toBe(true);
@@ -127,6 +129,18 @@ describe.skipIf(!testDatabaseUrl)("Kontostand bei fehlgeschlagenem Abruf (Postgr
     expect((await sync.syncConnection("test", id)).error).toContain("schon mit einem anderen Konto verbunden");
     expect(await stand()).toEqual([fehler("Abruf nicht übernommen"), gut]);
     await sql`update bank_connections set accounts = ${JSON.stringify(vorher!.accounts)}::text::jsonb where id = ${id}`;
+  });
+
+  it("ohne lesbaren Zugang zum Abruf gilt der alte Kontostand nicht weiter", async () => {
+    sync.setEnableBankingClientFactory(() => {
+      throw new Error("Schlüssel nicht lesbar");
+    });
+    try {
+      await expect(sync.syncConnection("test", id)).rejects.toThrow("Schlüssel nicht lesbar");
+    } finally {
+      sync.setEnableBankingClientFactory(fabrik);
+    }
+    expect(await stand()).toEqual([fehler("Zugang zum Abruf nicht verfügbar"), fehler("Zugang zum Abruf nicht verfügbar")]);
   });
 
   it("der Text der Bank steht nie am Kontostand", async () => {

@@ -462,7 +462,14 @@ export async function syncConnection(actor: string, connectionId: string, today 
     return { added: 0, accounts: [], error: message };
   }
 
-  const api = await client();
+  let api: EnableBankingClient;
+  try {
+    api = await client();
+  } catch (error) {
+    // Ohne Zugang (Schlüssel fehlt oder ist nicht lesbar) gab es keinen Abruf, der den alten Kontostand bestätigt
+    await update({ accounts: ohneAbruf("Zugang zum Abruf nicht verfügbar") });
+    throw error;
+  }
   const result: SyncResult = { added: 0, accounts: [], error: null };
   const konflikte: string[] = [];
   try {
