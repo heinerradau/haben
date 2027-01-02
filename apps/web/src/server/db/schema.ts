@@ -25,7 +25,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import type { Buyer, Seller } from "@haben/dokumente";
-import type { BankCsvMapping, ImportMovement, ParsedTransaction, WebOmittedCounts } from "@haben/import";
+import type { BankCsvMapping, ImportMovement, ParsedTransaction, Saldostand, WebOmittedCounts } from "@haben/import";
 import type { LetterheadDesign, OutgoingTaxDetails } from "@haben/core";
 import {
   BEREICH_REGEL_FELDER,
@@ -2873,7 +2873,12 @@ export type BankConnectionAccount = {
   syncedTo: string | null;
   /** Erster Abruf eines Kontos ohne Umsätze in Haben ab diesem Tag statt ab Jahresbeginn (Umzug unter dem Jahr) */
   fetchFrom?: string;
+  /** Kontostand des letzten Abrufs über Enable Banking oder der Grund, warum keiner bestätigt ist; fehlt vor dem ersten Abruf */
+  saldo?: KontoSaldo;
 };
+
+/** Ergebnis der Saldenabfrage mit ihrem Zeitpunkt (ISO); `fehler`: Die Abfrage selbst ist fehlgeschlagen */
+export type KontoSaldo = (Saldostand | { status: "fehler"; fehler: string }) & { abgerufenAm: string };
 
 /**
  * Zustimmungen für den automatischen Kontoabruf über Enable Banking. Die Sitzungskennung liegt

@@ -6,6 +6,7 @@ import { and, asc, desc, eq, isNull, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { withActor } from "../../db/actor.ts";
 import { db, schema, type Tx } from "../../db/index.ts";
+import type { KontoSaldo } from "../../db/schema.ts";
 import { bankDuplicateConfirmedSql, bankOpenAmountSql as openAmountSql, echterImport } from "../../db/bank-open.ts";
 import { today } from "../../today.ts";
 import { nichtPrivat, zaehlePrivat } from "./privat-kennzeichnung.ts";
@@ -23,7 +24,19 @@ export const accountSchema = z.object({
     .pipe(z.string().regex(/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/, "IBAN ungültig")),
 });
 
+/** Je Konto das jüngste Ergebnis der Saldenabfrage; nach erneuerter Zustimmung kann ein Konto an mehreren Verbindungen stehen */
+async function saldenJeKonto(): Promise<Map<string, KontoSaldo>> {
+  const connections = await db.select({ accounts: schema.bankConnections.accounts }).from(schema.bankConnections);
+  const salden = new Map<string, KontoSaldo>();
+  for (const { bankAccountId, saldo } of connections.flatMap((c) => c.accounts)) {
+    const bisher = salden.get(bankAccountId);
+    if (saldo && (!bisher || saldo.abgerufenAm > bisher.abgerufenAm)) salden.set(bankAccountId, saldo);
+  }
+  return salden;
+}
+
 export async function listAccounts() {
+  const salden = await saldenJeKonto();
   const accounts = await db.select().from(schema.bankAccounts).where(isNull(schema.bankAccounts.excludedAt)).orderBy(asc(schema.bankAccounts.name));
   return Promise.all(
     accounts.map(async (account) => {
@@ -87,6 +100,7 @@ export async function listAccounts() {
       return {
         ...account,
         lastImport: last ?? null,
+        saldo: salden.get(account.id) ?? null,
         openCount,
         privateCount,
         hasTransactions: (gesamt?.n ?? 0) > 0,

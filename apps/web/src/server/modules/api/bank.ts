@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { allocate, importStatementFile, listAccounts, listTransactions, MAX_STATEMENT_SIZE, transactionDetail } from "../bank/index.ts";
+import { saldoHinweis } from "../../../lib/saldo-hinweis.ts";
 import { fail, notFound, ok, validate, type ApiRequest, type ApiResult } from "./http.ts";
 import type { ApiRoute } from "./routes.ts";
 import { requestSchemas, responseSchemas } from "./schemas.ts";
@@ -14,12 +15,30 @@ import { requestSchemas, responseSchemas } from "./schemas.ts";
 
 const CENT = "in Cent, Vorzeichen wie auf dem Konto (Ausgang negativ)";
 
+const SALDO_STATUS = ["bestaetigt", "fehler", "keiner", "nicht_gebucht", "ohne_stichtag", "stichtag_passt_nicht"] as const;
+
+const saldoOut = z
+  .object({
+    status: z
+      .enum(SALDO_STATUS)
+      .describe(
+        "bestaetigt = gebuchter Saldo der Bank mit Stichtag; fehler = Abfrage fehlgeschlagen; keiner = Bank schickt keinen; nicht_gebucht = nur andere " +
+          "Salden, etwa verfügbare; ohne_stichtag = Bank nennt kein Datum; stichtag_passt_nicht = Stichtag passt nicht zu den Umsätzen",
+      ),
+    betrag: z.number().int().nullable().describe(`Nur bei bestaetigt, sonst null; ${CENT}`),
+    stichtag: z.iso.date().nullable().describe("Tag, für den die Bank den Saldo nennt"),
+    abgerufenAm: z.iso.datetime().describe("Zeitpunkt des letzten Versuchs, auch eines fehlgeschlagenen"),
+    hinweis: z.string().nullable().describe("Warum kein Saldo bestätigt ist"),
+  })
+  .register(responseSchemas, { id: "BankAccountBalance" });
+
 const accountOut = z
   .object({
     id: z.uuid(),
     name: z.string(),
     purpose: z.string().describe("geschaeft, steuer, ruecklage, privat oder zahlungsdienstleister"),
     ibanEnde: z.string().describe("Die letzten vier Zeichen der IBAN"),
+    saldo: saldoOut.nullable().describe("Kontostand aus dem letzten Abruf über Enable Banking; null bei Konten ohne solchen Abruf"),
   })
   .register(responseSchemas, { id: "BankAccount" });
 
@@ -159,9 +178,20 @@ async function importHandler(request: ApiRequest): Promise<ApiResult> {
   });
 }
 
+function saldoAusgabe(saldo: Awaited<ReturnType<typeof listAccounts>>[number]["saldo"]): z.output<typeof saldoOut> | null {
+  if (!saldo) return null;
+  return {
+    status: saldo.status,
+    betrag: saldo.status === "bestaetigt" ? saldo.betrag : null,
+    stichtag: "stichtag" in saldo ? saldo.stichtag : null,
+    abgerufenAm: saldo.abgerufenAm,
+    hinweis: saldoHinweis(saldo),
+  };
+}
+
 async function listAccountsHandler(): Promise<ApiResult> {
   const accounts = await listAccounts();
-  return ok({ data: accounts.map((a) => ({ id: a.id, name: a.name, purpose: a.purpose, ibanEnde: (a.iban ?? "").slice(-4) })) });
+  return ok({ data: accounts.map((a) => ({ id: a.id, name: a.name, purpose: a.purpose, ibanEnde: (a.iban ?? "").slice(-4), saldo: saldoAusgabe(a.saldo) })) });
 }
 
 async function listTransactionsHandler(request: ApiRequest): Promise<ApiResult> {
