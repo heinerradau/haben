@@ -1,12 +1,21 @@
 import { createPrivateKey, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { EnableBankingApiError, EnableBankingClient, enableBankingStatement, type Aspsp, type EnableBankingClientOptions } from "@haben/import";
+import {
+  EnableBankingApiError,
+  EnableBankingClient,
+  enableBankingStatement,
+  saldostand,
+  type Aspsp,
+  type EbBalance,
+  type EnableBankingClientOptions,
+  type ParsedStatement,
+} from "@haben/import";
 import { and, desc, eq, gt, inArray, isNotNull, max, ne } from "drizzle-orm";
 import { z } from "zod";
 import { accountForIban } from "./accounts.ts";
 import { BankError } from "./bank-error.ts";
 import { storeStatement, type ImportResult } from "./statement-import.ts";
-import { storeBatch } from "./import-batch.ts";
+import { MovementConflictError, storeBatch } from "./import-batch.ts";
 import { recordRefusedBatch } from "./import-konflikt.ts";
 import { fremdwaehrung, kontenUebernehmen, neuAngelegt } from "./konto-uebernahme.ts";
 import { kontokennung } from "./kontokennung.ts";
@@ -15,7 +24,7 @@ import { abrufNachVertrag } from "./vertrag-abruf.ts";
 import { decrypt, encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
-import type { BankConnectionAccount } from "../../db/schema.ts";
+import type { BankConnectionAccount, KontoSaldo } from "../../db/schema.ts";
 import { env } from "../../env.ts";
 import { sha256Of } from "../../storage.ts";
 import { today as todayInGermany } from "../../today.ts";
@@ -399,6 +408,36 @@ export interface SyncResult {
   error: string | null;
 }
 
+const ZUSTIMMUNG_FEHLT = "Zustimmung abgelaufen oder widerrufen";
+
+/** Warum der Kontostand fehlt, in eigenen Worten: Der Text geht über die API hinaus, Meldungen der Bank gehören nicht hinein */
+function saldoFehler(error: unknown): string {
+  if (!(error instanceof EnableBankingApiError)) return "Abruf abgebrochen";
+  const { status } = error;
+  if (status === 0) return "Bank nicht erreichbar";
+  if (status === 401 || status === 403) return ZUSTIMMUNG_FEHLT;
+  if (status === 429) return "zu viele Abrufe";
+  if (status >= 500) return `Störung bei der Bank (HTTP ${status})`;
+  return status >= 400 ? `von der Bank abgelehnt (HTTP ${status})` : "Antwort der Bank nicht lesbar";
+}
+
+const ohneSaldo = (fehler: string): KontoSaldo => ({ status: "fehler", fehler, abgerufenAm: new Date().toISOString() });
+
+/** Ein Fehler beim Kontostand hält den Abruf der Umsätze nicht auf, bleibt aber am Konto lesbar (`saldo`) */
+async function saldenAbrufen(api: EnableBankingClient, uid: string): Promise<{ balances: EbBalance[]; fehler: string | null }> {
+  try {
+    return { balances: await api.balances(uid), fehler: null };
+  } catch (error) {
+    return { balances: [], fehler: saldoFehler(error) };
+  }
+}
+
+function saldoDesAbrufs(balances: EbBalance[], fehler: string | null, statement: ParsedStatement, dateTo: string): KontoSaldo {
+  if (fehler !== null) return ohneSaldo(fehler);
+  const lastBooking = statement.transactions.at(-1)?.bookingDate;
+  return { ...saldostand(balances, { lastBooking, dateTo }), abgerufenAm: new Date().toISOString() };
+}
+
 /** Ruft die Umsätze aller Konten einer Verbindung ab. Fehler stehen im Ergebnis und an der Verbindung. */
 export async function syncConnection(actor: string, connectionId: string, today = todayInGermany()): Promise<SyncResult> {
   const [connection] = await db.select().from(schema.bankConnections).where(eq(schema.bankConnections.id, connectionId));
@@ -408,19 +447,30 @@ export async function syncConnection(actor: string, connectionId: string, today 
   const update = (values: Partial<typeof schema.bankConnections.$inferInsert>) =>
     withActor(actor, (tx) => tx.update(schema.bankConnections).set(values).where(eq(schema.bankConnections.id, connectionId)));
 
-  if (connection.validUntil && connection.validUntil.getTime() <= Date.now()) {
-    const message = "Die Zustimmung ist abgelaufen. Bitte bei der Bank erneuern.";
-    await update({ status: "abgelaufen", lastError: message });
-    return { added: 0, accounts: [], error: message };
-  }
-
-  const api = await client();
-  const result: SyncResult = { added: 0, accounts: [], error: null };
   const accounts = [...connection.accounts];
   // Ausgeschlossene Konten (#462) gehören nicht zu dieser Firma: kein Abruf, die Verbindung läuft für die anderen weiter
   const excluded = new Set(
     (await db.select({ id: schema.bankAccounts.id }).from(schema.bankAccounts).where(isNotNull(schema.bankAccounts.excludedAt))).map((r) => r.id),
   );
+  // Ein Kontostand gilt nur, wenn der letzte Abruf ihn bestätigt: Wer in diesem Lauf nicht abgefragt werden konnte, verliert den alten
+  const abgefragt = new Set<number>();
+  const ohneAbruf = (fehler: string) => accounts.map((a, i) => (abgefragt.has(i) || excluded.has(a.bankAccountId) ? a : { ...a, saldo: ohneSaldo(fehler) }));
+
+  if (connection.validUntil && connection.validUntil.getTime() <= Date.now()) {
+    const message = "Die Zustimmung ist abgelaufen. Bitte bei der Bank erneuern.";
+    await update({ accounts: ohneAbruf(ZUSTIMMUNG_FEHLT), status: "abgelaufen", lastError: message });
+    return { added: 0, accounts: [], error: message };
+  }
+
+  let api: EnableBankingClient;
+  try {
+    api = await client();
+  } catch (error) {
+    // Ohne Zugang (Schlüssel fehlt oder ist nicht lesbar) gab es keinen Abruf, der den alten Kontostand bestätigt
+    await update({ accounts: ohneAbruf("Zugang zum Abruf nicht verfügbar") });
+    throw error;
+  }
+  const result: SyncResult = { added: 0, accounts: [], error: null };
   const konflikte: string[] = [];
   try {
     for (const [i, account] of accounts.entries()) {
@@ -438,13 +488,15 @@ export async function syncConnection(actor: string, connectionId: string, today 
         // Ohne Rückfall (Folgeabruf, etwa eines Kontos, das ein Konflikt anhält) nur dieses Konto anhalten
         if (!fallback) {
           konflikte.push(`${account.name}: Abruf fehlgeschlagen: ${apiMessage(error)}`);
+          accounts[i] = { ...account, saldo: ohneSaldo(saldoFehler(error)) };
+          abgefragt.add(i);
           continue;
         }
         // Manche Banken geben ohne frische Anmeldung nur 90 Tage heraus
         dateFrom = fallback;
         transactions = await api.transactions(account.uid, dateFrom, today);
       }
-      const balances = await api.balances(account.uid).catch(() => []);
+      const { balances, fehler } = await saldenAbrufen(api, account.uid);
       const statement = enableBankingStatement({
         account: { uid: account.uid, account_id: { iban: account.iban }, name: account.name },
         transactions,
@@ -460,13 +512,18 @@ export async function syncConnection(actor: string, connectionId: string, today 
       } catch (error) {
         if (!(error instanceof BankError)) throw error;
         konflikte.push(`${account.name}: ${error.message}`);
+        accounts[i] = { ...account, saldo: ohneSaldo("Kennung des Kontos nicht abrufbar") };
+        abgefragt.add(i);
         continue;
       }
+      // Gilt erst, wenn der Abruf gespeichert ist: Vorher steht nicht fest, dass die Lieferung zu diesem Konto gehört
+      const mitSaldo: BankConnectionAccount = { ...account, saldo: saldoDesAbrufs(balances, fehler, statement, today) };
       if (identificationHash === null) {
         const stored = await withActor(actor, (tx) => storeStatement(tx, statement, source, account.bankAccountId));
         result.accounts.push({ ...stored, iban: account.iban, vertragHinweise: [OHNE_KONTOKENNUNG] });
         result.added += stored.added;
-        accounts[i] = { ...account, identificationHash: null, syncedTo: today };
+        accounts[i] = { ...mitSaldo, identificationHash: null, syncedTo: today };
+        abgefragt.add(i);
         continue;
       }
       const { input, hinweise } = abrufNachVertrag({
@@ -488,21 +545,25 @@ export async function syncConnection(actor: string, connectionId: string, today 
         // Das nächste Fenster beginnt wie bisher sieben Tage vor heute. Der Stand der Quelle (import_batches) hält nur fest, was
         // vollständig ist: Steuerte er das Fenster, wüchse es mit jedem stornierten oder nie gebuchten Umsatz über die Tage hinaus,
         // die eine Bank ohne frische Anmeldung herausgibt
-        accounts[i] = { ...account, identificationHash, syncedTo: today };
+        accounts[i] = { ...mitSaldo, identificationHash, syncedTo: today };
       } catch (error) {
         // Ein Konflikt hält nur dieses Konto an; gespeichert ist von diesem Abruf nichts außer der Meldung im Importprotokoll
         if (!(error instanceof BankError)) throw error;
         await withActor(actor, (tx) => recordRefusedBatch(tx, account.bankAccountId, input, error));
         konflikte.push(`${account.name}: ${error.message}`);
-        accounts[i] = { ...account, identificationHash };
+        // Beim Konflikt mit einer schon übernommenen Bewegung gehört die Quelle sicher zum Konto: Der Kontostand der Bank gilt. Bei
+        // jedem anderen Grund nicht, etwa wenn die Quelle mit einem anderen Konto verbunden ist
+        const saldo = error instanceof MovementConflictError ? mitSaldo.saldo : ohneSaldo("Abruf nicht übernommen");
+        accounts[i] = { ...account, saldo, identificationHash };
       }
+      abgefragt.add(i);
     }
     await update({ accounts, lastSyncAt: new Date(), lastError: konflikte.length > 0 ? konflikte.join(" ") : null });
     if (konflikte.length > 0) result.error = konflikte.join(" ");
   } catch (error) {
     const message = `Abruf fehlgeschlagen: ${apiMessage(error)}`;
     const expired = error instanceof EnableBankingApiError && (error.status === 401 || error.status === 403);
-    await update({ accounts, lastError: message, ...(expired ? { status: "abgelaufen" as const } : {}) });
+    await update({ accounts: ohneAbruf(saldoFehler(error)), lastError: message, ...(expired ? { status: "abgelaufen" as const } : {}) });
     result.error = expired ? `${message}. Die Zustimmung ist vermutlich abgelaufen oder widerrufen; bitte erneuern.` : message;
   }
   return result;

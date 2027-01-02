@@ -514,6 +514,8 @@ Der Storno ist eine Gegenbuchung; der Beleg bleibt gesperrt stehen, gelöscht wi
 
 Mit `bank:lesen` liest ein Werkzeug Konten und Umsätze. `GET /bank/umsaetze` zeigt ohne Angabe die noch offenen, die jüngsten zuerst (`status=offen|zugeordnet|alle`, `konto`, `suche`). `GET /bank/umsaetze/{id}` nennt dazu die bestehenden Zuordnungen und Habens Vorschläge für den offenen Teil, mit Begründung.
 
+`GET /bank/konten` nennt je Konto unter `saldo`, was der letzte Abruf über Enable Banking zum Kontostand ergeben hat. `betrag` (in Cent) steht nur bei `status: "bestaetigt"`: ein gebuchter Saldo in Euro, dessen `stichtag` die Bank selbst nennt und der zu den Umsätzen passt. Sonst ist er `null`, und `hinweis` nennt den Grund. `abgerufenAm` ist der Zeitpunkt des letzten Versuchs. Schlägt ein Abruf fehl, auch ganz, gilt der vorige Betrag nicht weiter: `status` ist dann `fehler`. Prüfe den Zeitpunkt trotzdem, denn ohne neuen Abruf bleibt der letzte Stand stehen. Konten ohne solchen Abruf haben `saldo: null`.
+
 Mit `bank:einlesen` liest es einen Kontoauszug oder den Export eines Zahlungsdienstleisters ein, wie du unter **CSV / CAMT importieren**:
 
 ```sh
@@ -544,6 +546,7 @@ curl -s -X POST "$HABEN/bank/umsaetze/7f3e…/zuordnung" -H "Authorization: Bear
 
 - Nur `kategorie` `erloese` mit `steuersatz` `1900` (19 %) oder `700` (7 %). Der Betrag ist brutto; Haben rechnet Netto und Umsatzsteuer und bucht sie im Monat der Zahlung, bei Ist und Soll, genau wie der Klick in Haben.
 - Ein negativer Umsatz (Erstattung an einen Kunden) mit demselben `kind` mindert Erlöse und Umsatzsteuer im Monat der Erstattung.
+- Gutschriften ohne Rechnung und ohne Umsatzsteuer, etwa den Cashback der Bank, ordnet `{ "kind": "sonstigeEinnahme" }` zu (ohne `kategorie` und `steuersatz`): Bank an „Sonstige betriebliche Erträge“ (SKR04 4830, SKR03 8603), ohne Umsatzsteuer, wie die gleichnamige Kategorie unter [Direkt buchen](bank.md#auf-eine-kategorie-buchen). Als Kleinunternehmer antwortet Haben mit `422`.
 - Alles andere lehnt die API mit `400` ab: `0` (Ausland, Reverse Charge, steuerfrei), andere Sätze, Ausgabekategorien. Solche Fälle, Gutscheine und Rückbuchungen soll das Werkzeug melden, nicht buchen; geklärt wird in Haben. Als Kleinunternehmer antwortet Haben mit `422`, weil es dann keine Umsatzsteuer gibt.
 
 ## Bankumsätze

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { KontoSaldo } from "../server/db/schema.ts";
 import { importWeg, type KontoEingabe, kontenkarten, kartenStatus, zeitText } from "./kontenkarten.ts";
 
 // 26.11.2026, 12:00 in Deutschland
@@ -113,6 +114,27 @@ describe("kontenkarten", () => {
       ["steuer", "banken", 420000, "Datei · 13.11."],
       ["neu", "banken", null, "Noch kein Import"],
       ["paypal", "zahlungsdienstleister", 8820, "PayPal · heute 06:00"],
+    ]);
+  });
+
+  it("nennt ohne Kontostand den Grund aus dem Abruf, mit Kontostand nicht", () => {
+    const abgerufenAm = "2026-11-26T05:00:00.000Z";
+    const abruf = (id: string, closingBalance: number | null, saldo: KontoSaldo) =>
+      konto({ id, name: id, lastImport: { format: "enablebanking", createdAt: abgerufenAm, closingBalance }, saldo });
+    const { karten } = kontenkarten({
+      accounts: [
+        abruf("a", null, { status: "fehler", fehler: "Salden gesperrt", abgerufenAm }),
+        abruf("b", null, { status: "nicht_gebucht", arten: ["ITAV"], abgerufenAm }),
+        abruf("c", 100, { status: "bestaetigt", betrag: 100, stichtag: "2026-11-25", art: "CLBD", abgerufenAm }),
+      ],
+      zugaenge: [],
+      konflikte: [],
+      jetzt,
+    });
+    expect(karten.map((k) => [k.saldo, k.quelle.split(" · ").slice(2).join(" · ")])).toEqual([
+      [null, "Kontostand nicht abrufbar: Salden gesperrt"],
+      [null, "Kein gebuchter Kontostand, nur ITAV"],
+      [100, ""],
     ]);
   });
 

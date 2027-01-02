@@ -29,6 +29,9 @@ import {
  *   Abs. 1 Satz 1 bis 3), etwa die Erstattung einer Plattform für verlorene Ware. Ohne Umsatzsteuer und ohne Kennzahl; in
  *   der EÜR „nicht umsatzsteuerbare Betriebseinnahmen“ (Anleitung Anlage EÜR 2025, Zeile 16). Ob echter Schadenersatz
  *   vorliegt (Satz 4), entscheidet der Nutzer. Als Kleinunternehmer (Zeilen 12 und 13) noch nicht.
+ * - Sonstige betriebliche Einnahme: Gutschriften ohne Rechnung und ohne Leistungsaustausch, etwa der monatliche Cashback der
+ *   Bank. Ohne Umsatzsteuer und ohne Kennzahl, auf „Sonstige betriebliche Erträge“ (kontenplan.ts); in der EÜR wie die
+ *   nicht steuerbare Einnahme in Zeile 16. Ob die Gutschrift umsatzsteuerfrei zu buchen ist, entscheidet der Nutzer.
  * - Ausgabe: brutto als Aufwand, ohne Vorsteuer. Den Vorsteuerabzug gibt es nur mit einer Rechnung nach §§ 14, 14a UStG
  *   (§ 15 Abs. 1 Satz 1 Nr. 1 Satz 2 UStG); mit Rechnung gehört die Ausgabe als Beleg unter Belege.
  */
@@ -38,6 +41,10 @@ export const EINNAHME_KATEGORIEN = {
   nichtSteuerbar: {
     label: "Nicht steuerbare Einnahme (z. B. Schadenersatz)",
     hint: "Echter Schadenersatz oder Entschädigung ohne Leistungsaustausch, z. B. Erstattung einer Plattform für verlorene Ware",
+  },
+  sonstigeEinnahme: {
+    label: "Sonstige betriebliche Einnahme (ohne Umsatzsteuer)",
+    hint: "Gutschrift ohne Rechnung, z. B. Cashback der Bank; kein Erlös aus Lieferung oder Leistung",
   },
 } as const;
 
@@ -114,6 +121,10 @@ export function kategorieFehler(angabe: KategorieAngabe, kleinunternehmer: boole
     if (kleinunternehmer) return "Als Kleinunternehmer lässt sich eine nicht steuerbare Einnahme hier noch nicht buchen.";
     return angabe.steuersatz === 0 ? null : "Eine nicht steuerbare Einnahme hat keine Umsatzsteuer.";
   }
+  if (angabe.kategorie === "sonstigeEinnahme") {
+    if (kleinunternehmer) return "Als Kleinunternehmer lässt sich eine sonstige betriebliche Einnahme hier noch nicht buchen.";
+    return angabe.steuersatz === 0 ? null : "Eine sonstige betriebliche Einnahme hat hier keine Umsatzsteuer.";
+  }
   if (kleinunternehmer) return angabe.steuersatz === 0 ? null : "Als Kleinunternehmer weist du keine Umsatzsteuer aus (§ 19 UStG).";
   if (angabe.steuersatz === 0) {
     return "Steuerfreie und nicht steuerbare Umsätze (auch Reverse Charge, Ausfuhr, innergemeinschaftliche Lieferung) bitte über eine Rechnung buchen.";
@@ -136,7 +147,7 @@ export function aufwandskonto(angabe: KategorieAngabe, kontenrahmen: Kontenrahme
 /**
  * Buchung eines Teils eines Bankumsatzes auf eine Kategorie (amount wie auf dem Konto, Eingang positiv). Einnahme: Bank
  * an Erlöse und Umsatzsteuer, die mit der Zahlung fällig ist (kein „nicht fällig“, auch bei Ist); Kleinunternehmer auf
- * die Erlöse nach § 19 UStG. Nicht steuerbare Einnahme: Bank an Schadenersatz, ohne Steuerschlüssel. Ausgabe: Aufwand
+ * die Erlöse nach § 19 UStG. Nicht steuerbare Einnahme: Bank an Schadenersatz, sonstige betriebliche Einnahme: Bank an sonstige Erträge, beide ohne Steuerschlüssel. Ausgabe: Aufwand
  * brutto an Bank. Die Gegenrichtung (Erstattung) dreht die Seiten.
  * Prüft die Angabe nicht gegen den Kleinunternehmer-Stand; das macht der Aufrufer mit kategorieFehler.
  */
@@ -150,6 +161,8 @@ export function kategoriePosting(angabe: KategorieAngabe, amount: Cents, kontenr
     lines.push(side(aufwandskonto(angabe, kontenrahmen), -amount, true, "keineVSt"));
   } else if (angabe.kategorie === "nichtSteuerbar") {
     lines.push(side(accounts.schadenersatz, amount, false, null));
+  } else if (angabe.kategorie === "sonstigeEinnahme") {
+    lines.push(side(accounts.sonstigeErtraege, amount, false, null));
   } else if (angabe.steuersatz === 0) {
     lines.push(side(accounts.erloeseSonder.kleinunternehmer, amount, false, "KU"));
   } else {
@@ -165,6 +178,7 @@ export function kategoriePosting(angabe: KategorieAngabe, amount: Cents, kontenr
 export function kategorieText(angabe: KategorieAngabe): string {
   if (!istEinnahme(angabe.kategorie)) return EXPENSE_CATEGORIES[angabe.kategorie]?.label ?? angabe.kategorie;
   if (angabe.kategorie === "nichtSteuerbar") return "Nicht steuerbare Einnahme";
+  if (angabe.kategorie === "sonstigeEinnahme") return "Sonstige betriebliche Einnahme";
   const label = EINNAHME_KATEGORIEN[angabe.kategorie].label;
   return angabe.steuersatz === 0 ? `${label} (Kleinunternehmer)` : `${label} ${angabe.steuersatz / 100} %`;
 }

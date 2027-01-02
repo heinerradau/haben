@@ -134,6 +134,22 @@ describe.skipIf(!testDatabaseUrl)("REST-API: Umsatz als Erlöse 19 % oder 7 % zu
     expect(buchung!.date).toBe("2026-10-05");
   }, 30_000);
 
+  it("SKR04: Gutschrift als sonstige betriebliche Einnahme auf 4830 ohne Umsatzsteuer, wie der Klick in Haben", async () => {
+    const { buch } = await bankkonto();
+    const t = await token();
+    const antwort = await zuordnen(t, buch, { kind: "sonstigeEinnahme" });
+    expect(antwort.status).toBe(200);
+    expect(bankApi.bankTransactionDetailSchema.parse(antwort.json)).toMatchObject({ open: 0, allocations: [{ kind: "kategorie", amount: 10_70 }] });
+    const [zuordnung] = await sql`select id, category, tax_rate from allocations`;
+    expect([zuordnung!.category, zuordnung!.tax_rate]).toEqual(["sonstigeEinnahme", 0]);
+    // Keine Umsatzsteuer, kein Erlöskonto: 10,70 Bank (1800) an Sonstige betriebliche Erträge (4830)
+    expect(await salden(zuordnung!.id)).toEqual({ "1800": 10_70, "4830": -10_70 });
+    const [text] = await sql`select e.description from journal_entries e`;
+    expect(text!.description).toMatch(/Sonstige betriebliche Einnahme$/);
+    // Mit Steuersatz kennt die API die Art nicht
+    expect((await zuordnen(t, buch, { kind: "sonstigeEinnahme", steuersatz: 1900 })).status).toBe(400);
+  }, 30_000);
+
   it("lehnt 0 %, andere Sätze, Ausgaben und den Kleinunternehmer mit verständlicher Meldung ab und bucht nichts", async () => {
     const { usa, reparatur, erstattung } = await bankkonto();
     const t = await token();

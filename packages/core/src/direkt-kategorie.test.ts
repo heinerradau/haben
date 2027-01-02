@@ -29,6 +29,7 @@ const erloese19: KategorieAngabe = { kategorie: "erloese", steuersatz: 1900 };
  * Schadenersatzleistungen“ (DATEV-Kontenrahmen 2026), ohne Steuerschlüssel.
  */
 const nichtSteuerbar: KategorieAngabe = { kategorie: "nichtSteuerbar", steuersatz: 0 };
+const sonstigeEinnahme: KategorieAngabe = { kategorie: "sonstigeEinnahme", steuersatz: 0 };
 
 describe("kategorieFehler", () => {
   it("Einnahme mit 19 % oder 7 % ist buchbar, mit anderem Satz nicht", () => {
@@ -68,6 +69,8 @@ describe("direktKategorienFuer", () => {
     const keys = direktKategorienFuer().map((k) => k.value);
     expect(keys[0]).toBe("erloese");
     expect(keys[1]).toBe("nichtSteuerbar");
+    expect(keys[2]).toBe("sonstigeEinnahme");
+    expect(kategorieArt("sonstigeEinnahme")).toBe("einnahme");
     expect(kategorieArt("nichtSteuerbar")).toBe("einnahme");
     expect(keys).toContain("telefon");
     expect(keys).toContain("sonstiges");
@@ -157,6 +160,32 @@ describe("kategoriePosting", () => {
 
   it("Nicht steuerbare Einnahme mit Steuersatz wirft", () => {
     expect(() => kategoriePosting({ kategorie: "nichtSteuerbar", steuersatz: 1900 }, 11_90, "SKR03")).toThrow(/keine Umsatzsteuer/);
+  });
+});
+
+describe("Sonstige betriebliche Einnahme (Cashback)", () => {
+  it("Bank an SKR03 8603 bzw. SKR04 4830, ohne Steuerschlüssel; Rückbuchung dreht die Seiten", () => {
+    expect(kategoriePosting(sonstigeEinnahme, 71, "SKR04")).toEqual([
+      { account: "1800", debit: 71, credit: 0, taxCode: null },
+      { account: "4830", debit: 0, credit: 71, taxCode: null },
+    ]);
+    expect(kategoriePosting(sonstigeEinnahme, 71, "SKR03")).toEqual([
+      { account: "1200", debit: 71, credit: 0, taxCode: null },
+      { account: "8603", debit: 0, credit: 71, taxCode: null },
+    ]);
+    expect(kategoriePosting(sonstigeEinnahme, -71, "SKR04")).toEqual([
+      { account: "1800", debit: 0, credit: 71, taxCode: null },
+      { account: "4830", debit: 71, credit: 0, taxCode: null },
+    ]);
+  });
+
+  it("hat keine Umsatzsteuer und ist für Kleinunternehmer noch nicht buchbar", () => {
+    expect(kategorieFehler(sonstigeEinnahme, false)).toBeNull();
+    expect(kategorieFehler({ kategorie: "sonstigeEinnahme", steuersatz: 1900 }, false)).toMatch(/keine Umsatzsteuer/);
+    expect(kategorieFehler(sonstigeEinnahme, true)).toMatch(/Kleinunternehmer/);
+    expect(() => kategoriePosting({ kategorie: "sonstigeEinnahme", steuersatz: 1900 }, 11_90, "SKR04")).toThrow(/keine Umsatzsteuer/);
+    expect(kategorieAnteil(sonstigeEinnahme, 71)).toEqual({ base: 71, tax: 0 });
+    expect(kategorieText(sonstigeEinnahme)).toBe("Sonstige betriebliche Einnahme");
   });
 });
 
