@@ -4,3 +4,4 @@ import { germanDay } from "@haben/core";
 export function today(now = new Date()): string {
   return germanDay(now);
 }
+// Vergleichslauf
