@@ -1,3 +1,5 @@
+import type { KontoSaldo } from "../server/db/schema.ts";
+import { saldoHinweis } from "./saldo-hinweis.ts";
 import { daysUntil, formatDayMonth, formatTime } from "./format.ts";
 
 /*
@@ -42,6 +44,8 @@ export type KontoEingabe = {
   openCount: number;
   providerBalance: number | null;
   lastImport: { format: string; createdAt: string | Date; closingBalance: number | null } | null;
+  /** Ergebnis der Saldenabfrage beim letzten Abruf über Enable Banking */
+  saldo?: KontoSaldo | null;
 };
 
 export type KartenStatus = { text: string; tone: "warn" | "danger"; emphasis: "notice" | "urgent"; detail: string | null };
@@ -125,13 +129,17 @@ export function kontenkarten(input: {
     const stand = spaeter(zugang?.lastSyncAt, account.lastImport?.createdAt);
     const weg = zugang?.weg ?? (account.lastImport ? importWeg(account.lastImport.format) : null);
     const zahlungsdienstleister = account.purpose === "zahlungsdienstleister";
+    const saldo = zahlungsdienstleister ? account.providerBalance : (account.lastImport?.closingBalance ?? null);
+    // Ohne Kontostand steht der Grund dabei, sonst sähe ein Fehler der Bank aus wie ein Konto ohne Saldo
+    const ohneSaldo = saldo === null ? saldoHinweis(account.saldo) : null;
+    const quelle = weg ? (stand ? `${weg} · ${zeitText(stand, input.jetzt)}` : weg) : "Noch kein Import";
     return {
       id: account.id,
       name: account.name,
       gruppe: zahlungsdienstleister ? "zahlungsdienstleister" : "banken",
-      saldo: zahlungsdienstleister ? account.providerBalance : (account.lastImport?.closingBalance ?? null),
+      saldo,
       offen: account.openCount,
-      quelle: weg ? (stand ? `${weg} · ${zeitText(stand, input.jetzt)}` : weg) : "Noch kein Import",
+      quelle: ohneSaldo ? `${quelle} · ${ohneSaldo}` : quelle,
       status: kartenStatus(zugang, konflikte, stand, input.jetzt),
       zugang: zugang ? { art: zugang.art, verbindungId: zugang.verbindungId } : null,
       fehler: zugang?.fehler ?? null,

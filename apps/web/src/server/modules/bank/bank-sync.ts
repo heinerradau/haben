@@ -1,6 +1,15 @@
 import { createPrivateKey, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { EnableBankingApiError, EnableBankingClient, enableBankingStatement, type Aspsp, type EnableBankingClientOptions } from "@haben/import";
+import {
+  EnableBankingApiError,
+  EnableBankingClient,
+  enableBankingStatement,
+  saldostand,
+  type Aspsp,
+  type EbBalance,
+  type EnableBankingClientOptions,
+  type ParsedStatement,
+} from "@haben/import";
 import { and, desc, eq, gt, inArray, isNotNull, max, ne } from "drizzle-orm";
 import { z } from "zod";
 import { accountForIban } from "./accounts.ts";
@@ -15,7 +24,7 @@ import { abrufNachVertrag } from "./vertrag-abruf.ts";
 import { decrypt, encrypt } from "../../crypto.ts";
 import { withActor } from "../../db/actor.ts";
 import { db, schema } from "../../db/index.ts";
-import type { BankConnectionAccount } from "../../db/schema.ts";
+import type { BankConnectionAccount, KontoSaldo } from "../../db/schema.ts";
 import { env } from "../../env.ts";
 import { sha256Of } from "../../storage.ts";
 import { today as todayInGermany } from "../../today.ts";
@@ -399,6 +408,22 @@ export interface SyncResult {
   error: string | null;
 }
 
+/** Ein Fehler beim Kontostand hält den Abruf der Umsätze nicht auf, bleibt aber am Konto lesbar (`saldo`) */
+async function saldenAbrufen(api: EnableBankingClient, uid: string): Promise<{ balances: EbBalance[]; fehler: string | null }> {
+  try {
+    return { balances: await api.balances(uid), fehler: null };
+  } catch (error) {
+    return { balances: [], fehler: apiMessage(error) };
+  }
+}
+
+function saldoDesAbrufs(balances: EbBalance[], fehler: string | null, statement: ParsedStatement, dateTo: string): KontoSaldo {
+  const abgerufenAm = new Date().toISOString();
+  if (fehler !== null) return { status: "fehler", fehler, abgerufenAm };
+  const lastBooking = statement.transactions.at(-1)?.bookingDate;
+  return { ...saldostand(balances, { lastBooking, dateTo }), abgerufenAm };
+}
+
 /** Ruft die Umsätze aller Konten einer Verbindung ab. Fehler stehen im Ergebnis und an der Verbindung. */
 export async function syncConnection(actor: string, connectionId: string, today = todayInGermany()): Promise<SyncResult> {
   const [connection] = await db.select().from(schema.bankConnections).where(eq(schema.bankConnections.id, connectionId));
@@ -444,7 +469,7 @@ export async function syncConnection(actor: string, connectionId: string, today 
         dateFrom = fallback;
         transactions = await api.transactions(account.uid, dateFrom, today);
       }
-      const balances = await api.balances(account.uid).catch(() => []);
+      const { balances, fehler: saldoFehler } = await saldenAbrufen(api, account.uid);
       const statement = enableBankingStatement({
         account: { uid: account.uid, account_id: { iban: account.iban }, name: account.name },
         transactions,
@@ -452,6 +477,9 @@ export async function syncConnection(actor: string, connectionId: string, today 
         dateFrom,
         dateTo: today,
       });
+      // Auch ohne gespeicherte Umsätze (Konflikt, Ablehnung) festhalten, was die Bank zum Kontostand gesagt hat
+      const mitSaldo: BankConnectionAccount = { ...account, saldo: saldoDesAbrufs(balances, saldoFehler, statement, today) };
+      accounts[i] = mitSaldo;
       const source = { filename: `Abruf ${connection.aspspName} ${today}`, sha256: sha256Of(Buffer.from(JSON.stringify(transactions), "utf8")) };
       // Quellenbindung (#306): Ältere Verbindungen haben den identification_hash noch nicht gespeichert
       let identificationHash: string | null;
@@ -466,7 +494,7 @@ export async function syncConnection(actor: string, connectionId: string, today 
         const stored = await withActor(actor, (tx) => storeStatement(tx, statement, source, account.bankAccountId));
         result.accounts.push({ ...stored, iban: account.iban, vertragHinweise: [OHNE_KONTOKENNUNG] });
         result.added += stored.added;
-        accounts[i] = { ...account, identificationHash: null, syncedTo: today };
+        accounts[i] = { ...mitSaldo, identificationHash: null, syncedTo: today };
         continue;
       }
       const { input, hinweise } = abrufNachVertrag({
@@ -488,13 +516,13 @@ export async function syncConnection(actor: string, connectionId: string, today 
         // Das nächste Fenster beginnt wie bisher sieben Tage vor heute. Der Stand der Quelle (import_batches) hält nur fest, was
         // vollständig ist: Steuerte er das Fenster, wüchse es mit jedem stornierten oder nie gebuchten Umsatz über die Tage hinaus,
         // die eine Bank ohne frische Anmeldung herausgibt
-        accounts[i] = { ...account, identificationHash, syncedTo: today };
+        accounts[i] = { ...mitSaldo, identificationHash, syncedTo: today };
       } catch (error) {
         // Ein Konflikt hält nur dieses Konto an; gespeichert ist von diesem Abruf nichts außer der Meldung im Importprotokoll
         if (!(error instanceof BankError)) throw error;
         await withActor(actor, (tx) => recordRefusedBatch(tx, account.bankAccountId, input, error));
         konflikte.push(`${account.name}: ${error.message}`);
-        accounts[i] = { ...account, identificationHash };
+        accounts[i] = { ...mitSaldo, identificationHash };
       }
     }
     await update({ accounts, lastSyncAt: new Date(), lastError: konflikte.length > 0 ? konflikte.join(" ") : null });

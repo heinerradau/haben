@@ -514,6 +514,8 @@ Der Storno ist eine Gegenbuchung; der Beleg bleibt gesperrt stehen, gelöscht wi
 
 Mit `bank:lesen` liest ein Werkzeug Konten und Umsätze. `GET /bank/umsaetze` zeigt ohne Angabe die noch offenen, die jüngsten zuerst (`status=offen|zugeordnet|alle`, `konto`, `suche`). `GET /bank/umsaetze/{id}` nennt dazu die bestehenden Zuordnungen und Habens Vorschläge für den offenen Teil, mit Begründung.
 
+`GET /bank/konten` nennt je Konto unter `saldo`, was der letzte Abruf über Enable Banking zum Kontostand ergeben hat. `betrag` (in Cent) steht nur bei `status: "bestaetigt"`: ein gebuchter Saldo in Euro, dessen `stichtag` die Bank selbst nennt und der zu den Umsätzen passt. Sonst ist er `null`, und `hinweis` nennt den Grund. `abgerufenAm` ist der Zeitpunkt der Abfrage; prüfe ihn, denn schlägt ein späterer Abruf ganz fehl, bleibt der alte Stand stehen. Konten ohne solchen Abruf haben `saldo: null`.
+
 Mit `bank:einlesen` liest es einen Kontoauszug oder den Export eines Zahlungsdienstleisters ein, wie du unter **CSV / CAMT importieren**:
 
 ```sh

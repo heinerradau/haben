@@ -85,7 +85,9 @@ describe.skipIf(!testDatabaseUrl)("REST-API /api/v1/bank (Postgres)", () => {
     expect((await send(await token(["belege:lesen"]), "GET", "/bank/umsaetze")).status).toBe(403);
     const t = await token(["bank:lesen"]);
     const konten = await send(t, "GET", "/bank/konten");
-    expect(bankApi.bankAccountListSchema.parse(konten.json).data).toEqual([{ id: account.id, name: "N26 Business", purpose: "geschaeft", ibanEnde: "0000" }]);
+    expect(bankApi.bankAccountListSchema.parse(konten.json).data).toEqual([
+      { id: account.id, name: "N26 Business", purpose: "geschaeft", ibanEnde: "0000", saldo: null },
+    ]);
     const umsaetze = bankApi.bankTransactionListSchema.parse((await send(t, "GET", "/bank/umsaetze")).json);
     expect(umsaetze.total).toBe(2);
     expect(umsaetze.data.map((u) => [u.bookingDate, u.amount, u.open, u.counterpartyName])).toEqual([

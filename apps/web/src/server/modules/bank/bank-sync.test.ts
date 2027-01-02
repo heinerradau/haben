@@ -40,6 +40,7 @@ function fakeApi() {
     aktuell: "" as "" | "normal" | "anders",
     detailsFehler: false,
     doppelt: false,
+    salden: "normal" as "normal" | "fehler" | "verfuegbar",
   };
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -78,6 +79,9 @@ function fakeApi() {
       if (state.detailsFehler) return json({ message: "Bank nicht erreichbar" }, 503);
       return match[1]!.startsWith("uid-b") ? json({ uid: match[1], identification_hash: "hash-b" }) : json({ message: "unbekannt" }, 404);
     }
+    if (match?.[2] === "balances" && state.salden === "fehler") return json({ message: "Salden gesperrt" }, 400);
+    if (match?.[2] === "balances" && state.salden === "verfuegbar")
+      return json({ balances: [{ balance_amount: { currency: "EUR", amount: "1500.00" }, balance_type: "ITAV", reference_date: "2026-10-01" }] });
     if (match?.[2] === "balances")
       return json({ balances: [{ balance_amount: { currency: "EUR", amount: "1500.00" }, balance_type: "CLBD", reference_date: "2026-10-01" }] });
     if (match?.[2] === "transactions") {
@@ -207,6 +211,24 @@ describe.skipIf(!testDatabaseUrl)("Automatischer Kontoabruf (Postgres)", () => {
     expect(api.calls.find((c) => c.path.endsWith("/transactions"))!.query.get("date_from")).toBe(expected);
     const [after] = await sync.listConnections();
     expect(after!.accounts.map((a) => a.syncedTo)).toEqual(["2026-10-09", "2026-10-09"]);
+  });
+
+  it("hält am Konto fest, ob der Kontostand bestätigt ist, und nennt sonst den Grund statt eines Betrags", async () => {
+    const [connection] = await sync.listConnections();
+    const abrufen = async (salden: typeof api.state.salden) => {
+      api.state.salden = salden;
+      const result = await sync.syncConnection(actor, connection!.id, "2026-10-09");
+      return { result, konto: (await bank.listAccounts()).find((a) => a.iban === IBAN_A)! };
+    };
+    const gut = await abrufen("normal");
+    expect(gut.konto.saldo).toEqual({ status: "bestaetigt", betrag: 150000, stichtag: "2026-10-01", art: "CLBD", abgerufenAm: expect.any(String) });
+    // Der Fehler hält die Umsätze nicht auf, bleibt aber lesbar, und der alte Betrag gilt nicht weiter
+    const fehler = await abrufen("fehler");
+    expect(fehler.result.error).toBeNull();
+    expect(fehler.konto.saldo).toEqual({ status: "fehler", fehler: expect.stringContaining("Salden gesperrt"), abgerufenAm: expect.any(String) });
+    const verfuegbar = await abrufen("verfuegbar");
+    expect(verfuegbar.konto.saldo).toEqual({ status: "nicht_gebucht", arten: ["ITAV"], abgerufenAm: expect.any(String) });
+    await abrufen("normal");
   });
 
   it("ruft ein ausgeschlossenes Konto nicht mehr ab, die Verbindung und das andere Konto laufen weiter (#462)", async () => {

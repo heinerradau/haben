@@ -42,7 +42,7 @@ export function mapEnableBankingTransaction(t: EbTransaction, index: number): Pa
  * Salden (ITAV, CLAV, XPCD) enthalten Vormerkungen oder Kreditlinien; Anfangssalden (OPBD, PRCD)
  * gelten vor den Buchungen ihres Stichtags. Beide passen nicht als Endsaldo.
  */
-const BALANCE_PREFERENCE = ["CLBD", "ITBD"];
+export const BALANCE_PREFERENCE = ["CLBD", "ITBD"];
 
 /**
  * Bevorzugt der Tagesendsaldo; passt sein Stichtag nicht (fits), der nächste gebuchte Saldo. Manche Banken

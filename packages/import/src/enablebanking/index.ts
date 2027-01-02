@@ -10,4 +10,5 @@ export {
   type EbBalance,
 } from "./client.ts";
 export { enableBankingStatement } from "./map.ts";
+export { type Saldostand, saldostand } from "./saldo.ts";
 export { enableBankingBatch, enableBankingDelivery, entryReferenceOf, OHNE_ENTRY_REFERENCE, type EnableBankingBatchInput } from "./batch.ts";
