@@ -15,7 +15,7 @@ import { z } from "zod";
 import { accountForIban } from "./accounts.ts";
 import { BankError } from "./bank-error.ts";
 import { storeStatement, type ImportResult } from "./statement-import.ts";
-import { storeBatch } from "./import-batch.ts";
+import { MovementConflictError, storeBatch } from "./import-batch.ts";
 import { recordRefusedBatch } from "./import-konflikt.ts";
 import { fremdwaehrung, kontenUebernehmen, neuAngelegt } from "./konto-uebernahme.ts";
 import { kontokennung } from "./kontokennung.ts";
@@ -509,15 +509,14 @@ export async function syncConnection(actor: string, connectionId: string, today 
         abgefragt.add(i);
         continue;
       }
-      // Auch ohne gespeicherte Umsätze (Konflikt) festhalten, was die Bank zum Kontostand gesagt hat
+      // Gilt erst, wenn der Abruf gespeichert ist: Vorher steht nicht fest, dass die Lieferung zu diesem Konto gehört
       const mitSaldo: BankConnectionAccount = { ...account, saldo: saldoDesAbrufs(balances, fehler, statement, today) };
-      accounts[i] = mitSaldo;
-      abgefragt.add(i);
       if (identificationHash === null) {
         const stored = await withActor(actor, (tx) => storeStatement(tx, statement, source, account.bankAccountId));
         result.accounts.push({ ...stored, iban: account.iban, vertragHinweise: [OHNE_KONTOKENNUNG] });
         result.added += stored.added;
         accounts[i] = { ...mitSaldo, identificationHash: null, syncedTo: today };
+        abgefragt.add(i);
         continue;
       }
       const { input, hinweise } = abrufNachVertrag({
@@ -545,8 +544,12 @@ export async function syncConnection(actor: string, connectionId: string, today 
         if (!(error instanceof BankError)) throw error;
         await withActor(actor, (tx) => recordRefusedBatch(tx, account.bankAccountId, input, error));
         konflikte.push(`${account.name}: ${error.message}`);
-        accounts[i] = { ...mitSaldo, identificationHash };
+        // Beim Konflikt mit einer schon übernommenen Bewegung gehört die Quelle sicher zum Konto: Der Kontostand der Bank gilt. Bei
+        // jedem anderen Grund nicht, etwa wenn die Quelle mit einem anderen Konto verbunden ist
+        const saldo = error instanceof MovementConflictError ? mitSaldo.saldo : ohneSaldo("Abruf nicht übernommen");
+        accounts[i] = { ...account, saldo, identificationHash };
       }
+      abgefragt.add(i);
     }
     await update({ accounts, lastSyncAt: new Date(), lastError: konflikte.length > 0 ? konflikte.join(" ") : null });
     if (konflikte.length > 0) result.error = konflikte.join(" ");

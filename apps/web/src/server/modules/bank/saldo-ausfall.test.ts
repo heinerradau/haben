@@ -116,6 +116,19 @@ describe.skipIf(!testDatabaseUrl)("Kontostand bei fehlgeschlagenem Abruf (Postgr
     expect(await stand()).toEqual([fehler("Antwort der Bank nicht lesbar"), fehler("Antwort der Bank nicht lesbar")]);
   });
 
+  it("gehört die Quelle zu einem anderen Konto, gilt ihr Kontostand hier nicht", async () => {
+    const quelle = (hash: string) => sql`select bank_account_id from import_sources where external_account_id = ${hash}`;
+    const [a] = await quelle("hash-a");
+    const [b] = await quelle("hash-b");
+    expect(a!.bank_account_id).not.toBe(b!.bank_account_id);
+    const [vorher] = await sql`select accounts from bank_connections where id = ${id}`;
+    const vertauscht = (vorher!.accounts as { identificationHash: string }[]).map((k, i) => (i === 0 ? { ...k, identificationHash: "hash-b" } : k));
+    await sql`update bank_connections set accounts = ${JSON.stringify(vertauscht)}::text::jsonb where id = ${id}`;
+    expect((await sync.syncConnection("test", id)).error).toContain("schon mit einem anderen Konto verbunden");
+    expect(await stand()).toEqual([fehler("Abruf nicht übernommen"), gut]);
+    await sql`update bank_connections set accounts = ${JSON.stringify(vorher!.accounts)}::text::jsonb where id = ${id}`;
+  });
+
   it("der Text der Bank steht nie am Kontostand", async () => {
     stoerung = { "uid-a/balances": 400, "uid-b/balances": 403 };
     await sync.syncConnection("test", id);
