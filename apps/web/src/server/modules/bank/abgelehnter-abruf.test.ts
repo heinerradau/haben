@@ -56,7 +56,8 @@ describe.skipIf(!testDatabaseUrl)("Abgelehnter Abruf in Kontoübersicht und Date
             { uid: "uid-b", account_id: { iban: IBAN_B }, identification_hash: "hash-b", name: "Konto B", currency: "EUR" },
           ],
         });
-      if (url.pathname.endsWith("/balances")) return json({ balances: [{ balance_type: "CLBD", balance_amount: { currency: "EUR", amount: "1234.56" } }] });
+      if (url.pathname.endsWith("/balances"))
+        return json({ balances: [{ balance_type: "CLBD", reference_date: t0, balance_amount: { currency: "EUR", amount: "1234.56" } }] });
       if (url.pathname.endsWith("/transactions")) {
         const from = url.searchParams.get("date_from")!;
         const to = url.searchParams.get("date_to")!;

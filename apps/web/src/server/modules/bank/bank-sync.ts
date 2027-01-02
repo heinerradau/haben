@@ -408,20 +408,34 @@ export interface SyncResult {
   error: string | null;
 }
 
+const ZUSTIMMUNG_FEHLT = "Zustimmung abgelaufen oder widerrufen";
+
+/** Warum der Kontostand fehlt, in eigenen Worten: Der Text geht über die API hinaus, Meldungen der Bank gehören nicht hinein */
+function saldoFehler(error: unknown): string {
+  if (!(error instanceof EnableBankingApiError)) return "Abruf abgebrochen";
+  const { status } = error;
+  if (status === 0) return "Bank nicht erreichbar";
+  if (status === 401 || status === 403) return ZUSTIMMUNG_FEHLT;
+  if (status === 429) return "zu viele Abrufe";
+  if (status >= 500) return `Störung bei der Bank (HTTP ${status})`;
+  return status >= 400 ? `von der Bank abgelehnt (HTTP ${status})` : "Antwort der Bank nicht lesbar";
+}
+
+const ohneSaldo = (fehler: string): KontoSaldo => ({ status: "fehler", fehler, abgerufenAm: new Date().toISOString() });
+
 /** Ein Fehler beim Kontostand hält den Abruf der Umsätze nicht auf, bleibt aber am Konto lesbar (`saldo`) */
 async function saldenAbrufen(api: EnableBankingClient, uid: string): Promise<{ balances: EbBalance[]; fehler: string | null }> {
   try {
     return { balances: await api.balances(uid), fehler: null };
   } catch (error) {
-    return { balances: [], fehler: apiMessage(error) };
+    return { balances: [], fehler: saldoFehler(error) };
   }
 }
 
 function saldoDesAbrufs(balances: EbBalance[], fehler: string | null, statement: ParsedStatement, dateTo: string): KontoSaldo {
-  const abgerufenAm = new Date().toISOString();
-  if (fehler !== null) return { status: "fehler", fehler, abgerufenAm };
+  if (fehler !== null) return ohneSaldo(fehler);
   const lastBooking = statement.transactions.at(-1)?.bookingDate;
-  return { ...saldostand(balances, { lastBooking, dateTo }), abgerufenAm };
+  return { ...saldostand(balances, { lastBooking, dateTo }), abgerufenAm: new Date().toISOString() };
 }
 
 /** Ruft die Umsätze aller Konten einer Verbindung ab. Fehler stehen im Ergebnis und an der Verbindung. */
@@ -433,19 +447,23 @@ export async function syncConnection(actor: string, connectionId: string, today 
   const update = (values: Partial<typeof schema.bankConnections.$inferInsert>) =>
     withActor(actor, (tx) => tx.update(schema.bankConnections).set(values).where(eq(schema.bankConnections.id, connectionId)));
 
-  if (connection.validUntil && connection.validUntil.getTime() <= Date.now()) {
-    const message = "Die Zustimmung ist abgelaufen. Bitte bei der Bank erneuern.";
-    await update({ status: "abgelaufen", lastError: message });
-    return { added: 0, accounts: [], error: message };
-  }
-
-  const api = await client();
-  const result: SyncResult = { added: 0, accounts: [], error: null };
   const accounts = [...connection.accounts];
   // Ausgeschlossene Konten (#462) gehören nicht zu dieser Firma: kein Abruf, die Verbindung läuft für die anderen weiter
   const excluded = new Set(
     (await db.select({ id: schema.bankAccounts.id }).from(schema.bankAccounts).where(isNotNull(schema.bankAccounts.excludedAt))).map((r) => r.id),
   );
+  // Ein Kontostand gilt nur, wenn der letzte Abruf ihn bestätigt: Wer in diesem Lauf nicht abgefragt werden konnte, verliert den alten
+  const abgefragt = new Set<number>();
+  const ohneAbruf = (fehler: string) => accounts.map((a, i) => (abgefragt.has(i) || excluded.has(a.bankAccountId) ? a : { ...a, saldo: ohneSaldo(fehler) }));
+
+  if (connection.validUntil && connection.validUntil.getTime() <= Date.now()) {
+    const message = "Die Zustimmung ist abgelaufen. Bitte bei der Bank erneuern.";
+    await update({ accounts: ohneAbruf(ZUSTIMMUNG_FEHLT), status: "abgelaufen", lastError: message });
+    return { added: 0, accounts: [], error: message };
+  }
+
+  const api = await client();
+  const result: SyncResult = { added: 0, accounts: [], error: null };
   const konflikte: string[] = [];
   try {
     for (const [i, account] of accounts.entries()) {
@@ -463,13 +481,15 @@ export async function syncConnection(actor: string, connectionId: string, today 
         // Ohne Rückfall (Folgeabruf, etwa eines Kontos, das ein Konflikt anhält) nur dieses Konto anhalten
         if (!fallback) {
           konflikte.push(`${account.name}: Abruf fehlgeschlagen: ${apiMessage(error)}`);
+          accounts[i] = { ...account, saldo: ohneSaldo(saldoFehler(error)) };
+          abgefragt.add(i);
           continue;
         }
         // Manche Banken geben ohne frische Anmeldung nur 90 Tage heraus
         dateFrom = fallback;
         transactions = await api.transactions(account.uid, dateFrom, today);
       }
-      const { balances, fehler: saldoFehler } = await saldenAbrufen(api, account.uid);
+      const { balances, fehler } = await saldenAbrufen(api, account.uid);
       const statement = enableBankingStatement({
         account: { uid: account.uid, account_id: { iban: account.iban }, name: account.name },
         transactions,
@@ -477,9 +497,6 @@ export async function syncConnection(actor: string, connectionId: string, today 
         dateFrom,
         dateTo: today,
       });
-      // Auch ohne gespeicherte Umsätze (Konflikt, Ablehnung) festhalten, was die Bank zum Kontostand gesagt hat
-      const mitSaldo: BankConnectionAccount = { ...account, saldo: saldoDesAbrufs(balances, saldoFehler, statement, today) };
-      accounts[i] = mitSaldo;
       const source = { filename: `Abruf ${connection.aspspName} ${today}`, sha256: sha256Of(Buffer.from(JSON.stringify(transactions), "utf8")) };
       // Quellenbindung (#306): Ältere Verbindungen haben den identification_hash noch nicht gespeichert
       let identificationHash: string | null;
@@ -488,8 +505,14 @@ export async function syncConnection(actor: string, connectionId: string, today 
       } catch (error) {
         if (!(error instanceof BankError)) throw error;
         konflikte.push(`${account.name}: ${error.message}`);
+        accounts[i] = { ...account, saldo: ohneSaldo("Kennung des Kontos nicht abrufbar") };
+        abgefragt.add(i);
         continue;
       }
+      // Auch ohne gespeicherte Umsätze (Konflikt) festhalten, was die Bank zum Kontostand gesagt hat
+      const mitSaldo: BankConnectionAccount = { ...account, saldo: saldoDesAbrufs(balances, fehler, statement, today) };
+      accounts[i] = mitSaldo;
+      abgefragt.add(i);
       if (identificationHash === null) {
         const stored = await withActor(actor, (tx) => storeStatement(tx, statement, source, account.bankAccountId));
         result.accounts.push({ ...stored, iban: account.iban, vertragHinweise: [OHNE_KONTOKENNUNG] });
@@ -530,7 +553,7 @@ export async function syncConnection(actor: string, connectionId: string, today 
   } catch (error) {
     const message = `Abruf fehlgeschlagen: ${apiMessage(error)}`;
     const expired = error instanceof EnableBankingApiError && (error.status === 401 || error.status === 403);
-    await update({ accounts, lastError: message, ...(expired ? { status: "abgelaufen" as const } : {}) });
+    await update({ accounts: ohneAbruf(saldoFehler(error)), lastError: message, ...(expired ? { status: "abgelaufen" as const } : {}) });
     result.error = expired ? `${message}. Die Zustimmung ist vermutlich abgelaufen oder widerrufen; bitte erneuern.` : message;
   }
   return result;

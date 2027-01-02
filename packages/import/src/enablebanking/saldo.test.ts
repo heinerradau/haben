@@ -21,6 +21,7 @@ describe("saldostand", () => {
     expect(saldostand([saldo("XPCD", "9.00", "2026-11-01"), saldo("ITAV", "9.00")], abruf)).toEqual({ status: "nicht_gebucht", arten: ["ITAV", "XPCD"] });
     expect(saldostand([saldo("CLBD", "9.00", "2026-11-01", "USD")], abruf)).toEqual({ status: "nicht_gebucht", arten: ["CLBD"] });
     expect(saldostand([saldo("CLBD", "9.00", "2026-11-01", "")], abruf).status).toBe("nicht_gebucht");
+    expect(saldostand([saldo("Konto Erika Muster", "9.00"), saldo("", "9.00")], abruf)).toEqual({ status: "nicht_gebucht", arten: ["ohne bekannte Kennung"] });
     expect(saldostand([saldo("ITBD", "9.00")], abruf)).toEqual({ status: "ohne_stichtag", arten: ["ITBD"] });
     expect(saldostand([saldo("CLBD", "9.00", "2026-02-31")], abruf)).toEqual({ status: "ohne_stichtag", arten: ["CLBD"] });
     expect(saldostand([saldo("CLBD", "9.00", "2026-10-30")], abruf)).toEqual({ status: "stichtag_passt_nicht", stichtag: "2026-10-30", arten: ["CLBD"] });

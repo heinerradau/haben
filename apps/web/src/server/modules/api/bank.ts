@@ -27,7 +27,7 @@ const saldoOut = z
       ),
     betrag: z.number().int().nullable().describe(`Nur bei bestaetigt, sonst null; ${CENT}`),
     stichtag: z.iso.date().nullable().describe("Tag, für den die Bank den Saldo nennt"),
-    abgerufenAm: z.iso.datetime().describe("Zeitpunkt der Abfrage; ein späterer, ganz fehlgeschlagener Abruf ändert ihn nicht"),
+    abgerufenAm: z.iso.datetime().describe("Zeitpunkt des letzten Versuchs, auch eines fehlgeschlagenen"),
     hinweis: z.string().nullable().describe("Warum kein Saldo bestätigt ist"),
   })
   .register(responseSchemas, { id: "BankAccountBalance" });

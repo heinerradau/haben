@@ -225,7 +225,7 @@ describe.skipIf(!testDatabaseUrl)("Automatischer Kontoabruf (Postgres)", () => {
     // Der Fehler hält die Umsätze nicht auf, bleibt aber lesbar, und der alte Betrag gilt nicht weiter
     const fehler = await abrufen("fehler");
     expect(fehler.result.error).toBeNull();
-    expect(fehler.konto.saldo).toEqual({ status: "fehler", fehler: expect.stringContaining("Salden gesperrt"), abgerufenAm: expect.any(String) });
+    expect(fehler.konto.saldo).toEqual({ status: "fehler", fehler: "von der Bank abgelehnt (HTTP 400)", abgerufenAm: expect.any(String) });
     const verfuegbar = await abrufen("verfuegbar");
     expect(verfuegbar.konto.saldo).toEqual({ status: "nicht_gebucht", arten: ["ITAV"], abgerufenAm: expect.any(String) });
     await abrufen("normal");

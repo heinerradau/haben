@@ -164,3 +164,21 @@ describe("bookedBalance", () => {
     ).toEqual({ amount: 800, date: undefined });
   });
 });
+
+describe("enableBankingStatement ohne belegten Stichtag", () => {
+  it.each([undefined, null, "2026-02-31", "gestern"])("nimmt einen Saldo mit Datum %s nicht als Endsaldo", (reference_date) => {
+    const statement = enableBankingStatement({
+      account: { uid: "a", account_id: { iban: "DE02120300000000202051" }, name: "Konto" },
+      transactions: [outgoing],
+      balances: [{ balance_amount: { currency: "EUR", amount: "9.00" }, balance_type: "CLBD", reference_date }],
+      dateFrom: "2026-09-01",
+      dateTo: "2026-09-20",
+    });
+    expect(statement.closingBalance).toBeUndefined();
+    expect(statement.openingBalance).toBeUndefined();
+  });
+
+  it("und nimmt keinen ohne Währung", () => {
+    expect(bookedBalance([{ balance_amount: { currency: "", amount: "9.00" }, balance_type: "CLBD", reference_date: "2026-09-20" }])).toBeNull();
+  });
+});

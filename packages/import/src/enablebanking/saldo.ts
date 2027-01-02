@@ -18,7 +18,9 @@ export type Saldostand =
   /** Der Stichtag liegt vor dem letzten Umsatz oder nach dem Ende des Abrufs */
   | { status: "stichtag_passt_nicht"; stichtag: string; arten: string[] };
 
-const arten = (balances: EbBalance[]) => [...new Set(balances.map((b) => b.balance_type || "ohne Kennung"))].sort();
+/** Nur Kennungen nach ISO 20022 (vier Großbuchstaben); anderer Text der Bank geht nicht weiter */
+const arten = (balances: EbBalance[]) =>
+  [...new Set(balances.map((b) => (/^[A-Z]{4}$/.test(b.balance_type ?? "") ? b.balance_type! : "ohne bekannte Kennung")))].sort();
 
 export function saldostand(balances: EbBalance[], abruf: { lastBooking?: string | undefined; dateTo: string }): Saldostand {
   if (balances.length === 0) return { status: "keiner" };

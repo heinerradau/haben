@@ -213,7 +213,8 @@ export class EnableBankingClient {
     const result = await this.#json(
       "GET",
       `/accounts/${encodeURIComponent(accountUid)}/balances`,
-      z.looseObject({ balances: z.array(balanceSchema).default([]) }),
+      // Ohne Liste ist die Antwort unbrauchbar; „kein Saldo“ sagt nur eine leere Liste
+      z.looseObject({ balances: z.array(balanceSchema) }),
     );
     return result.balances;
   }

@@ -1,6 +1,6 @@
 import type { Cents } from "@haben/core";
 import { applyStatedBalance } from "../common.ts";
-import { normalizeIban, normalizeText, parseDotAmount } from "../text.ts";
+import { normalizeIban, normalizeText, parseDate, parseDotAmount } from "../text.ts";
 import type { ParsedStatement, ParsedTransaction } from "../types.ts";
 import type { EbAccount, EbBalance, EbTransaction } from "./client.ts";
 
@@ -51,7 +51,7 @@ export const BALANCE_PREFERENCE = ["CLBD", "ITBD"];
  */
 export function bookedBalance(balances: EbBalance[], fits: (date: string | undefined) => boolean = () => true): { amount: Cents; date?: string } | null {
   const ranked = balances
-    .filter((b) => BALANCE_PREFERENCE.includes(b.balance_type ?? "") && (b.balance_amount.currency === "EUR" || !b.balance_amount.currency))
+    .filter((b) => BALANCE_PREFERENCE.includes(b.balance_type ?? "") && b.balance_amount.currency === "EUR")
     .sort((a, b) => BALANCE_PREFERENCE.indexOf(a.balance_type!) - BALANCE_PREFERENCE.indexOf(b.balance_type!))
     .flatMap((balance) => {
       const amount = cents(balance.balance_amount.amount);
@@ -93,7 +93,9 @@ export function enableBankingStatement(input: {
     .map(({ t }, index) => ({ ...t, providerRowIndex: t.index, index }));
   // Wie applyStatedBalance: nicht vor dem letzten Buchungstag, nicht nach dem Ende des Abrufs
   const lastBooking = transactions.reduce<string | undefined>((latest, t) => (!latest || t.bookingDate > latest ? t.bookingDate : latest), undefined);
-  const balance = bookedBalance(input.balances, (date = input.dateTo) => (!lastBooking || date >= lastBooking) && date <= input.dateTo);
+  // Ohne gültigen Stichtag der Bank ist nicht belegt, für welchen Tag der Saldo gilt: kein Endsaldo
+  const dated = input.balances.filter((b) => b.reference_date && parseDate(b.reference_date) === day(b.reference_date));
+  const balance = bookedBalance(dated, (date) => date !== undefined && (!lastBooking || date >= lastBooking) && date <= input.dateTo);
   const statement: ParsedStatement = {
     format: "enablebanking",
     accountIban: normalizeIban(input.account.account_id?.iban ?? undefined),
@@ -104,6 +106,6 @@ export function enableBankingStatement(input: {
     transactions,
     warnings,
   };
-  applyStatedBalance(statement, balance ? { date: balance.date ?? input.dateTo, amount: balance.amount } : undefined);
+  applyStatedBalance(statement, balance?.date ? { date: balance.date, amount: balance.amount } : undefined);
   return statement;
 }
